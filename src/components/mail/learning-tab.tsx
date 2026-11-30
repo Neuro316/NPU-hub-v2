@@ -10,11 +10,15 @@ import { PRIORITY_STYLE } from './priority-pill'
 interface Learning {
   mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number }>
   lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean }>
-  corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; from_priority: string | null; to_priority: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
+  corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; agent_priority: string | null; user_priority: string
+    agent_category: string | null; user_category: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
   pin_ready: boolean
 }
 
 const label = (s: string) => s.replace(/_/g, ' ')
+const REASON_TEXT: Record<string, string> = {
+  key_relationship: 'Key relationship', revenue: 'Revenue at stake', time_sensitive: 'Time-sensitive', can_wait: 'Can wait', not_for_me: 'Not for me',
+}
 
 export function LearningTab() {
   const [data, setData] = useState<Learning | null>(null)
@@ -114,10 +118,11 @@ export function LearningTab() {
           {data.corrections.map(c => (
             <div key={c.id} className="px-4 py-3">
               <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
-                {c.from_priority && <span className={`px-1.5 py-0.5 rounded border ${PRIORITY_STYLE[c.from_priority] ?? ''}`}>{c.from_priority}</span>}
+                {c.agent_priority && <span className={`px-1.5 py-0.5 rounded border ${PRIORITY_STYLE[c.agent_priority] ?? ''}`}>{c.agent_priority}</span>}
                 <span className="text-gray-300">to</span>
-                <span className={`px-1.5 py-0.5 rounded border ${PRIORITY_STYLE[c.to_priority] ?? ''}`}>{c.to_priority}</span>
-                {c.reason && <span className="text-gray-500">· {label(c.reason)}</span>}
+                <span className={`px-1.5 py-0.5 rounded border ${PRIORITY_STYLE[c.user_priority] ?? ''}`}>{c.user_priority}</span>
+                {c.agent_category !== c.user_category && <span className="text-gray-500">· {c.agent_category ? `${label(c.agent_category)} to ` : ''}{label(c.user_category)}</span>}
+                {c.reason && <span className="text-gray-500">· {REASON_TEXT[c.reason] ?? label(c.reason)}</span>}
                 <span className="text-gray-400">· set by {c.by === 'you' ? 'you' : 'a teammate'} · {new Date(c.at).toLocaleString()}</span>
               </div>
               <p className="text-xs text-np-dark mt-1 truncate">{c.subject || '(no subject)'}</p>

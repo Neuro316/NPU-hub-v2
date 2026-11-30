@@ -18,7 +18,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { accessTokenFor, refreshTokenFor, MailError, isPermanent, isTransient, lastErrorText } from '@/lib/mail/google'
 import { currentHistoryId, getMessageForTriage, inboxAddedSince, sentAddedSince, getSentMetadata } from '@/lib/mail/gmail'
 import { classifyEmail } from '@/lib/mail/triage'
-import { applyGuide, guideLines, loadGuide } from '@/lib/mail/priority'
+import { correctionLines, loadCorrections } from '@/lib/mail/priority'
 
 export const TRIAGE_PER_MAILBOX = 10
 const TRIAGE_CONCURRENCY = 3
@@ -62,18 +62,21 @@ async function tokenWithRetry(db: SupabaseClient, id: string, waitMs: number): P
   }
 }
 
-/** One message. The priority follows the org's Inbox corrections for the same sender and category (priority.ts). */
+/** One message. The model reads the SAME mailbox's past corrections (priority.ts) and its answer is stored as is, as
+ *  priority/category and, once, as agent_priority/agent_category. Only a row not yet triaged is ever written, so old
+ *  mail is never re-triaged and a person's choice is never overwritten. */
 export async function triageOne(db: SupabaseClient, accessToken: string, row: { id: string; connection_id: string; gmail_message_id: string; triage_attempts: number }): Promise<boolean> {
   let meta: Record<string, unknown> = {}
   try {
     const msg = await getMessageForTriage(accessToken, row.gmail_message_id)
     meta = { from_address: msg.fromAddress, from_name: msg.fromName, subject: msg.subject, received_at: msg.receivedAt }
-    const guide = await loadGuide(db, row.connection_id, msg.fromAddress, Date.now()).catch(() => [])
-    const g = applyGuide(await classifyEmail(msg, guideLines(guide)), guide)
+    const corrections = await loadCorrections(db, row.connection_id, msg.fromAddress).catch(() => [])
+    const g = await classifyEmail(msg, correctionLines(corrections))
     const t = { category: g.category, priority: g.priority, summary: g.summary, suggested_action: g.suggested_action }
     const { error } = await db.from('hub_mail_messages').update({
-      ...meta, ...t, triaged_at: new Date().toISOString(), triage_attempts: row.triage_attempts + 1, triage_error: null,
-    }).eq('id', row.id)
+      ...meta, ...t, agent_priority: g.priority, agent_category: g.category, priority_source: 'agent', priority_reason: null,
+      triaged_at: new Date().toISOString(), triage_attempts: row.triage_attempts + 1, triage_error: null,
+    }).eq('id', row.id).is('triaged_at', null)
     return !error
   } catch (e) {
     const c = code(e)

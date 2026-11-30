@@ -1,9 +1,12 @@
 // GET   /api/mail/messages?view=review|all&mailbox=&category=&status=&before=   triaged mail, newest first
 //         view=review (the Inbox default): only messages whose draft row is drafted or needs_person
 //         each message carries its draft badge and who set its priority by hand; needs_review is the count
-// PATCH /api/mail/messages {id, status}                            mark new / seen / done
-// PATCH /api/mail/messages {id, priority, reason?}                 the priority pill: set it and record the correction
-//         in hub_priority_feedback (ids, priorities, a reason code; no email text)
+//         view=review leaves out messages marked done (Handled)
+// PATCH /api/mail/messages {id, status}                            mark new / seen / done (Handled); nothing else.
+//         Handled also closes the earlier open emails of the same thread in the same mailbox; returns closed ids and
+//         the new Needs review count
+// PATCH /api/mail/messages {id, priority?, category?, reason?}     the priority control (inbox learning build 1): a
+//         change records one hub_priority_feedback row (sender, agent vs person values, a reason key; no email text)
 // Superadmin only. Messages follow their mailbox's visibility (phase 1 rules): private
 // mailboxes to the owner, shared ones to superadmins in that org, anything else 404.
 // Returns metadata and the AI summary only; bodies are never stored.
@@ -11,7 +14,7 @@ import { NextResponse } from 'next/server'
 import { withStaff, forbidden, bad, type StaffContext } from '@/lib/api-guard'
 import { listVisible, loadVisible } from '@/lib/mail/google'
 import { CATEGORIES } from '@/lib/mail/triage'
-import { PRIORITY_REASONS, PRIORITY_VALUES } from '@/lib/mail/priority'
+import { parseCorrection, senderParts } from '@/lib/mail/priority'
 import { draftBadges, prioritySetters, reviewQueue } from '@/lib/drafts/inbox'
 
 export const dynamic = 'force-dynamic'
@@ -22,6 +25,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const COLUMNS =
   'id, connection_id, gmail_thread_id, from_address, from_name, subject, received_at, category, priority, ' +
   'summary, suggested_action, status, triaged_at, triage_attempts, triage_error, created_at'
+/** hub_251. Read when present, so the list keeps working on a database where it is not applied yet. */
+const AGENT_COLUMNS = ', agent_priority, agent_category, priority_source, priority_reason'
+const NOT_READY = 'Priority corrections need hub_251, which is not applied yet.'
+const notReady = (e: { code?: string } | null) => !!e && ['42P01', '42703', 'PGRST204', 'PGRST205'].includes(String(e.code))
 
 const notFound = () => NextResponse.json({ error: 'Not found.' }, { status: 404 })
 
@@ -46,12 +53,16 @@ export const GET = withStaff(async (req, ctx) => {
   try { queue = await reviewQueue(ctx) } catch { queue = { count: 0, messageIds: [] } }
   if (view === 'review' && !queue.messageIds.length) return NextResponse.json({ mailboxes, messages: [], next: null, needs_review: queue.count })
 
-  let query = ctx.db.from('hub_mail_messages').select(COLUMNS).in('connection_id', ids)
-  if (view === 'review') query = query.in('id', queue.messageIds)
-  if (category) query = query.eq('category', category)
-  if (status) query = query.eq('status', status)
-  if (before) query = query.lt('created_at', before)
-  const { data, error } = await query.order('created_at', { ascending: false }).limit(PAGE)
+  const list = (cols: string) => {
+    let query = ctx.db.from('hub_mail_messages').select(cols).in('connection_id', ids)
+    if (view === 'review') query = query.in('id', queue.messageIds).neq('status', 'done')
+    if (category) query = query.eq('category', category)
+    if (status) query = query.eq('status', status)
+    if (before) query = query.lt('created_at', before)
+    return query.order('created_at', { ascending: false }).limit(PAGE)
+  }
+  let { data, error } = await list(COLUMNS + AGENT_COLUMNS)
+  if (notReady(error)) ({ data, error } = await list(COLUMNS))
   if (error) return NextResponse.json({ error: 'The inbox could not be loaded.' }, { status: 500 })
 
   const listed = ((data ?? []) as any[]).map((m) => m.id as string)
@@ -71,6 +82,9 @@ export const GET = withStaff(async (req, ctx) => {
       received_at: m.received_at ?? m.created_at,
       category: m.category,
       priority: m.priority,
+      agent_priority: m.agent_priority ?? null,
+      agent_category: m.agent_category ?? null,
+      priority_source: m.priority_source ?? 'agent',
       summary: m.summary,
       suggested_action: m.suggested_action,
       status: m.status,
@@ -87,33 +101,60 @@ export const PATCH = withStaff(async (req, ctx) => {
   if (!ctx.isSuperadmin) return forbidden('The inbox is for superadmins.')
   const body = await req.json().catch(() => ({}))
   if (typeof body.id !== 'string' || !UUID.test(body.id)) return notFound()
-  if (body.priority !== undefined) return setPriority(ctx, body)
+  if (['priority', 'category', 'reason'].some((k) => body[k] !== undefined)) return setPriority(ctx, body)
+  // status only: new, seen or done (Handled). It writes hub_mail_messages.status and nothing else: no feedback row, no
+  // lesson, nothing in Gmail, and draft rows are left as they are (rulings 10 and 11)
   if (!STATUSES.includes(body.status)) return bad('Status must be new, seen or done.')
-  const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id').eq('id', body.id).maybeSingle()
+  const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, received_at, created_at').eq('id', body.id).maybeSingle()
   if (!msg || !(await loadVisible(ctx, msg.connection_id))) return notFound()
   const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)
   if (error) return NextResponse.json({ error: 'The status could not be saved.' }, { status: 500 })
-  return NextResponse.json({ id: msg.id, status: body.status })
+  const closed = [msg.id as string]
+  if (body.status === 'done') closed.push(...(await closeEarlierInThread(ctx, msg)))
+  let needs_review: number | null = null
+  try { needs_review = (await reviewQueue(ctx)).count } catch { needs_review = null }
+  return NextResponse.json({ id: msg.id, status: body.status, closed, needs_review })
 })
 
-/** The priority pill. The correction is recorded first: if it cannot be (hub_247 not applied), nothing changes. */
+/** Handled on one email also closes the OTHER open emails of the same Gmail thread in the SAME mailbox that were
+ *  received at or before it (duplicates of what was just answered). Later ones stay open; another mailbox's emails are
+ *  never read or touched. Status only, as above. Returns the ids it closed. */
+async function closeEarlierInThread(ctx: StaffContext, msg: any): Promise<string[]> {
+  if (!msg.gmail_thread_id) return []
+  const at = Date.parse(msg.received_at ?? msg.created_at)
+  const { data, error } = await ctx.db.from('hub_mail_messages').select('id, received_at, created_at')
+    .eq('connection_id', msg.connection_id).eq('gmail_thread_id', msg.gmail_thread_id).neq('status', 'done').neq('id', msg.id)
+  if (error || Number.isNaN(at)) return []
+  const ids = ((data ?? []) as any[]).filter((r) => Date.parse(r.received_at ?? r.created_at) <= at).map((r) => r.id as string)
+  if (!ids.length) return []
+  const { error: uErr } = await ctx.db.from('hub_mail_messages').update({ status: 'done' }).eq('connection_id', msg.connection_id).in('id', ids)
+  return uErr ? [] : ids
+}
+
+/** The priority control. A save that changes the priority or the category records one correction first (if it cannot
+ *  be recorded, nothing changes), then updates the message. A save that changes neither writes nothing. The agent
+ *  values are never written here. */
 async function setPriority(ctx: StaffContext, body: any) {
-  const to = PRIORITY_VALUES.find((p) => p === body.priority)
-  if (!to) return bad('Priority must be urgent, normal or low.')
-  const reason = body.reason == null ? null : PRIORITY_REASONS.find((r) => r === body.reason)
-  if (reason === undefined) return bad('Unknown reason.')
-  const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id, priority').eq('id', body.id).maybeSingle()
+  const p = parseCorrection(body)
+  if (!p.ok) return bad(p.error)
+  const { data: msg, error: rErr } = await ctx.db.from('hub_mail_messages')
+    .select('id, connection_id, from_address, priority, category, agent_priority, agent_category, triaged_at').eq('id', body.id).maybeSingle()
+  if (rErr) return NextResponse.json({ error: notReady(rErr) ? NOT_READY : 'The priority could not be saved.' }, { status: notReady(rErr) ? 503 : 500 })
   const conn = msg ? await loadVisible(ctx, msg.connection_id) : null
   if (!msg || !conn) return notFound()
-  if (msg.priority === to && !reason) return NextResponse.json({ id: msg.id, priority: to, priority_set_by: null })
+  const toPriority = p.priority ?? msg.priority, toCategory = p.category ?? msg.category
+  if (!msg.triaged_at || !toPriority || !toCategory) return NextResponse.json({ error: 'This email is not classified yet.' }, { status: 409 })
+  const changed = toPriority !== msg.priority || toCategory !== msg.category
+  if (!changed) return NextResponse.json({ id: msg.id, priority: msg.priority, category: msg.category, changed: false })
+  const sender = senderParts(msg.from_address)
   const { error: fErr } = await ctx.db.from('hub_priority_feedback').insert({
-    org_id: conn.org_id, message_id: msg.id, connection_id: msg.connection_id, from_priority: msg.priority ?? null, to_priority: to, reason, set_by: ctx.userId,
+    message_id: msg.id, connection_id: msg.connection_id, sender_address: sender.address, sender_domain: sender.domain,
+    agent_priority: msg.agent_priority ?? null, user_priority: toPriority, agent_category: msg.agent_category ?? null, user_category: toCategory,
+    reason: p.reason, created_by: ctx.userId,
   })
-  if (fErr) {
-    const notReady = ['42P01', 'PGRST205'].includes(String(fErr.code))
-    return NextResponse.json({ error: notReady ? 'Priority corrections need hub_247, which is not applied yet.' : 'The priority could not be saved.' }, { status: notReady ? 503 : 500 })
-  }
-  const { error } = await ctx.db.from('hub_mail_messages').update({ priority: to }).eq('id', msg.id)
+  if (fErr) return NextResponse.json({ error: notReady(fErr) ? NOT_READY : 'The priority could not be saved.' }, { status: notReady(fErr) ? 503 : 500 })
+  const { error } = await ctx.db.from('hub_mail_messages')
+    .update({ priority: toPriority, category: toCategory, priority_source: 'user', priority_reason: p.reason }).eq('id', msg.id)
   if (error) return NextResponse.json({ error: 'The priority could not be saved.' }, { status: 500 })
-  return NextResponse.json({ id: msg.id, priority: to, priority_set_by: 'you' })
+  return NextResponse.json({ id: msg.id, priority: toPriority, category: toCategory, priority_source: 'user', priority_set_by: 'you', changed: true })
 }

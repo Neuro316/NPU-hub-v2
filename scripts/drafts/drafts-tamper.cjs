@@ -27,8 +27,8 @@
 //   D_PRIVATE_PANE     a superadmin who does not own a private mailbox gets no review pane for its messages (and Gmail
 //                      is not called) and none of its lessons on the Learning tab; the owner gets both
 //   D_PIN_RETIRE       a pinned lesson reaches compose even when it is older than the newest 20; a retired one never does
-//   D_PRIORITY_GUIDE   a priority correction for the same sender and category changes the next triage's priority; one
-//                      for another category, another sender or older than 90 days does not
+//   (D_PRIORITY_GUIDE moved: inbox learning build 1 removed the after-call override it tested. What triage reads from
+//    corrections is covered by scripts/mail/priority-tamper.cjs.)
 //
 //   wrongthread  the draft is made without the thread id            {D_THREAD}
 //   sends        the draft is sent instead of saved                  {D_NOSEND}
@@ -44,7 +44,6 @@
 //   rejectat     a reject line with an @ is accepted                 {D_REJECT_LESSON}
 //   panesees     the Inbox treats every mailbox of the org as visible {D_PRIVATE_PANE}
 //   retiredback  retired lessons still go to compose                 {D_PIN_RETIRE}
-//   guideanycat  a correction for any category steers triage         {D_PRIORITY_GUIDE}
 //
 // The per-mailbox also-visible-to list (hub_249, decision 2026-11-23; ownerEquivalent in src/lib/mail/access.ts):
 //   V_LISTED           a superadmin listed on a private mailbox sees it as the owner does on every surface: the Inbox list
@@ -83,11 +82,11 @@
 //   fourtimes      the time limit is four                                   {D_SCHED_MAX3}
 //   cameronalways  the signer is always Cameron                             {D_SIGNOFF_OWNER}
 //   linkhidden     a hidden Recent email line links to the message too      {D_CARD_LINK}
-// TAMPER=1 reddens the sum (25).
+// TAMPER=1 reddens the sum (24).
 const H = require('../agent/lib/harness.cjs')
 
 const S = 'lib/drafts/support.ts', C = 'lib/drafts/compose.ts', G = 'lib/drafts/gmail-drafts.ts', R = 'lib/drafts/rules.ts', V = 'lib/drafts/review.ts'
-const I = 'lib/drafts/inbox.ts', MG = 'lib/mail/google.ts', MP = 'lib/mail/priority.ts', SY = 'lib/mail/sync.ts'
+const I = 'lib/drafts/inbox.ts', MG = 'lib/mail/google.ts', SY = 'lib/mail/sync.ts'
 const AC = 'lib/mail/access.ts', AV = 'lib/mail/also-visible.ts', PV = 'lib/comms/privacy.ts', RE = 'lib/comms/recent-email.ts'
 const TAMPERS = {
   supportonly: [[R, "export const AUTO_DRAFT_CATEGORIES = ['lead', 'participant_support']", "export const AUTO_DRAFT_CATEGORIES = ['participant_support']"]],
@@ -114,11 +113,10 @@ const TAMPERS = {
   rejectat: [[R, "if (/[\\r\\n]/.test(raw) || raw.includes('@')) return undefined", "if (/[\\r\\n]/.test(raw)) return undefined"]],
   panesees: [[MG, "  return row.visibility === 'shared' && ctx.orgIds.includes(row.org_id)", '  return ctx.orgIds.includes(row.org_id)']],
   retiredback: [[C, ".eq('is_pinned', false).is('retired_at', null).order('reviewed_at'", ".eq('is_pinned', false).order('reviewed_at'"]],
-  guideanycat: [[MP, 'const hit = guide.find((g) => g.category === t.category)', 'const hit = guide.find(() => true)']],
 }
 const RED_OF = { wrongthread: ['D_THREAD'], sends: ['D_NOSEND'], storetext: ['D_NOTEXT'], nothanks: ['D_SKIP'], noscreen: ['D_STOP'], keepquote: ['D_LESSON'],
   showprivate: ['D_PRIVATE'], ignoremode: ['D_OFF'], needsall: ['D_NEEDS_REVIEW'], editsends: ['D_EDIT_UPDATES'], redraftblind: ['D_REDRAFT_HARDSTOP'],
-  rejectat: ['D_REJECT_LESSON'], panesees: ['D_PRIVATE_PANE'], retiredback: ['D_PIN_RETIRE'], guideanycat: ['D_PRIORITY_GUIDE'],
+  rejectat: ['D_REJECT_LESSON'], panesees: ['D_PRIVATE_PANE'], retiredback: ['D_PIN_RETIRE'],
   listedignored: ['V_LISTED'], listedanyone: ['V_UNLISTED'], listededits: ['V_OWNER_ONLY_EDITS'], inlinerule: ['V_ONE_RULE'],
   supportonly: ['D_ALL_CATEGORIES'], ondemandoff: ['D_ON_DEMAND'], fourtimes: ['D_SCHED_MAX3'], cameronalways: ['D_SIGNOFF_OWNER'], linkhidden: ['D_CARD_LINK'], autoignored: ['D_AUTO_SETTING'] }
 const active = H.selectors(TAMPERS)
@@ -463,37 +461,6 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
     const prompt = compose.systemPrompt('support', voice)
     check('D_PIN_RETIRE', p.status === 200 && r.status === 200 && prompt.includes('PINNED Cameron') && !prompt.includes('RETIRED Cameron') && voice.lessons.length === 21,
       { pin: p.status, retire: r.status, n: voice.lessons.length, pinned: prompt.includes('PINNED'), retired: prompt.includes('RETIRED') })
-  }
-
-  // D_PRIORITY_GUIDE
-  {
-    const REAL = Date.now(), daysAgo = (n) => new Date(REAL - n * 86_400_000).toISOString()
-    const W = world('on')
-    W.hub_mail_messages.push(
-      { id: 'pg1', connection_id: SHARED, from_address: 'Lee@Example.com', category: 'lead' },
-      { id: 'pg2', connection_id: SHARED, from_address: 'lee@example.com', category: 'scheduling' },
-      { id: 'pg3', connection_id: SHARED, from_address: 'kim@example.com', category: 'lead' },
-      { id: 'pg4', connection_id: SHARED, from_address: 'lee@example.com', category: 'lead' },
-      { id: 'new1', connection_id: SHARED, gmail_message_id: 'gm-new1', triage_attempts: 0 }, { id: 'new2', connection_id: SHARED, gmail_message_id: 'gm-new2', triage_attempts: 0 },
-      { id: 'new3', connection_id: SHARED, gmail_message_id: 'gm-new3', triage_attempts: 0 })
-    W.hub_priority_feedback = [
-      { id: 'f1', org_id: ORG, message_id: 'pg1', connection_id: SHARED, from_priority: 'normal', to_priority: 'low', reason: 'not_important', set_by: OWNER, created_at: daysAgo(30) },
-      { id: 'f2', org_id: ORG, message_id: 'pg2', connection_id: SHARED, from_priority: 'normal', to_priority: 'urgent', reason: 'deadline', set_by: OWNER, created_at: daysAgo(5) },
-      { id: 'f3', org_id: ORG, message_id: 'pg3', connection_id: SHARED, from_priority: 'normal', to_priority: 'urgent', reason: 'client', set_by: OWNER, created_at: daysAgo(2) },
-      { id: 'f4', org_id: ORG, message_id: 'pg4', connection_id: SHARED, from_priority: 'low', to_priority: 'urgent', reason: 'lead', set_by: OWNER, created_at: daysAgo(120) },
-    ]
-    const db = memDb(W, [])
-    const prio = (id) => W.hub_mail_messages.find((m) => m.id === id).priority
-    TRIAGE.calls.length = 0
-    TRIAGE.fromAddress = 'lee@example.com'; TRIAGE.category = 'lead'
-    await sync.triageOne(db, 'token', { id: 'new1', connection_id: SHARED, gmail_message_id: 'gm-new1', triage_attempts: 0 })
-    TRIAGE.fromAddress = 'lee@example.com'; TRIAGE.category = 'partner_outreach'
-    await sync.triageOne(db, 'token', { id: 'new2', connection_id: SHARED, gmail_message_id: 'gm-new2', triage_attempts: 0 })
-    TRIAGE.fromAddress = 'sam@example.com'; TRIAGE.category = 'lead'
-    await sync.triageOne(db, 'token', { id: 'new3', connection_id: SHARED, gmail_message_id: 'gm-new3', triage_attempts: 0 })
-    const lines = TRIAGE.calls[0] ?? []
-    check('D_PRIORITY_GUIDE', prio('new1') === 'low' && prio('new2') === 'normal' && prio('new3') === 'normal' && lines.length === 2 && lines.some((l) => /lead: changed from normal to low/.test(l))
-      && !lines.some((l) => /@|SECRETBODY/.test(l)) && (TRIAGE.calls[2] ?? []).length === 0, { new1: prio('new1'), new2: prio('new2'), new3: prio('new3'), lines })
   }
 
   // ── the also-visible-to list ──

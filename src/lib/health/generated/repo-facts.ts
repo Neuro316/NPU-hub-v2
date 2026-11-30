@@ -69,6 +69,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_248_text_waiting_kind',
     'hub_249_mailbox_also_visible_to',
     'hub_250_contact_resolutions',
+    'hub_251_priority_feedback_v2',
     'shipit_projects'
   ],
   guards: [
@@ -151,6 +152,7 @@ export const REPO_FACTS: RepoFacts = {
     '246',
     '247',
     '248',
-    '249'
+    '249',
+    '251'
   ]
 }
