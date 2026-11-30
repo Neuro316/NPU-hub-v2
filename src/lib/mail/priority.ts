@@ -1,56 +1,107 @@
 // src/lib/mail/priority.ts
-// The Inbox priority pill and what triage learns from it (feat/drafts-inbox-review, hub_247).
-//   a correction   one hub_priority_feedback row: ids, the old and the new priority, a reason code, who and when.
-//                  No email text, and no address: the sender is reached through message_id.
-//   the guide      when triage sets the priority of a new email, the org's corrections from the last 90 days for
-//                  the SAME sender address are read (sender address only, never a subject or a body). The ones for
-//                  the SAME category as triage's answer decide: the newest one's priority wins. They are also given
-//                  to the model as plain lines (category, from, to, reason), so its summary reads the same way.
+// The Inbox priority control and what triage learns from it (inbox learning build 1, hub_251,
+// docs/plans/hub-inbox-learning-rulings.md).
+//   a correction   one hub_priority_feedback row, written when a person's save changes the priority or the category:
+//                  the sender address and domain, what triage said and what the person chose (priority and category),
+//                  a reason key, who and when. No subject, summary or body.
+//   the lookup     before triage calls the model, up to MAX_CORRECTIONS corrections from the SAME connection only
+//                  (a private mailbox's corrections never inform another mailbox): same sender address first, then
+//                  same sender domain, then same agent category, newest first within each tier.
+//   the block      they reach the model as data lines (sender, category, agent said X / owner chose Y, reason) in a
+//                  fenced <past_corrections> block. The model's answer is stored as is: nothing overrides it after.
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { CATEGORIES, type Category } from '@/lib/mail/triage'
 
 export const PRIORITY_VALUES = ['urgent', 'normal', 'low'] as const
 export type PriorityValue = (typeof PRIORITY_VALUES)[number]
-export const PRIORITY_REASONS = ['deadline', 'client', 'lead', 'partner', 'not_important'] as const
+export const PRIORITY_REASONS = ['key_relationship', 'revenue', 'time_sensitive', 'can_wait', 'not_for_me'] as const
 export type PriorityReason = (typeof PRIORITY_REASONS)[number]
-export const REASON_TEXT: Record<PriorityReason, string> = {
-  deadline: 'deadline', client: 'client', lead: 'lead', partner: 'partner', not_important: 'not important',
+export const REASON_LABEL: Record<PriorityReason, string> = {
+  key_relationship: 'Key relationship', revenue: 'Revenue at stake', time_sensitive: 'Time-sensitive', can_wait: 'Can wait', not_for_me: 'Not for me',
 }
-export const GUIDE_DAYS = 90
+export const MAX_CORRECTIONS = 15
 
-export interface Correction { category: string | null; from_priority: string | null; to_priority: PriorityValue; reason: string | null; created_at: string }
-
-const lower = (s: unknown) => String(s ?? '').trim().toLowerCase()
-const escLike = (s: string) => s.replace(/[\\%_]/g, (x) => '\\' + x)
-
-/** The org's corrections for one sender address, newest first, from the last GUIDE_DAYS days. Empty on any read error
- *  (before hub_247 is applied the table is missing, and triage goes on as before). */
-export async function loadGuide(db: SupabaseClient, connectionId: string, fromAddress: string | null, now: number): Promise<Correction[]> {
-  const addr = lower(fromAddress)
-  if (!addr.includes('@')) return []
-  const { data: conn } = await db.from('hub_mail_connections').select('org_id').eq('id', connectionId).maybeSingle()
-  const orgId = (conn as any)?.org_id
-  if (!orgId) return []
-  const since = new Date(now - GUIDE_DAYS * 86_400_000).toISOString()
-  const { data: fb, error } = await db.from('hub_priority_feedback').select('message_id, from_priority, to_priority, reason, created_at')
-    .eq('org_id', orgId).gte('created_at', since).order('created_at', { ascending: false }).limit(200)
-  if (error || !fb?.length) return []
-  const ids = Array.from(new Set((fb as any[]).map((f) => f.message_id)))
-  const { data: msgs, error: mErr } = await db.from('hub_mail_messages').select('id, category').in('id', ids).ilike('from_address', escLike(addr))
-  if (mErr || !msgs?.length) return []
-  const cat = new Map((msgs as any[]).map((m) => [m.id as string, (m.category ?? null) as string | null]))
-  return (fb as any[]).filter((f) => cat.has(f.message_id) && PRIORITY_VALUES.includes(f.to_priority))
-    .map((f) => ({ category: cat.get(f.message_id) ?? null, from_priority: f.from_priority ?? null, to_priority: f.to_priority, reason: f.reason ?? null, created_at: f.created_at }))
+export interface Correction {
+  id: string
+  sender_address: string | null
+  agent_priority: string | null
+  user_priority: string
+  agent_category: string | null
+  user_category: string
+  reason: string | null
+  created_at: string
 }
 
-/** Triage's priority, corrected by the newest correction for the same category (the guide is newest first). */
-export function applyGuide<T extends { category: string; priority: string }>(t: T, guide: Correction[]): T & { guided: boolean } {
-  const hit = guide.find((g) => g.category === t.category)
-  return hit && hit.to_priority !== t.priority ? { ...t, priority: hit.to_priority, guided: true } : { ...t, guided: false }
+const COLS = 'id, sender_address, sender_domain, agent_priority, user_priority, agent_category, user_category, reason, created_at'
+const isReason = (r: unknown): r is PriorityReason => (PRIORITY_REASONS as readonly unknown[]).includes(r)
+
+/** The lower-case sender address and its domain, or nulls when the address is not usable. */
+export function senderParts(from: unknown): { address: string | null; domain: string | null } {
+  const address = String(from ?? '').trim().toLowerCase()
+  const at = address.lastIndexOf('@')
+  if (at < 1 || at === address.length - 1 || /\s/.test(address)) return { address: null, domain: null }
+  return { address, domain: address.slice(at + 1) }
 }
 
-/** The lines the model reads: category and priorities only. */
-export function guideLines(guide: Correction[]): string[] {
-  return guide.slice(0, 10).map((g) => `- ${g.category ?? 'uncategorised'}: changed from ${g.from_priority ?? 'unset'} to ${g.to_priority}${g.reason && (PRIORITY_REASONS as readonly string[]).includes(g.reason) ? ` (${REASON_TEXT[g.reason as PriorityReason]})` : ''}`)
+/** Up to MAX_CORRECTIONS corrections for new mail from fromAddress, from THIS connection only. [] on any read error. */
+export async function loadCorrections(db: SupabaseClient, connectionId: string, fromAddress: string | null): Promise<Correction[]> {
+  const { address, domain } = senderParts(fromAddress)
+  // every read goes through this one query: the connection filter lives in one place
+  const scoped = () => db.from('hub_priority_feedback').select(COLS).eq('connection_id', connectionId)
+  const out: Correction[] = []
+  const seen = new Set<string>()
+  const take = (rows: any[] | null) => {
+    for (const r of rows ?? []) {
+      if (out.length >= MAX_CORRECTIONS || seen.has(r.id)) continue
+      seen.add(r.id)
+      out.push({ id: r.id, sender_address: r.sender_address ?? null, agent_priority: r.agent_priority ?? null, user_priority: r.user_priority,
+        agent_category: r.agent_category ?? null, user_category: r.user_category, reason: r.reason ?? null, created_at: r.created_at })
+    }
+  }
+  try {
+    if (address) {
+      const { data, error } = await scoped().eq('sender_address', address).order('created_at', { ascending: false }).limit(MAX_CORRECTIONS)
+      if (error) return []
+      take(data as any[])
+    }
+    if (domain && out.length < MAX_CORRECTIONS) {
+      const { data, error } = await scoped().eq('sender_domain', domain).order('created_at', { ascending: false }).limit(MAX_CORRECTIONS)
+      if (error) return []
+      take(data as any[])
+    }
+    // tier 3: there is no category before the call, so the hint is the newest agent category already found
+    const hint = out.find((c) => c.agent_category)?.agent_category
+    if (hint && out.length < MAX_CORRECTIONS) {
+      const { data, error } = await scoped().eq('agent_category', hint).order('created_at', { ascending: false }).limit(MAX_CORRECTIONS)
+      if (error) return []
+      take(data as any[])
+    }
+  } catch {
+    return []
+  }
+  return out
+}
+
+/** The lines the model reads: sender, category and priority (agent vs owner), reason. Never a subject or body. */
+export function correctionLines(cs: Correction[]): string[] {
+  const clean = (s: string | null) => (s ?? 'unknown').replace(/[<>\r\n]/g, '').slice(0, 200)
+  return cs.slice(0, MAX_CORRECTIONS).map((c) =>
+    `- sender: ${clean(c.sender_address)}; category: agent said ${c.agent_category ?? 'unset'}, owner chose ${c.user_category}; ` +
+    `priority: agent said ${c.agent_priority ?? 'unset'}, owner chose ${c.user_priority}; reason: ${isReason(c.reason) ? REASON_LABEL[c.reason] : 'none given'}`)
+}
+
+/** A PATCH body's priority, category and reason, checked against their lists. */
+export function parseCorrection(body: any):
+  | { ok: true; priority: PriorityValue | null; category: Category | null; reason: PriorityReason | null }
+  | { ok: false; error: string } {
+  const priority = body.priority === undefined ? null : PRIORITY_VALUES.find((p) => p === body.priority)
+  if (priority === undefined) return { ok: false, error: 'Priority must be urgent, normal or low.' }
+  const category = body.category === undefined ? null : CATEGORIES.find((c) => c === body.category)
+  if (category === undefined) return { ok: false, error: 'Unknown category.' }
+  const reason = body.reason == null ? null : PRIORITY_REASONS.find((r) => r === body.reason)
+  if (reason === undefined) return { ok: false, error: 'Unknown reason.' }
+  if (!priority && !category) return { ok: false, error: 'Choose a priority or a category.' }
+  return { ok: true, priority, category, reason }
 }
 
 const MEANS: Record<PriorityValue, string> = {
@@ -58,13 +109,12 @@ const MEANS: Record<PriorityValue, string> = {
   normal: 'needs attention this week',
   low: 'no action needed',
 }
-/** "Why this priority" in the review pane: a person's correction, or triage's rule for that level. */
+/** "Why this priority" in the review pane: a person's choice, or triage's rule for that level. */
 export function priorityWhy(priority: string | null, category: string | null, correction: { reason: string | null; byViewer: boolean } | null): string {
-  if (!priority) return 'Not classified yet.'
-  const p = (PRIORITY_VALUES as readonly string[]).includes(priority) ? (priority as PriorityValue) : null
+  const p = PRIORITY_VALUES.find((x) => x === priority)
   if (!p) return 'Not classified yet.'
   if (correction) {
-    const why = correction.reason && (PRIORITY_REASONS as readonly string[]).includes(correction.reason) ? `: ${REASON_TEXT[correction.reason as PriorityReason]}` : ''
+    const why = isReason(correction.reason) ? `: ${REASON_LABEL[correction.reason]}` : ''
     return `Set to ${p} by ${correction.byViewer ? 'you' : 'a teammate'}${why}.`
   }
   return `Triage marked it ${p} (${MEANS[p]})${category ? ` as ${category.replace(/_/g, ' ')}` : ''}.`

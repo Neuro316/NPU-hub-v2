@@ -3,7 +3,8 @@
 // Everything here follows the Inbox's mailbox rule (canSee in src/lib/mail/google.ts: a private mailbox to its owner,
 // a shared one to superadmins of its org). A private mailbox's message, draft and lesson are never returned to anyone
 // else, and its Gmail is never called for them.
-//   reviewQueue   the messages that need review: a hub_drafts row in REVIEW_STATUSES (drafted, needs_person) only
+//   reviewQueue   the messages that need review: a hub_drafts row in REVIEW_STATUSES (drafted, needs_person), and
+//                 the message not marked done (Handled, ruling 10 of hub-inbox-learning-rulings.md)
 //   draftBadges   the draft badge of each listed message
 //   reviewPane    one message: the email (metadata and the AI summary), what the drafter looked at (metadata only,
 //                 nothing quoted from mail), the draft read live from Gmail (in memory, never stored), why it was
@@ -31,7 +32,12 @@ export async function reviewQueue(v: InboxViewer, connectionIds?: string[]): Pro
   const { data, error } = await v.db.from('hub_drafts').select('source_id, connection_id, status')
     .in('connection_id', ids).eq('source_table', 'hub_mail_messages').in('status', REVIEW_STATUSES).limit(500)
   if (error) throw new Error(`hub_drafts read: ${error.code ?? 'unknown'}`)
-  const messageIds = Array.from(new Set(((data ?? []) as any[]).filter((r) => ids.includes(r.connection_id)).map((r) => r.source_id as string)))
+  const drafted = Array.from(new Set(((data ?? []) as any[]).filter((r) => ids.includes(r.connection_id)).map((r) => r.source_id as string)))
+  if (!drafted.length) return { count: 0, messageIds: [] }
+  // a message marked Handled leaves Needs review; its draft row is not touched here (that is build 2's)
+  const { data: open, error: oErr } = await v.db.from('hub_mail_messages').select('id').in('id', drafted).neq('status', 'done')
+  if (oErr) throw new Error(`hub_mail_messages read: ${oErr.code ?? 'unknown'}`)
+  const messageIds = ((open ?? []) as any[]).map((r) => r.id as string)
   return { count: messageIds.length, messageIds }
 }
 
@@ -44,19 +50,20 @@ export async function draftBadges(db: SupabaseClient, messageIds: string[]): Pro
   return out
 }
 
-/** message id -> who last set its priority by hand ('you' or 'teammate'). Empty before hub_247. */
+/** message id -> who last set its priority or category by hand ('you' or 'teammate'). Empty before hub_251. */
 export async function prioritySetters(db: SupabaseClient, viewerId: string, messageIds: string[]): Promise<Map<string, { by: 'you' | 'teammate'; reason: string | null }>> {
   const out = new Map<string, { by: 'you' | 'teammate'; reason: string | null }>()
   if (!messageIds.length) return out
-  const { data, error } = await db.from('hub_priority_feedback').select('message_id, set_by, reason, created_at').in('message_id', messageIds).order('created_at', { ascending: false })
+  const { data, error } = await db.from('hub_priority_feedback').select('message_id, created_by, reason, created_at').in('message_id', messageIds).order('created_at', { ascending: false })
   if (error) return out
-  for (const r of (data ?? []) as any[]) if (!out.has(r.message_id)) out.set(r.message_id, { by: r.set_by === viewerId ? 'you' : 'teammate', reason: r.reason ?? null })
+  for (const r of (data ?? []) as any[]) if (!out.has(r.message_id)) out.set(r.message_id, { by: r.created_by === viewerId ? 'you' : 'teammate', reason: r.reason ?? null })
   return out
 }
 
 export interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
-    priority: string | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string }
+    priority: string | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
+    agent_priority: string | null; agent_category: string | null }
   looked_at: {
     contact: { id: string; name: string } | null
     pipelines: Array<{ pipeline: string; stage: string }>
@@ -83,8 +90,9 @@ const fmtDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { mont
 /** One message's review pane. null when the caller may not see it (the route answers 404). */
 export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (connectionId: string) => Promise<Mailbox>, now: number): Promise<Pane | null> {
   const { db } = v
-  const { data: m } = await db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, from_address, from_name, subject, received_at, created_at, category, priority, summary, suggested_action')
-    .eq('id', messageId).maybeSingle()
+  const PANE_COLS = 'id, connection_id, gmail_thread_id, from_address, from_name, subject, received_at, created_at, category, priority, summary, suggested_action'
+  let { data: m, error: mErr } = await db.from('hub_mail_messages').select(`${PANE_COLS}, agent_priority, agent_category`).eq('id', messageId).maybeSingle()
+  if (missing(mErr)) ({ data: m } = await db.from('hub_mail_messages').select(PANE_COLS).eq('id', messageId).maybeSingle())
   const msg = m as any
   if (!msg) return null
   const box = await loadVisible(ctxOf(v), msg.connection_id) as MailConnectionRow | null
@@ -97,6 +105,7 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
     received_at: msg.received_at ?? msg.created_at, category: msg.category ?? null, priority: msg.priority ?? null, summary: msg.summary ?? null,
     suggested_action: msg.suggested_action ?? null, why_priority: priorityWhy(msg.priority ?? null, msg.category ?? null, set ? { reason: set.reason, byViewer: set.by === 'you' } : null),
     priority_set_by: set?.by ?? null,
+    agent_priority: msg.agent_priority ?? null, agent_category: msg.agent_category ?? null,
     gmail_url: `https://mail.google.com/mail/?authuser=${encodeURIComponent(box.email_address)}#all/${msg.gmail_thread_id}`,
   }
 
@@ -175,7 +184,8 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
 export interface Learning {
   mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number }>
   lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean }>
-  corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; from_priority: string | null; to_priority: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
+  corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; agent_priority: string | null; user_priority: string
+    agent_category: string | null; user_category: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
   pin_ready: boolean
 }
 
@@ -217,14 +227,15 @@ export async function learning(v: InboxViewer, now: number): Promise<Learning> {
     is_pinned: !!l.is_pinned, retired: !!l.retired_at,
   }))
 
-  const { data: fb, error: fErr } = await db.from('hub_priority_feedback').select('id, message_id, connection_id, from_priority, to_priority, reason, set_by, created_at')
+  const { data: fb, error: fErr } = await db.from('hub_priority_feedback').select('id, message_id, connection_id, sender_address, agent_priority, user_priority, agent_category, user_category, reason, created_by, created_at')
     .in('connection_id', ids).order('created_at', { ascending: false }).limit(50)
   if (!fErr && fb?.length) {
-    const { data: ms } = await db.from('hub_mail_messages').select('id, from_address, subject').in('id', (fb as any[]).map((f) => f.message_id))
+    const { data: ms } = await db.from('hub_mail_messages').select('id, subject').in('id', (fb as any[]).map((f) => f.message_id))
     const meta = new Map(((ms ?? []) as any[]).map((x) => [x.id, x]))
     out.corrections = (fb as any[]).filter((f) => byId.has(f.connection_id)).map((f) => ({
-      id: f.id, mailbox: byId.get(f.connection_id)!.email_address, from_address: meta.get(f.message_id)?.from_address ?? null, subject: meta.get(f.message_id)?.subject ?? null,
-      from_priority: f.from_priority ?? null, to_priority: f.to_priority, reason: f.reason ?? null, by: f.set_by === v.userId ? 'you' : 'teammate', at: f.created_at,
+      id: f.id, mailbox: byId.get(f.connection_id)!.email_address, from_address: f.sender_address ?? null, subject: meta.get(f.message_id)?.subject ?? null,
+      agent_priority: f.agent_priority ?? null, user_priority: f.user_priority, agent_category: f.agent_category ?? null, user_category: f.user_category,
+      reason: f.reason ?? null, by: f.created_by === v.userId ? 'you' : 'teammate', at: f.created_at,
     }))
   }
   return out

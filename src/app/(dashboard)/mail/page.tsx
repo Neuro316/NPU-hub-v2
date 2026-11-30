@@ -8,12 +8,14 @@
 // not see shows the pane's normal not-found state.
 // The Hub never sends: an approved draft waits in Gmail. What is listed is decided by /api/mail/messages under the
 // mailbox visibility rules.
+// Every row has Handled (the done status; inbox learning ruling 10): one tap, in every view, nothing in Gmail. A handled
+// row leaves Needs review; Reopen returns it to new. The priority pill opens the priority control (ruling 1).
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Inbox, ExternalLink, Check, Eye, RotateCcw, AlertTriangle, Loader2 } from 'lucide-react'
 import { ReviewPane, BADGE_STYLE } from '@/components/mail/review-pane'
 import { LearningTab } from '@/components/mail/learning-tab'
-import { PriorityPill } from '@/components/mail/priority-pill'
+import { PriorityPill, CATEGORIES, type PrioritySaved } from '@/components/mail/priority-pill'
 
 interface Mailbox { id: string; email_address: string; visibility: 'private' | 'shared'; status: string }
 interface Message {
@@ -25,6 +27,8 @@ interface Message {
   received_at: string
   category: string | null
   priority: 'urgent' | 'normal' | 'low' | null
+  agent_priority: string | null
+  agent_category: string | null
   summary: string | null
   suggested_action: string | null
   status: 'new' | 'seen' | 'done'
@@ -37,10 +41,6 @@ interface Message {
 }
 const REVIEW = ['drafted', 'needs_person']
 
-const CATEGORIES = [
-  'scheduling', 'lead', 'participant_support', 'partner_outreach', 'personal', 'legal_financial',
-  'clinical', 'vendor_billing', 'security_alert', 'newsletter', 'spam',
-]
 const label = (s: string) => s.replace(/_/g, ' ')
 
 export default function MailInboxPage() {
@@ -101,9 +101,16 @@ export default function MailInboxPage() {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id, status }),
       })
       if (res.ok) {
-        setMessages(prev => filters.status && filters.status !== status
-          ? prev.filter(x => x.id !== m.id)
-          : prev.map(x => (x.id === m.id ? { ...x, status } : x)))
+        // Handled leaves Needs review (and its count); Reopen of a row with a draft waiting puts it back in the count
+        const leaves = (filters.status && filters.status !== status) || (tab === 'review' && status === 'done')
+        setMessages(prev => (leaves ? prev.filter(x => x.id !== m.id) : prev.map(x => (x.id === m.id ? { ...x, status } : x))))
+        if (leaves) setSelected(s => (s === m.id ? null : s))
+        const waiting = REVIEW.includes(m.draft_status ?? '')
+        const delta = waiting && status === 'done' && m.status !== 'done' ? -1 : waiting && m.status === 'done' && status !== 'done' ? 1 : 0
+        if (delta) {
+          setNeedsReview(n => (n === null ? n : Math.max(0, n + delta)))
+          window.dispatchEvent(new Event('hub:mail-review-changed'))
+        }
       } else {
         const data = await res.json().catch(() => ({}))
         setError(data.error || 'The status could not be saved.')
@@ -113,11 +120,12 @@ export default function MailInboxPage() {
     }
   }
 
-  const changed = (id: string, u: { draft_status?: string | null; priority?: Message['priority']; priority_set_by?: 'you' }) => {
+  const changed = (id: string, u: { draft_status?: string | null } & Partial<PrioritySaved>) => {
     setMessages(prev => prev.map(x => {
       if (x.id !== id) return x
       const next = { ...x }
       if (u.priority) { next.priority = u.priority; next.priority_set_by = u.priority_set_by ?? x.priority_set_by }
+      if (u.category) next.category = u.category
       if (u.draft_status !== undefined) {
         const was = REVIEW.includes(x.draft_status ?? ''), now = REVIEW.includes(u.draft_status ?? '')
         if (was !== now) {
@@ -227,22 +235,23 @@ export default function MailInboxPage() {
                 <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
                   {m.draft_badge && <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${BADGE_STYLE[m.draft_badge] ?? ''}`}>{m.draft_badge}</span>}
                   {m.category && <span className="px-1.5 py-0.5 rounded border border-gray-100 bg-gray-50 text-[10px] text-gray-600">{label(m.category)}</span>}
-                  {m.triage === 'done' && <PriorityPill messageId={m.id} priority={m.priority} setBy={m.priority_set_by} onSaved={(p, by) => changed(m.id, { priority: p, priority_set_by: by })} />}
+                  {m.triage === 'done' && <PriorityPill messageId={m.id} priority={m.priority} category={m.category} agentPriority={m.agent_priority}
+                    agentCategory={m.agent_category} setBy={m.priority_set_by} onSaved={u => changed(m.id, u)} />}
                   <span className="text-[10px] text-gray-400">{m.mailbox}</span>
                 </div>
               </div>
-              <div className={`flex items-center gap-1 flex-shrink-0 ${selected ? 'lg:hidden' : ''}`} onClick={e => e.stopPropagation()}>
-                <a href={m.gmail_url} target="_blank" rel="noopener noreferrer" title="Open in Gmail" className={small}>
+              <div className="flex items-center gap-1 flex-shrink-0 flex-wrap justify-end" onClick={e => e.stopPropagation()}>
+                <a href={m.gmail_url} target="_blank" rel="noopener noreferrer" title="Open in Gmail" className={`${small} ${selected ? 'lg:hidden' : ''}`}>
                   <ExternalLink size={10} /> Gmail
                 </a>
                 {m.status === 'new' && (
-                  <button onClick={() => setStatus(m, 'seen')} disabled={busy === m.id} title="Mark seen" className={small}>
+                  <button onClick={() => setStatus(m, 'seen')} disabled={busy === m.id} title="Mark seen" className={`${small} ${selected ? 'lg:hidden' : ''}`}>
                     <Eye size={10} /> Seen
                   </button>
                 )}
                 {m.status !== 'done' ? (
-                  <button onClick={() => setStatus(m, 'done')} disabled={busy === m.id} title="Mark done" className={small}>
-                    <Check size={10} /> Done
+                  <button onClick={() => setStatus(m, 'done')} disabled={busy === m.id} title="Handled: nothing is sent or changed in Gmail" className={small}>
+                    <Check size={10} /> Handled
                   </button>
                 ) : (
                   <button onClick={() => setStatus(m, 'new')} disabled={busy === m.id} title="Mark new again" className={small}>

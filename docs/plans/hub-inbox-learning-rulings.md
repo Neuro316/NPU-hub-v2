@@ -156,8 +156,9 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
 | `src/lib/drafts/inbox.ts` (`reviewQueue`) | Needs review leaves out messages whose status is `done` |
 | `src/lib/drafts/inbox.ts`, `src/components/mail/learning-tab.tsx` | Read the new feedback columns |
 | `scripts/mail/priority-tamper.cjs` | New harness (section 4) |
-| `scripts/drafts/drafts-tamper.cjs` | `D_PRIORITY_GUIDE` updated: no override, same connection only |
-| `scripts/verify.cjs` | Register the harness and its selectors |
+| `scripts/drafts/drafts-tamper.cjs` | `D_PRIORITY_GUIDE` and `guideanycat` removed: they tested the override that ruling 6 removes. What triage reads is now `P_SAME_CONNECTION_ONLY`. |
+| `scripts/agent/lib/harness.cjs` | Compiles `app/api/mail/messages/route.ts`, so the harness drives the real route |
+| `scripts/verify.cjs` | Register the harness and its selectors; drop `guideanycat` |
 
 ## 4. Harness `scripts/mail/priority-tamper.cjs`
 

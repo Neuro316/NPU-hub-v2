@@ -6,11 +6,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { AlertTriangle, ArrowLeft, Check, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, X } from 'lucide-react'
-import { PriorityPill, type Priority } from './priority-pill'
+import { PriorityPill, type Priority, type PrioritySaved } from './priority-pill'
 
 interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
-    priority: Priority | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string }
+    priority: Priority | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
+    agent_priority: string | null; agent_category: string | null }
   looked_at: { contact: { id: string; name: string } | null; pipelines: Array<{ pipeline: string; stage: string }>; university: string | null; calendar: string | null; recent_threads: number }
   draft: null | { id: string; status: string; badge: string | null; reason: string | null; url: string | null; live: { from: string; to: string; text: string } | null
     live_error: string | null; why: string | null; lesson: string | null; lesson_pending: boolean }
@@ -32,7 +33,7 @@ export function ReviewPane({ messageId, onClose, onChanged }: {
   messageId: string
   onClose: () => void
   /** after an action: the message's new draft status (null when unchanged), and its priority when that changed */
-  onChanged: (u: { draft_status?: string | null; priority?: Priority; priority_set_by?: 'you' }) => void
+  onChanged: (u: { draft_status?: string | null } & Partial<PrioritySaved>) => void
 }) {
   const [pane, setPane] = useState<Pane | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -116,8 +117,8 @@ export function ReviewPane({ messageId, onClose, onChanged }: {
             <p className="text-[10px] text-gray-400 mt-0.5">To {pane.email.mailbox} · {new Date(pane.email.received_at).toLocaleString()}</p>
             <div className="flex items-center gap-1.5 mt-2 flex-wrap">
               {pane.email.category && <span className="px-1.5 py-0.5 rounded border border-gray-100 bg-gray-50 text-[10px] text-gray-600">{label(pane.email.category)}</span>}
-              <PriorityPill messageId={pane.email.id} priority={pane.email.priority} setBy={pane.email.priority_set_by}
-                onSaved={(p, by) => { onChanged({ priority: p, priority_set_by: by }); load() }} />
+              <PriorityPill messageId={pane.email.id} priority={pane.email.priority} category={pane.email.category} agentPriority={pane.email.agent_priority}
+                agentCategory={pane.email.agent_category} setBy={pane.email.priority_set_by} onSaved={u => { onChanged(u); load() }} />
             </div>
             {pane.email.summary && <p className="text-xs text-np-dark mt-2">{pane.email.summary}</p>}
             {pane.email.suggested_action && <p className="text-[11px] text-gray-400 mt-1">Suggested: {pane.email.suggested_action}</p>}
