@@ -3,15 +3,18 @@
 // The Inbox review pane (feat/drafts-inbox-review): beside the list on desktop, full screen on a phone.
 // Top to bottom: the email, what the drafter looked at (metadata only), the draft read live from Gmail, why it was
 // written that way, then Approve, Edit, Redraft and Reject. The Hub never sends: an approved draft waits in Gmail.
+// Every pane ends with Handled (inbox learning rulings 10 and 11): the same status change as the row button, never a
+// rejection and never a lesson. It closes the pane; on an email already done the pane shows Reopen instead.
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowLeft, Check, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Check, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, RotateCcw, X } from 'lucide-react'
+import { handledFromPane, markStatus, type StatusResult } from '@/lib/mail/handled-client'
 import { PriorityPill, type Priority, type PrioritySaved } from './priority-pill'
 
 interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
     priority: Priority | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
-    agent_priority: string | null; agent_category: string | null }
+    agent_priority: string | null; agent_category: string | null; status: 'new' | 'seen' | 'done' }
   looked_at: { contact: { id: string; name: string } | null; pipelines: Array<{ pipeline: string; stage: string }>; university: string | null; calendar: string | null; recent_threads: number }
   draft: null | { id: string; status: string; badge: string | null; reason: string | null; url: string | null; live: { from: string; to: string; text: string } | null
     live_error: string | null; why: string | null; lesson: string | null; lesson_pending: boolean }
@@ -29,9 +32,11 @@ const LINE_MAX = 199
 const lineProblem = (s: string) => (s.length > LINE_MAX ? 'Keep it under 200 characters.' : s.includes('@') ? 'No @ (no addresses).' : /[\r\n]/.test(s) ? 'One line only.' : null)
 const label = (s: string) => s.replace(/_/g, ' ')
 
-export function ReviewPane({ messageId, onClose, onChanged }: {
+export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   messageId: string
   onClose: () => void
+  /** after Handled or Reopen: the ids whose status changed and the new Needs review count */
+  onStatus: (r: StatusResult) => void
   /** after an action: the message's new draft status (null when unchanged), and its priority when that changed */
   onChanged: (u: { draft_status?: string | null } & Partial<PrioritySaved>) => void
 }) {
@@ -66,6 +71,32 @@ export function ReviewPane({ messageId, onClose, onChanged }: {
       onChanged({ draft_status: data.status })
       if (action === 'edit') setLearned(true)
       setMode('view')
+      await load()
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  // Handled: status done for this email (and the earlier open ones in its thread), then the pane closes. Not a rejection.
+  const handled = async () => {
+    if (!pane) return
+    setBusy('handled'); setError(null)
+    try {
+      const r = await handledFromPane(pane, fetch)
+      if (!r.ok) { setError(r.error); return }
+      onStatus(r)
+      onClose()
+    } finally {
+      setBusy(null)
+    }
+  }
+  const reopen = async () => {
+    if (!pane) return
+    setBusy('reopen'); setError(null)
+    try {
+      const r = await markStatus(pane.email.id, 'new', fetch)
+      if (!r.ok) { setError(r.error); return }
+      onStatus(r)
       await load()
     } finally {
       setBusy(null)
@@ -160,7 +191,7 @@ export function ReviewPane({ messageId, onClose, onChanged }: {
             {d?.status === 'needs_person' && (
               <div className="px-3 py-2 rounded-lg bg-red-50 text-red-700 text-xs">
                 <p className="font-semibold">Needs a person: {d.reason}</p>
-                <p className="mt-0.5 text-red-600">The Hub does not draft these. Answer it yourself in Gmail, then dismiss it here.</p>
+                <p className="mt-0.5 text-red-600">The Hub does not draft these. Answer it yourself in Gmail, then mark it Handled here.</p>
               </div>
             )}
             {d && !open && d.status !== 'needs_person' && <p className="text-xs text-gray-500">{d.status === 'sent' ? 'Sent from Gmail.' : d.status === 'rejected' ? 'Rejected. The Gmail draft was deleted.' : ''}</p>}
@@ -231,10 +262,18 @@ export function ReviewPane({ messageId, onClose, onChanged }: {
                 <p className="text-[10px] text-gray-400">The Gmail draft is deleted. Your reason becomes a lesson the next drafts read.</p>
               </div>
             )}
-            {d?.status === 'needs_person' && mode === 'view' && (
-              <div className="flex gap-1.5 mt-3">
-                <button onClick={() => act('reject')} disabled={!!busy} className={btn}><Check size={11} /> I answered it, dismiss</button>
-              </div>
+          </div>
+
+          {/* Handled: on every pane, with or without a draft */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {pane.email.status !== 'done' ? (
+              <button onClick={handled} disabled={!!busy} className={btn} title="Nothing is sent or changed in Gmail">
+                {busy === 'handled' ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />} Handled
+              </button>
+            ) : (
+              <button onClick={reopen} disabled={!!busy} className={btn} title="Mark it new again">
+                {busy === 'reopen' ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />} Reopen
+              </button>
             )}
           </div>
         </>}

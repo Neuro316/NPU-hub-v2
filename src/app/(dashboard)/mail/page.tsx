@@ -16,6 +16,7 @@ import { Inbox, ExternalLink, Check, Eye, RotateCcw, AlertTriangle, Loader2 } fr
 import { ReviewPane, BADGE_STYLE } from '@/components/mail/review-pane'
 import { LearningTab } from '@/components/mail/learning-tab'
 import { PriorityPill, CATEGORIES, type PrioritySaved } from '@/components/mail/priority-pill'
+import { markStatus, type StatusResult } from '@/lib/mail/handled-client'
 
 interface Mailbox { id: string; email_address: string; visibility: 'private' | 'shared'; status: string }
 interface Message {
@@ -94,27 +95,25 @@ export default function MailInboxPage() {
 
   useEffect(() => { load() }, [load])
 
+  // Handled, Reopen and Seen, from a row or the pane. Handled may close earlier emails of the same thread too: every id
+  // the server closed leaves Needs review (or a status filter that no longer matches), and the count is the server's.
+  const applyStatus = (r: StatusResult) => {
+    const ids = new Set(r.closed)
+    const leaves = (filters.status && filters.status !== r.status) || (tab === 'review' && r.status === 'done')
+    setMessages(prev => (leaves ? prev.filter(x => !ids.has(x.id)) : prev.map(x => (ids.has(x.id) ? { ...x, status: r.status } : x))))
+    if (leaves) setSelected(s => (s && ids.has(s) ? null : s))
+    if (r.needs_review !== null && r.needs_review !== needsReview) {
+      setNeedsReview(r.needs_review)
+      window.dispatchEvent(new Event('hub:mail-review-changed'))
+    }
+  }
+
   const setStatus = async (m: Message, status: Message['status']) => {
     setBusy(m.id)
     try {
-      const res = await fetch('/api/mail/messages', {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id, status }),
-      })
-      if (res.ok) {
-        // Handled leaves Needs review (and its count); Reopen of a row with a draft waiting puts it back in the count
-        const leaves = (filters.status && filters.status !== status) || (tab === 'review' && status === 'done')
-        setMessages(prev => (leaves ? prev.filter(x => x.id !== m.id) : prev.map(x => (x.id === m.id ? { ...x, status } : x))))
-        if (leaves) setSelected(s => (s === m.id ? null : s))
-        const waiting = REVIEW.includes(m.draft_status ?? '')
-        const delta = waiting && status === 'done' && m.status !== 'done' ? -1 : waiting && m.status === 'done' && status !== 'done' ? 1 : 0
-        if (delta) {
-          setNeedsReview(n => (n === null ? n : Math.max(0, n + delta)))
-          window.dispatchEvent(new Event('hub:mail-review-changed'))
-        }
-      } else {
-        const data = await res.json().catch(() => ({}))
-        setError(data.error || 'The status could not be saved.')
-      }
+      const r = await markStatus(m.id, status, fetch)
+      if (r.ok) applyStatus(r)
+      else setError(r.error)
     } finally {
       setBusy(null)
     }
@@ -273,7 +272,7 @@ export default function MailInboxPage() {
       </div>
       {selected && (
         <div className="lg:sticky lg:top-4 min-w-0">
-          <ReviewPane messageId={selected} onClose={() => setSelected(null)} onChanged={u => changed(selected, u)} />
+          <ReviewPane messageId={selected} onClose={() => setSelected(null)} onChanged={u => changed(selected, u)} onStatus={applyStatus} />
         </div>
       )}
       </div>

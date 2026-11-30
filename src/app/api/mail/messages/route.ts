@@ -2,7 +2,9 @@
 //         view=review (the Inbox default): only messages whose draft row is drafted or needs_person
 //         each message carries its draft badge and who set its priority by hand; needs_review is the count
 //         view=review leaves out messages marked done (Handled)
-// PATCH /api/mail/messages {id, status}                            mark new / seen / done (Handled); nothing else
+// PATCH /api/mail/messages {id, status}                            mark new / seen / done (Handled); nothing else.
+//         Handled also closes the earlier open emails of the same thread in the same mailbox; returns closed ids and
+//         the new Needs review count
 // PATCH /api/mail/messages {id, priority?, category?, reason?}     the priority control (inbox learning build 1): a
 //         change records one hub_priority_feedback row (sender, agent vs person values, a reason key; no email text)
 // Superadmin only. Messages follow their mailbox's visibility (phase 1 rules): private
@@ -100,15 +102,34 @@ export const PATCH = withStaff(async (req, ctx) => {
   const body = await req.json().catch(() => ({}))
   if (typeof body.id !== 'string' || !UUID.test(body.id)) return notFound()
   if (['priority', 'category', 'reason'].some((k) => body[k] !== undefined)) return setPriority(ctx, body)
-  // status only: new, seen or done (Handled). It writes hub_mail_messages.status and nothing else: no feedback row,
-  // nothing in Gmail, and the message's draft row is left as it is (rulings 10 and 11)
+  // status only: new, seen or done (Handled). It writes hub_mail_messages.status and nothing else: no feedback row, no
+  // lesson, nothing in Gmail, and draft rows are left as they are (rulings 10 and 11)
   if (!STATUSES.includes(body.status)) return bad('Status must be new, seen or done.')
-  const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id').eq('id', body.id).maybeSingle()
+  const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, received_at, created_at').eq('id', body.id).maybeSingle()
   if (!msg || !(await loadVisible(ctx, msg.connection_id))) return notFound()
   const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)
   if (error) return NextResponse.json({ error: 'The status could not be saved.' }, { status: 500 })
-  return NextResponse.json({ id: msg.id, status: body.status })
+  const closed = [msg.id as string]
+  if (body.status === 'done') closed.push(...(await closeEarlierInThread(ctx, msg)))
+  let needs_review: number | null = null
+  try { needs_review = (await reviewQueue(ctx)).count } catch { needs_review = null }
+  return NextResponse.json({ id: msg.id, status: body.status, closed, needs_review })
 })
+
+/** Handled on one email also closes the OTHER open emails of the same Gmail thread in the SAME mailbox that were
+ *  received at or before it (duplicates of what was just answered). Later ones stay open; another mailbox's emails are
+ *  never read or touched. Status only, as above. Returns the ids it closed. */
+async function closeEarlierInThread(ctx: StaffContext, msg: any): Promise<string[]> {
+  if (!msg.gmail_thread_id) return []
+  const at = Date.parse(msg.received_at ?? msg.created_at)
+  const { data, error } = await ctx.db.from('hub_mail_messages').select('id, received_at, created_at')
+    .eq('connection_id', msg.connection_id).eq('gmail_thread_id', msg.gmail_thread_id).neq('status', 'done').neq('id', msg.id)
+  if (error || Number.isNaN(at)) return []
+  const ids = ((data ?? []) as any[]).filter((r) => Date.parse(r.received_at ?? r.created_at) <= at).map((r) => r.id as string)
+  if (!ids.length) return []
+  const { error: uErr } = await ctx.db.from('hub_mail_messages').update({ status: 'done' }).eq('connection_id', msg.connection_id).in('id', ids)
+  return uErr ? [] : ids
+}
 
 /** The priority control. A save that changes the priority or the category records one correction first (if it cannot
  *  be recorded, nothing changes), then updates the message. A save that changes neither writes nothing. The agent

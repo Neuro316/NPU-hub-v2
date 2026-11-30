@@ -55,7 +55,7 @@ const HARNESSES = [
   { file: 'scripts/notify/q34-tamper.cjs', selectors: ['appcount', 'stuckanyorg', 'cronback', 'noemail', '1'] },
   { file: 'scripts/resources/resource-tamper.cjs', selectors: ['retiredgo', 'wrongcontact', 'sends', 'openread', 'storeip', 'rawtime', '1'] },
   { file: 'scripts/mail/mail-search-tamper.cjs', selectors: ['otherowner', 'storesbody', 'bodyinlist', 'nosecretcheck', 'logsterms', 'hidesbroken', 'norate', '1'] },
-  { file: 'scripts/mail/priority-tamper.cjs', selectors: ['badvalue', 'nochange', 'crossconn', 'agentwrite', 'handledfx', '1'] },
+  { file: 'scripts/mail/priority-tamper.cjs', selectors: ['badvalue', 'nochange', 'crossconn', 'agentwrite', 'handledfx', 'panereject', 'threadall', '1'] },
   { file: 'scripts/mail/mail-token-tamper.cjs', selectors: ['vaultblip', 'transientbroken', 'grantignored', 'skiperror', 'wrongreason', 'emptytoken', 'recheck_once_per_day', '1'] },
   { file: 'scripts/marketing/test-drive-tamper.cjs', selectors: ['exitfortest', 'delayfortest', 'realskip', 'skipgate', 'norecord', 'hideended', '1'] },
   { file: 'scripts/marketing/gate-cap-tamper.cjs', selectors: ['capall', 'livetoo', 'anyone', 'otherchange', 'badrollback', '1'] },

@@ -63,7 +63,7 @@ export async function prioritySetters(db: SupabaseClient, viewerId: string, mess
 export interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
     priority: string | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
-    agent_priority: string | null; agent_category: string | null }
+    agent_priority: string | null; agent_category: string | null; status: string }
   looked_at: {
     contact: { id: string; name: string } | null
     pipelines: Array<{ pipeline: string; stage: string }>
@@ -90,7 +90,7 @@ const fmtDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { mont
 /** One message's review pane. null when the caller may not see it (the route answers 404). */
 export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (connectionId: string) => Promise<Mailbox>, now: number): Promise<Pane | null> {
   const { db } = v
-  const PANE_COLS = 'id, connection_id, gmail_thread_id, from_address, from_name, subject, received_at, created_at, category, priority, summary, suggested_action'
+  const PANE_COLS = 'id, connection_id, gmail_thread_id, from_address, from_name, subject, received_at, created_at, category, priority, summary, suggested_action, status'
   let { data: m, error: mErr } = await db.from('hub_mail_messages').select(`${PANE_COLS}, agent_priority, agent_category`).eq('id', messageId).maybeSingle()
   if (missing(mErr)) ({ data: m } = await db.from('hub_mail_messages').select(PANE_COLS).eq('id', messageId).maybeSingle())
   const msg = m as any
@@ -105,7 +105,7 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
     received_at: msg.received_at ?? msg.created_at, category: msg.category ?? null, priority: msg.priority ?? null, summary: msg.summary ?? null,
     suggested_action: msg.suggested_action ?? null, why_priority: priorityWhy(msg.priority ?? null, msg.category ?? null, set ? { reason: set.reason, byViewer: set.by === 'you' } : null),
     priority_set_by: set?.by ?? null,
-    agent_priority: msg.agent_priority ?? null, agent_category: msg.agent_category ?? null,
+    agent_priority: msg.agent_priority ?? null, agent_category: msg.agent_category ?? null, status: msg.status ?? 'new',
     gmail_url: `https://mail.google.com/mail/?authuser=${encodeURIComponent(box.email_address)}#all/${msg.gmail_thread_id}`,
   }
 

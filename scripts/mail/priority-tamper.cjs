@@ -17,16 +17,26 @@
 //                             agent_priority and agent_category on the message stay what triage said
 //   P_HANDLED_NO_SIDE_EFFECTS marking Handled (status done) sets the status, writes no feedback row, makes no Gmail or
 //                             network call, leaves the draft row as it is, and takes the message out of Needs review
+//   P_PANE_HANDLED            the review pane's Handled (handledFromPane in src/lib/mail/handled-client.ts), on a pane
+//                             with a draft waiting and on one flagged needs_person, sends exactly one request: PATCH
+//                             /api/mail/messages {id, status: 'done'}. No drafts route call (so no rejection and no
+//                             lesson) and no other request. What that PATCH itself writes is P_HANDLED_NO_SIDE_EFFECTS's.
+//   P_THREAD_EARLIER          Handled on the middle one of three open emails in a thread closes it and the one received
+//                             before it, leaves the later one open, never touches the same thread id in another mailbox,
+//                             returns the closed ids, and the earlier email closes as status only: no feedback row for
+//                             it, its draft row (and lesson) unchanged
 //
 //   badvalue    the validator takes any priority, category and reason as given           {P_REJECT_INVALID}
 //   nochange    the no-change early return is skipped                                     {P_NOCHANGE_NO_ROW}
 //   crossconn   the correction lookup drops its connection filter                         {P_SAME_CONNECTION_ONLY}
 //   agentwrite  the person's save also writes agent_priority                              {P_AGENT_PRIORITY_KEPT}
 //   handledfx   Handled also records a feedback row and calls Gmail                       {P_HANDLED_NO_SIDE_EFFECTS}
-// TAMPER=1 reddens the sum (5).
+//   panereject  the pane's Handled also rejects the draft through the drafts route        {P_PANE_HANDLED}
+//   threadall   Handled closes every open email in the thread, later ones included        {P_THREAD_EARLIER}
+// TAMPER=1 reddens the sum (7).
 const H = require('../agent/lib/harness.cjs')
 
-const P = 'lib/mail/priority.ts', R = 'app/api/mail/messages/route.ts'
+const P = 'lib/mail/priority.ts', R = 'app/api/mail/messages/route.ts', HC = 'lib/mail/handled-client.ts'
 const TAMPERS = {
   badvalue: [
     [P, 'const priority = body.priority === undefined ? null : PRIORITY_VALUES.find((p) => p === body.priority)', 'const priority = body.priority === undefined ? null : body.priority'],
@@ -40,10 +50,13 @@ const TAMPERS = {
     "  await ctx.db.from('hub_priority_feedback').insert({ message_id: msg.id, connection_id: msg.connection_id, user_priority: 'normal', user_category: 'lead' })\n" +
     "  await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/x/modify', { method: 'POST' }).catch(() => null)\n" +
     "  const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)"]],
+  panereject: [[HC, "  return markStatus(pane.email.id, 'done', fetcher)",
+    "  if (pane.draft) await fetcher(`/api/mail/drafts/${pane.draft.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reject' }) })\n  return markStatus(pane.email.id, 'done', fetcher)"]],
+  threadall: [[R, '.filter((r) => Date.parse(r.received_at ?? r.created_at) <= at)', '.filter(() => true)']],
 }
 const RED_OF = {
   badvalue: ['P_REJECT_INVALID'], nochange: ['P_NOCHANGE_NO_ROW'], crossconn: ['P_SAME_CONNECTION_ONLY'],
-  agentwrite: ['P_AGENT_PRIORITY_KEPT'], handledfx: ['P_HANDLED_NO_SIDE_EFFECTS'],
+  agentwrite: ['P_AGENT_PRIORITY_KEPT'], handledfx: ['P_HANDLED_NO_SIDE_EFFECTS'], panereject: ['P_PANE_HANDLED'], threadall: ['P_THREAD_EARLIER'],
 }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-priority')
@@ -66,7 +79,7 @@ const load = H.install(out, {
     classifyEmail: async (_msg, lines = []) => { MODEL.calls.push(lines); return { category: 'lead', priority: 'normal', summary: 'A question.', suggested_action: 'Reply.' } },
   },
 })
-const route = load(R), priority = load(P), sync = load('lib/mail/sync.ts'), inbox = load('lib/drafts/inbox.ts')
+const route = load(R), priority = load(P), sync = load('lib/mail/sync.ts'), inbox = load('lib/drafts/inbox.ts'), handled = load(HC)
 
 const ORG = '00000000-0000-0000-0000-0000000000a1'
 const ME = '00000000-0000-4000-8000-0000000000a1'
@@ -206,6 +219,32 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
       && draft.status === 'drafted' && before.messageIds.includes(U(3)) && !after.messageIds.includes(U(3)) && after.count === before.count - 1
       && JSON.stringify(r.db.writes) === JSON.stringify(['hub_mail_messages']),
       { status: r.status, outside: OUTSIDE, rows: W.hub_priority_feedback.length, writes: r.db.writes, before: before.count, after: after.count })
+  }
+
+  // P_PANE_HANDLED
+  {
+    const sent = []
+    const fetcher = async (url, init) => { sent.push({ url, method: init.method, body: JSON.parse(init.body) }); return { ok: true, json: async () => ({ closed: [JSON.parse(init.body).id], needs_review: 0 }) } }
+    const withDraft = await handled.handledFromPane({ email: { id: U(3) }, draft: { id: 'd3', status: 'drafted' } }, fetcher)
+    const flagged = await handled.handledFromPane({ email: { id: U(4) }, draft: { id: 'd4', status: 'needs_person' } }, fetcher)
+    const want = [{ url: '/api/mail/messages', method: 'PATCH', body: { id: U(3), status: 'done' } }, { url: '/api/mail/messages', method: 'PATCH', body: { id: U(4), status: 'done' } }]
+    check('P_PANE_HANDLED', withDraft.ok && flagged.ok && JSON.stringify(sent) === JSON.stringify(want) && !sent.some((x) => /drafts|gmail/.test(x.url)), { sent })
+  }
+
+  // P_THREAD_EARLIER
+  {
+    const W = world()
+    const t = (n, box, h, extra = {}) => ({ id: U(n), connection_id: box, gmail_thread_id: 'th1', from_address: 'lee@example.com', priority: 'normal', category: 'lead',
+      status: 'new', triaged_at: ago(h), received_at: ago(h), created_at: ago(h), ...extra })
+    W.hub_mail_messages.push(t(11, BOX_A, 3), t(12, BOX_A, 2, { status: 'seen' }), t(13, BOX_A, 1), t(14, BOX_B, 4))
+    W.hub_drafts.push({ id: 'd11', source_table: 'hub_mail_messages', source_id: U(11), connection_id: BOX_A, status: 'needs_person', lesson: null })
+    const r = await patch(W, { id: U(12), status: 'done' })
+    const st = (n) => msgOf(W, n).status
+    const d11 = W.hub_drafts.find((d) => d.id === 'd11')
+    check('P_THREAD_EARLIER', r.status === 200 && st(11) === 'done' && st(12) === 'done' && st(13) === 'new' && st(14) === 'new'
+      && JSON.stringify([...r.body.closed].sort()) === JSON.stringify([U(11), U(12)].sort())
+      && !W.hub_priority_feedback.some((f) => f.message_id === U(11) || f.message_id === U(13)) && d11.status === 'needs_person' && d11.lesson === null,
+      { status: r.status, closed: r.body.closed, states: [11, 12, 13, 14].map(st) })
   }
 
   H.report(rows, active, RED_OF)

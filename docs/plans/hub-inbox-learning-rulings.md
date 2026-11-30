@@ -130,12 +130,38 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
       no feedback row.
     - Needs review leaves out messages whose status is `done`, so a handled row leaves that view and
       the count at once. The filter is in the query, so no schema change is needed.
+    - **Handled in the review pane (Cameron, 2026-11-30).**
+      - Every email's pane ends with a Handled button:
+        - with a draft, after Approve, Edit, Redraft or Reject
+        - with no draft
+        - for emails the Hub does not draft
+      - It replaces "I answered it, dismiss" and uses that button's style. Label "Handled", title
+        "Nothing is sent or changed in Gmail".
+      - It calls the same PATCH `{id, status: 'done'}` as the row button (`handledFromPane` in
+        `src/lib/mail/handled-client.ts`). It never calls the drafts route's reject: "I answered it,
+        dismiss" recorded a rejection, and ruling 11 forbids that.
+      - After Handled the pane closes, the email leaves Needs review and the count drops. On an email
+        already done, the pane shows Reopen instead.
+      - The flagged-email note reads: "The Hub does not draft these. Answer it yourself in Gmail, then
+        mark it Handled here."
+    - **Duplicates in one thread (Cameron, 2026-11-30).**
+      - Handled (row or pane) also marks done, in the same request, every other email that:
+        - has the same `connection_id` and `gmail_thread_id`
+        - is not done
+        - was received at or before the handled one (`received_at`, else `created_at`)
+      - Emails in that thread received after it stay open.
+      - Another mailbox's emails are never read or touched.
+      - It is status only: no feedback row, no lesson, no draft rejection, no Gmail call.
+      - The response returns `closed` (every id it closed) and `needs_review` (the new count), so the
+        list and the count update without a reload.
 11. **Ruling for the drafts work (build 2), recorded now.**
     - When a message with a draft awaiting review (`drafted` or `needs_person`) is marked Handled:
       - its draft closes as **handled outside the Hub**
       - it leaves Needs review
       - nothing goes to Gmail
-    - It is **not a rejection, so it creates no lesson**. Build 3's lesson writers skip it.
+    - It is **not a rejection, so it creates no lesson**. Build 3's lesson writers skip it. The same
+      holds for every email the duplicate rule in ruling 10 closes with it. The pane's Handled never
+      goes through the reject action (the old "I answered it, dismiss" did).
     - The draft's stored status belongs to build 2. hub_246's `hub_drafts_pointer` check ties
       `drafted` and `approved` to a Gmail draft pointer, and `skipped` to none. Build 2 decides
       between a new `handled` status and reusing `skipped` when it reshapes drafts to be Hub-held.
@@ -154,6 +180,8 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
 | `src/components/mail/priority-pill.tsx` | Panel with category, new reasons, "I set:", phone bottom sheet |
 | `src/app/(dashboard)/mail/page.tsx`, `src/components/mail/review-pane.tsx` | Pass the agent values; update the category on save; Handled replaces Done on every row, in every view |
 | `src/lib/drafts/inbox.ts` (`reviewQueue`) | Needs review leaves out messages whose status is `done` |
+| `src/lib/mail/handled-client.ts` | `markStatus` and `handledFromPane`: the one status call the row and the pane share |
+| `src/components/mail/review-pane.tsx` | Handled (or Reopen) at the bottom of every pane; "I answered it, dismiss" removed |
 | `src/lib/drafts/inbox.ts`, `src/components/mail/learning-tab.tsx` | Read the new feedback columns |
 | `scripts/mail/priority-tamper.cjs` | New harness (section 4) |
 | `scripts/drafts/drafts-tamper.cjs` | `D_PRIORITY_GUIDE` and `guideanycat` removed: they tested the override that ruling 6 removes. What triage reads is now `P_SAME_CONNECTION_ONLY`. |
@@ -172,11 +200,25 @@ disjoint.
 | `crossconn` | `loadCorrections` drops the `connection_id` filter | `P_SAME_CONNECTION_ONLY` |
 | `agentwrite` | The user save also writes `agent_priority` | `P_AGENT_PRIORITY_KEPT` |
 | `handledfx` | Marking Handled also inserts a feedback row and calls the Gmail client | `P_HANDLED_NO_SIDE_EFFECTS` |
-| `1` | All of the above | the five checks above |
+| `panereject` | The pane's Handled also rejects the draft through the drafts route | `P_PANE_HANDLED` |
+| `threadall` | Handled closes every open email in the thread, including later ones | `P_THREAD_EARLIER` |
+| `1` | All of the above | the seven checks above |
 
 `P_HANDLED_NO_SIDE_EFFECTS` sends PATCH `{id, status: 'done'}` against a stubbed database and a stubbed
 Gmail module. It is green only when the message's status is `done`, `hub_priority_feedback` gained no
 row, and the Gmail stub recorded zero calls.
+
+`P_PANE_HANDLED` runs `handledFromPane` on a pane with a draft waiting and on a flagged one. It is green
+only when exactly one request per pane was sent: PATCH `/api/mail/messages {id, status: 'done'}`, with no
+drafts route call (so no rejection and no lesson). What that PATCH writes is
+`P_HANDLED_NO_SIDE_EFFECTS`'s, which keeps the two disjoint.
+
+`P_THREAD_EARLIER` marks the middle one of three open emails in a thread Handled. It is green only when:
+- the middle email and the earlier one close
+- the later one stays open
+- the same thread id in another mailbox stays open
+- `closed` lists exactly the two closed ids
+- the earlier email gets no feedback row, and its draft and lesson are unchanged
 
 The untampered run exits 0. Each check sits in its own block. For example, `P_REJECT_INVALID` sends
 only invalid bodies, so the other tampers cannot reach it.
