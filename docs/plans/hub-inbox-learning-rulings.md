@@ -1,7 +1,7 @@
 # Hub inbox learning: rulings and build plan
 
 Branch `feat/inbox-learning` in the worktree `NPU-hub-v2-inbox`, cut from `origin/main` at `33a1fe1`.
-Migration `hub_251_priority_feedback_v2`: **PROPOSED 2026-11-30, NOT APPLIED.** It needs a separate go.
+Migration `hub_251_priority_feedback_v2`: **APPLIED 2026-11-30 by the Hub chat** on nonprod (`cpasntagxhxitavivwlb`, ledger 20261130182055) and production (`htfrfaxlcuyawtlztxxm`, ledger 20261130201523). NOTIFY pgrst was run, and the read-back matched on both.
 
 Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard rule there still applies.
 

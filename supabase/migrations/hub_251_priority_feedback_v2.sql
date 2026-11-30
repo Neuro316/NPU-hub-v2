@@ -1,7 +1,7 @@
 -- hub_251_priority_feedback_v2.sql
 --
--- STATUS: PROPOSED 2026-11-30. NOT APPLIED. Needs a go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), then NOTIFY pgrst and the read-back below.
+-- STATUS: APPLIED 2026-11-30 by the Hub chat. Nonprod (cpasntagxhxitavivwlb) ledger 20261130182055; production
+-- (htfrfaxlcuyawtlztxxm) ledger 20261130201523; NOTIFY pgrst run; read-back as listed below matched on both.
 -- Hub band. The files and the production ledger stop at hub_250. hub_241 is reserved (support FAQ) and hub_234 is
 -- held by PR #46. This is 251.
 --
