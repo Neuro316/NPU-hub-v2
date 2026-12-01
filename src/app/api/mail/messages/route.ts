@@ -72,6 +72,7 @@ export const GET = withStaff(async (req, ctx) => {
     return {
       draft_status: badges.get(m.id)?.status ?? null,
       draft_badge: badges.get(m.id)?.badge ?? null,
+      draft_flag: badges.get(m.id)?.flag ?? null,
       priority_set_by: setters.get(m.id)?.by ?? null,
       id: m.id,
       connection_id: m.connection_id,

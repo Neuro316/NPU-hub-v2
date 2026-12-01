@@ -17,6 +17,7 @@ interface Pane {
     agent_priority: string | null; agent_category: string | null; status: 'new' | 'seen' | 'done' }
   looked_at: { contact: { id: string; name: string } | null; pipelines: Array<{ pipeline: string; stage: string }>; university: string | null; calendar: string | null; recent_threads: number }
   draft: null | { id: string; status: string; badge: string | null; reason: string | null; url: string | null; live: { from: string; to: string; text: string } | null
+    flag: { kind: 'sensitive' | 'crisis'; text: string } | null
     live_error: string | null; why: string | null; lesson: string | null; lesson_pending: boolean }
   /** drafting mode is on for this mailbox's org (the Draft a reply button shows only then) */
   drafting: boolean
@@ -181,8 +182,9 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
               <p className={heading + ' mb-0'}>The draft</p>
               {d?.badge && <span className={`px-1.5 py-0.5 rounded border text-[10px] ${BADGE_STYLE[d.badge] ?? ''}`}>{d.badge}</span>}
             </div>
+            {d?.flag && <FlagLabel flag={d.flag} />}
             {!d && <p className="text-xs text-gray-500">{pane.drafting ? 'No draft for this email yet.' : 'No draft for this email. Drafting is off for this organization.'}</p>}
-            {!d && pane.can_draft && (
+            {pane.can_draft && (!d || d.status === 'needs_person') && (
               <div className="flex flex-wrap items-center gap-1.5 mt-3">
                 <button onClick={draftNow} disabled={!!busy} className={primary}>{busy === 'draft' ? <Loader2 size={11} className="animate-spin" /> : <PenLine size={11} />} Draft a reply</button>
                 <p className="w-full text-[10px] text-gray-400">Saved as a Gmail draft in this thread. Clinical, legal, money and crisis questions are never drafted.</p>
@@ -191,7 +193,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
             {d?.status === 'needs_person' && (
               <div className="px-3 py-2 rounded-lg bg-red-50 text-red-700 text-xs">
                 <p className="font-semibold">Needs a person: {d.reason}</p>
-                <p className="mt-0.5 text-red-600">The Hub does not draft these. Answer it yourself in Gmail, then mark it Handled here.</p>
+                <p className="mt-0.5 text-red-600">No usable draft came back for this one. Press Draft a reply to try again, or answer it yourself in Gmail, then mark it Handled here.</p>
               </div>
             )}
             {d && !open && d.status !== 'needs_person' && <p className="text-xs text-gray-500">{d.status === 'sent' ? 'Sent from Gmail.' : d.status === 'rejected' ? 'Rejected. The Gmail draft was deleted.' : ''}</p>}
@@ -279,6 +281,19 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
         </>}
       </div>
     </div>
+  )
+}
+
+/** Ruling 12: a sensitive or crisis draft's label, in every status. */
+export const FLAG_STYLE: Record<string, string> = {
+  sensitive: 'bg-amber-50 text-amber-700 border-amber-100',
+  crisis: 'bg-red-600 text-white border-red-600',
+}
+function FlagLabel({ flag }: { flag: { kind: 'sensitive' | 'crisis'; text: string } }) {
+  return (
+    <p className={`mb-2 flex items-center gap-1 px-3 py-2 rounded-lg border text-xs font-semibold ${FLAG_STYLE[flag.kind] ?? ''}`}>
+      <AlertTriangle size={12} /> {flag.text}
+    </p>
   )
 }
 

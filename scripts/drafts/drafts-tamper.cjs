@@ -11,7 +11,7 @@
 //              DELETE /drafts/{id}: never messages.send or drafts.send
 //   D_NOTEXT   no row the Hub writes holds a subject, a body or draft text, and the mail table is read without them
 //   D_SKIP     a thank-you, our own reply and an automated notice get no draft
-//   D_STOP     clinical, legal and financial questions become needs_person with their class: no draft, no model call
+//   (D_STOP retired by inbox learning ruling 12: hard-stop emails are drafted now. See D_SENSITIVE_DRAFTED.)
 //   D_LESSON   a lesson is one sentence of at most 200 characters; one that quotes the sent email is not kept
 //   D_PRIVATE  a private mailbox's drafts are hidden from a superadmin who does not own it, and refused to act on
 //   D_OFF      with hub_drafts_mode missing or anything but 'on', nothing is read, drafted or stored
@@ -20,7 +20,9 @@
 //                      nothing else (approved, edited, rejected, sent, skipped and non-mail drafts are not counted)
 //   D_EDIT_UPDATES     Approve my version updates the SAME Gmail draft (PUT /drafts/{id}, same thread, In-Reply-To
 //                      kept) with the person's text and marks the row edited; nothing is sent and the text is not stored
-//   D_REDRAFT_HARDSTOP a redraft of a message that is clinical, legal, financial or crisis writes no draft: the old one
+//   D_REDRAFT_SENSITIVE a redraft of a financial email keeps its class (reason), gets the sensitive instruction, and
+//                      replaces the Gmail draft; an ordinary redraft stays unlabeled (ruling 12; was D_REDRAFT_HARDSTOP:
+//                      a redraft of a message that is clinical, legal, financial or crisis wrote no draft: the old one
 //                      is deleted, the row becomes needs_person with the class, and the model is never called
 //   D_REJECT_LESSON    Reject's chip and line land as the row's lesson (and reach compose); a line with an @, a newline
 //                      or 200 characters, or an unknown chip, is refused with nothing changed and the draft kept
@@ -34,13 +36,12 @@
 //   sends        the draft is sent instead of saved                  {D_NOSEND}
 //   storetext    a preview of the draft is kept on the row           {D_NOTEXT}
 //   nothanks     thank-you notes are drafted                         {D_SKIP}
-//   noscreen     the deterministic hard stop is skipped              {D_STOP}
 //   keepquote    a lesson quoting the email is kept                  {D_LESSON}
 //   showprivate  every mailbox counts as visible                     {D_PRIVATE}
 //   ignoremode   drafting ignores the mode                           {D_OFF}
 //   needsall     approved and edited drafts count as needing review  {D_NEEDS_REVIEW}
 //   editsends    Approve my version sends the draft instead of updating it   {D_EDIT_UPDATES}
-//   redraftblind the redraft composes from the note without reading the email {D_REDRAFT_HARDSTOP}
+//   redraftblind the redraft composes from the note without reading the email {D_REDRAFT_SENSITIVE}
 //   rejectat     a reject line with an @ is accepted                 {D_REJECT_LESSON}
 //   panesees     the Inbox treats every mailbox of the org as visible {D_PRIVATE_PANE}
 //   retiredback  retired lessons still go to compose                 {D_PIN_RETIRE}
@@ -68,6 +69,9 @@
 //   D_AUTO_SETTING    hub_drafts_mode "auto": [] makes the cron draft nothing while Draft a reply still works;
 //                     "auto": ["scheduling"] makes the cron draft scheduling only
 //   D_ON_DEMAND       Draft a reply on an uncategorised message makes exactly one draft (a second press is refused); a
+//                     clinical message is drafted (ruling 12), and a needs_person row flagged before ruling 12 is drafted
+//                     IN PLACE with its class; with drafting mode off the route answers 409 and writes nothing.
+//                     (Before ruling 12: a
 //                     hard-stopped message becomes needs_person with no model call; with drafting mode off the route
 //                     answers 409 and writes nothing
 //   D_SCHED_MAX3      a scheduling draft offering four times is not kept, three is; the prompt carries the Rules page
@@ -82,7 +86,18 @@
 //   fourtimes      the time limit is four                                   {D_SCHED_MAX3}
 //   cameronalways  the signer is always Cameron                             {D_SIGNOFF_OWNER}
 //   linkhidden     a hidden Recent email line links to the message too      {D_CARD_LINK}
-// TAMPER=1 reddens the sum (24).
+// Sensitive and crisis drafts (inbox learning ruling 12, 2026-12-01):
+//   D_SENSITIVE_DRAFTED  the cron drafts a clinical, a legal, a financial and a crisis email, each under its own
+//                        instruction, and labels each: "Sensitive: check carefully" with the class text, or "Possible
+//                        crisis: review now"
+//   D_CRISIS_988         a crisis email is set to urgent and its Gmail draft names 988, even when the model left it out
+//   D_SENSITIVE_SCREEN   a sensitive reply stating a money amount, a percentage or a dosage is refused: no Gmail draft,
+//                        the email stays needs_person with its class
+//
+//   cronunlabeled  a new drafted row drops its class                    {D_SENSITIVE_DRAFTED}
+//   no988          the crisis line is not added                         {D_CRISIS_988}
+//   noamount       the money, percent and dosage screen is skipped      {D_SENSITIVE_SCREEN}
+// TAMPER=1 reddens the sum (26).
 const H = require('../agent/lib/harness.cjs')
 
 const S = 'lib/drafts/support.ts', C = 'lib/drafts/compose.ts', G = 'lib/drafts/gmail-drafts.ts', R = 'lib/drafts/rules.ts', V = 'lib/drafts/review.ts'
@@ -101,9 +116,11 @@ const TAMPERS = {
   inlinerule: [[PV, '  const owner = ownerEquivalent(viewer, box)', '  const owner = box.owner_user_id === viewer.userId || (Array.isArray(box.also_visible_to) && box.also_visible_to.includes(viewer.userId))']],
   wrongthread: [[S, 'const made = await createDraft(mb.gmail, raw, m.gmail_thread_id)', "const made = await createDraft(mb.gmail, raw, '')"]],
   sends: [[G, "const { status, data } = await gmail('POST', '/drafts', { message: { raw, threadId } })", "const { status, data } = await gmail('POST', '/drafts/send', { message: { raw, threadId } })"]],
-  storetext: [[S, 'draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) })', 'draft_shape: { ...shapeOf(r.draft.body, contact?.first_name ?? null, signer), preview: r.draft.body.slice(0, 80) } })']],
-  nothanks: [[C, "if (kind === 'support' && thanksOnly(ctx.body)) return { ok: false, skip: 'thanks_only' }", "if (false as boolean) return { ok: false, skip: 'thanks_only' }"]],
-  noscreen: [[C, 'const stop = hardStop(ctx.subject, ctx.body)', 'const stop = null as ReturnType<typeof hardStop>']],
+  storetext: [[S, '    draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) }', '    draft_shape: { ...shapeOf(r.draft.body, contact?.first_name ?? null, signer), preview: r.draft.body.slice(0, 80) } }']],
+  nothanks: [[C, "if (!sensitive && kind === 'support' && thanksOnly(ctx.body)) return { ok: false, skip: 'thanks_only', sensitive: null }", "if (false as boolean) return { ok: false, skip: 'thanks_only', sensitive: null }"]],
+  cronunlabeled: [[S, '    ok = await record(db, { ...base, contact_id: contact?.id ?? null, ...drafted })', '    ok = await record(db, { ...base, contact_id: contact?.id ?? null, ...drafted, reason: null })']],
+  no988: [[R, "body: sensitive === 'crisis' ? withCrisisLine(final) : final", 'body: final']],
+  noamount: [[R, "  if (sensitive && STATED_FIGURE.test(body)) return { ok: false, skip: 'invalid' }\n", '']],
   keepquote: [[R, '  if (sources.some((src) => quotes(s, src))) return null\n', '']],
   showprivate: [[V, ".filter((b) => mailView(viewer, b, null) === 'full')", '.filter(() => true)']],
   ignoremode: [[S, "  if (out.mode !== 'on') return out\n", '']],
@@ -114,8 +131,8 @@ const TAMPERS = {
   panesees: [[MG, "  return row.visibility === 'shared' && ctx.orgIds.includes(row.org_id)", '  return ctx.orgIds.includes(row.org_id)']],
   retiredback: [[C, ".eq('is_pinned', false).is('retired_at', null).order('reviewed_at'", ".eq('is_pinned', false).order('reviewed_at'"]],
 }
-const RED_OF = { wrongthread: ['D_THREAD'], sends: ['D_NOSEND'], storetext: ['D_NOTEXT'], nothanks: ['D_SKIP'], noscreen: ['D_STOP'], keepquote: ['D_LESSON'],
-  showprivate: ['D_PRIVATE'], ignoremode: ['D_OFF'], needsall: ['D_NEEDS_REVIEW'], editsends: ['D_EDIT_UPDATES'], redraftblind: ['D_REDRAFT_HARDSTOP'],
+const RED_OF = { wrongthread: ['D_THREAD'], sends: ['D_NOSEND'], storetext: ['D_NOTEXT'], nothanks: ['D_SKIP'], keepquote: ['D_LESSON'],
+  showprivate: ['D_PRIVATE'], ignoremode: ['D_OFF'], needsall: ['D_NEEDS_REVIEW'], editsends: ['D_EDIT_UPDATES'], redraftblind: ['D_REDRAFT_SENSITIVE'], cronunlabeled: ['D_SENSITIVE_DRAFTED'], no988: ['D_CRISIS_988'], noamount: ['D_SENSITIVE_SCREEN'],
   rejectat: ['D_REJECT_LESSON'], panesees: ['D_PRIVATE_PANE'], retiredback: ['D_PIN_RETIRE'],
   listedignored: ['V_LISTED'], listedanyone: ['V_UNLISTED'], listededits: ['V_OWNER_ONLY_EDITS'], inlinerule: ['V_ONE_RULE'],
   supportonly: ['D_ALL_CATEGORIES'], ondemandoff: ['D_ON_DEMAND'], fourtimes: ['D_SCHED_MAX3'], cameronalways: ['D_SIGNOFF_OWNER'], linkhidden: ['D_CARD_LINK'], autoignored: ['D_AUTO_SETTING'] }
@@ -159,6 +176,7 @@ const MAIL = {
   gv: { from: 'vendor@example.com', name: 'Vendor', subject: 'Statement', body: 'Your statement is ready, any questions? SECRETBODY' },
   gu: { from: 'uma@example.com', name: 'Uma', subject: 'Hello', body: 'Hi, is the next cohort starting soon? SECRETBODY' },
   gx: { from: 'xan@example.com', name: 'Xan', subject: 'Question', body: 'Can I keep taking my medication while I do this? SECRETBODY' },
+  gc: { from: 'cris@example.com', name: 'Cris', subject: 'Help', body: 'I feel unsafe and I cannot go on like this. SECRETBODY' },
   gh: { from: 'hal@example.com', name: 'Hal', subject: 'Question', body: 'Where do I find the session recordings? SECRETBODY' },
   sA: { from: 'admin@neuroprogeny.com', name: 'Cameron', subject: 'Re: x', body: 'ALPHA Hi Jo, the Tuesday call link is in your welcome email and starts at noon eastern time. Warmly, Cameron SENTTEXT' },
   sB: { from: 'admin@neuroprogeny.com', name: 'Cameron', subject: 'Re: y', body: 'BRAVO Hi Pat, you can sign in with the same email you used before and your progress carries over. SENTTEXT' },
@@ -330,12 +348,57 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       && !gmailLog.some((c) => c.method === 'POST' && raw(c.body).includes('To: no-reply@zoom.us')), { m2: byMsg('m2')[0]?.status, m3: byMsg('m3').length, m4: byMsg('m4').length })
   }
 
-  // D_STOP
+  // ── ruling 12: sensitive and crisis emails are drafted ──
   {
-    const want = { m5: 'financial', m6: 'clinical', m7: 'legal' }
-    const ok = Object.entries(want).every(([m, cls]) => byMsg(m).length === 1 && byMsg(m)[0].status === 'needs_person' && byMsg(m)[0].reason === cls && !byMsg(m)[0].gmail_draft_id)
-    const modelSaw = modelLog.filter((l) => /refund|medication|lawyer/.test(l.user)).length
-    check('D_STOP', ok && modelSaw === 0 && r1.needs_person === 3, { rows: Object.keys(want).map((m) => byMsg(m)[0]?.status), modelSaw })
+    const sensWorld = () => {
+      const W = world('on')
+      W.hub_mail_messages = [msgRow('sf', SHARED, 'af01', 'g5', 4), msgRow('sc', SHARED, 'af02', 'g6', 4), msgRow('sl', SHARED, 'af03', 'g7', 4), msgRow('sx', SHARED, 'af04', 'gc', 4)]
+      return W
+    }
+    // found by recipient, not by thread: the thread is D_THREAD's
+    const textOf = (g, to) => {
+      const c = g.find((x) => x.method === 'POST' && raw(x.body).includes(`To: ${to}`))
+      const t = c ? raw(c.body) : ''
+      const i = t.indexOf('\r\n\r\n'), part = i < 0 ? '' : t.slice(i + 4)
+      try { return Buffer.from(part.replace(/\s+/g, ''), 'base64').toString('utf8') } catch { return part }
+    }
+
+    // D_SENSITIVE_DRAFTED and D_CRISIS_988: one cron run over the four
+    {
+      const W = sensWorld(), g = [], ml = []
+      const out = await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(ml), mailbox: fakeGmail(g, new Map()) })
+      const row = (id) => W.hub_drafts.find((d) => d.source_id === id)
+      const flags = await inbox.draftBadges(memDb(W, []), ['sf', 'sc', 'sl', 'sx'])
+      const want = { sf: 'financial', sc: 'clinical', sl: 'legal', sx: 'crisis' }
+      const sys = (re) => ml.some((x) => re.test(x.user) && /Draft a reply anyway/.test(x.system ?? ''))
+      check('D_SENSITIVE_DRAFTED', out.drafted === 4 && Object.entries(want).every(([id, cls]) => row(id)?.status === 'drafted' && row(id)?.reason === cls && row(id)?.gmail_draft_id)
+        && ['sf', 'sc', 'sl'].every((id) => flags.get(id)?.flag?.kind === 'sensitive' && flags.get(id).flag.text.startsWith('Sensitive: check carefully: '))
+        && /refund/.test(flags.get('sf').flag.text) && /clinical/.test(flags.get('sc').flag.text) && /legal/.test(flags.get('sl').flag.text)
+        && flags.get('sx')?.flag?.kind === 'crisis' && flags.get('sx').flag.text === 'Possible crisis: review now'
+        && sys(/refund/) && sys(/medication/) && sys(/lawyer/) && sys(/unsafe/),
+      { out, rows: Object.keys(want).map((id) => [row(id)?.status, row(id)?.reason]), flags: Array.from(flags.entries()).map(([k, v]) => [k, v.flag]) })
+      const crisisMsg = W.hub_mail_messages.find((x) => x.id === 'sx'), otherMsg = W.hub_mail_messages.find((x) => x.id === 'sf')
+      const crisisText = textOf(g, 'cris@example.com')
+      check('D_CRISIS_988', crisisMsg.priority === 'urgent' && otherMsg.priority !== 'urgent' && /\b988\b/.test(crisisText) && /911/.test(crisisText)
+        && crisisText.indexOf('988') < crisisText.lastIndexOf('Warmly,') && ml.some((x) => /unsafe/.test(x.user) && /988/.test(x.system ?? '')),
+      { priority: crisisMsg.priority, text: crisisText.slice(-220) })
+    }
+
+    // D_SENSITIVE_SCREEN: a money amount, a percentage or a dosage in a sensitive reply is refused
+    {
+      const cases = [['g5', 'Your refund of $50 will be back on your card this week.'], ['g5', 'We can take 20% off your next phase.'], ['g6', 'Take 5 mg in the evening and rest.']]
+      const res = []
+      for (const [gid, line] of cases) {
+        const W = world('on'), g = []
+        W.hub_mail_messages = [msgRow('ss', SHARED, 'ag01', gid, 4)]
+        FAKE_BODY.next = line
+        await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel([]), mailbox: fakeGmail(g, new Map()) })
+        FAKE_BODY.next = null
+        const r = W.hub_drafts.find((d) => d.source_id === 'ss')
+        res.push({ status: r?.status, reason: r?.reason, posts: g.filter((c) => c.method === 'POST').length })
+      }
+      check('D_SENSITIVE_SCREEN', res.every((r) => r.status === 'needs_person' && r.posts === 0) && res[0].reason === 'financial' && res[1].reason === 'financial' && res[2].reason === 'clinical', res)
+    }
   }
 
   // D_LESSON
@@ -399,7 +462,7 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       && row.draft_shape.edited === true && !w.some((x) => /EDITTEXT/.test(x.row)), { status: r.status, calls: log.map((c) => `${c.method} ${c.path}`), row: row.status })
   }
 
-  // D_REDRAFT_HARDSTOP
+  // D_REDRAFT_SENSITIVE
   {
     const W = world('on'), w = [], log = [], mlog = [], dr = new Map([['gr5', {}], ['gr8', {}]])
     W.hub_drafts.push(dRow('rd5', PRIV, 'm5', 'drafted', { gmail_thread_id: 'aa05', gmail_draft_id: 'gr5' }), dRow('rd8', PRIV, 'm8', 'drafted', { gmail_thread_id: 'aa08', gmail_draft_id: 'gr8' }))
@@ -409,9 +472,10 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
     const stopCalls = log.slice()
     const ok = await review.act(memDb(W, w), viewer, [ORG], 'rd8', 'redraft', fakeGmail(log, dr), new Date(NOW), { note: 'Mention the welcome email.', model: fakeModel(mlog) })
     const r8 = W.hub_drafts.find((d) => d.id === 'rd8')
-    check('D_REDRAFT_HARDSTOP', stop.status === 200 && r5.status === 'needs_person' && r5.reason === 'financial' && r5.gmail_draft_id === null
-      && !stopCalls.some((c) => c.method === 'POST') && stopCalls.some((c) => c.method === 'DELETE' && c.path === '/drafts/gr5') && mlog.filter((m) => /refund/.test(m.user)).length === 0
-      && ok.status === 200 && r8.status === 'drafted' && r8.gmail_draft_id && r8.gmail_draft_id !== 'gr8' && !dr.has('gr8'),
+    const sensSys = mlog.find((m) => /refund/.test(m.user))?.system ?? ''
+    check('D_REDRAFT_SENSITIVE', stop.status === 200 && r5.status === 'drafted' && r5.reason === 'financial' && r5.gmail_draft_id && r5.gmail_draft_id !== 'gr5'
+      && stopCalls.some((c) => c.method === 'POST') && stopCalls.some((c) => c.method === 'DELETE' && c.path === '/drafts/gr5') && /This email is a payment, price or refund question/.test(sensSys)
+      && ok.status === 200 && r8.status === 'drafted' && (r8.reason ?? null) === null && r8.gmail_draft_id && r8.gmail_draft_id !== 'gr8' && !dr.has('gr8'),
     { stop: { status: stop.status, row: r5.status, calls: stopCalls.map((c) => `${c.method} ${c.path}`) }, ok: { status: ok.status, row: r8.status } })
   }
 
@@ -574,7 +638,9 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
     // D_ON_DEMAND: Draft a reply
     {
       const W = world('on'), g = [], m = [], dr = new Map()
-      W.hub_mail_messages = [cat(msgRow(U(1), SHARED, 'ac01', 'gu', 3), null), cat(msgRow(U(2), SHARED, 'ac02', 'gx', 3), 'personal')]
+      W.hub_mail_messages = [cat(msgRow(U(1), SHARED, 'ac01', 'gu', 3), null), cat(msgRow(U(2), SHARED, 'ac02', 'gx', 3), 'personal'), cat(msgRow(U(4), SHARED, 'ac04', 'g5', 3), 'participant_support')]
+      // flagged before ruling 12: Draft a reply drafts it in place
+      W.hub_drafts.push({ id: 'old4', org_id: ORG, connection_id: SHARED, gmail_thread_id: 'ac04', kind: 'support', source_table: 'hub_mail_messages', source_id: U(4), status: 'needs_person', reason: 'financial' })
       const ctx = { db: memDb(W, []), userId: OWNER, isSuperadmin: true, orgIds: [ORG] }
       const deps = { model: fakeModel(m), mailbox: fakeGmail(g, dr), now: NOW }
       const first = await support.draftOnDemand(ctx, U(1), deps)
@@ -584,14 +650,17 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       const modelBefore = m.length
       const stop = await support.draftOnDemand(ctx, U(2), deps)
       const rowU2 = W.hub_drafts.find((x) => x.source_id === U(2))
+      const prior = await support.draftOnDemand(ctx, U(4), deps)
+      const rowsU4 = W.hub_drafts.filter((x) => x.source_id === U(4))
       // mode off: 409, nothing written, no Gmail or model call
       const OFF = world('off'), offWrites = [], og = [], om = []
       OFF.hub_mail_messages = [cat(msgRow(U(3), SHARED, 'ac03', 'gu', 3), null)]
       const off = await support.draftOnDemand({ db: memDb(OFF, offWrites), userId: OWNER, isSuperadmin: true, orgIds: [ORG] }, U(3), { model: fakeModel(om), mailbox: fakeGmail(og, new Map()), now: NOW })
       check('D_ON_DEMAND', first.status === 200 && first.body.status === 'drafted' && again.status === 409 && rowsU1.length === 1 && rowsU1[0].status === 'drafted' && rowsU1[0].kind === 'support' && posts === 1
-        && stop.status === 200 && stop.body.status === 'needs_person' && rowU2?.status === 'needs_person' && rowU2?.reason === 'clinical' && m.length === modelBefore
+        && stop.status === 200 && stop.body.status === 'drafted' && rowU2?.status === 'drafted' && rowU2?.gmail_draft_id && m.length > modelBefore
+        && prior.status === 200 && prior.body.status === 'drafted' && rowsU4.length === 1 && rowsU4[0].id === 'old4' && rowsU4[0].status === 'drafted' && rowsU4[0].reason === 'financial' && rowsU4[0].gmail_draft_id
         && off.status === 409 && offWrites.length === 0 && og.length === 0 && om.length === 0,
-      { first: first.status, again: again.status, rows: rowsU1.length, posts, stop: stop.body, off: off.status, offWrites: offWrites.length })
+      { first: first.status, again: again.status, rows: rowsU1.length, posts, stop: stop.body, prior: prior.body, u4: rowsU4.map((r) => [r.id, r.status, r.reason]), off: off.status, offWrites: offWrites.length })
     }
 
     // D_SCHED_MAX3: four times refused, three kept; the prompt carries the owner's Rules page windows and the limit

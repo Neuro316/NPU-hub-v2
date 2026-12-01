@@ -15,7 +15,7 @@ import { listVisible, loadVisible, type MailConnectionRow } from '@/lib/mail/goo
 import { priorityWhy } from '@/lib/mail/priority'
 import { getDraft } from './gmail-drafts'
 import { draftsMode, type Mailbox } from './support'
-import { NO_DRAFT_CATEGORIES, REVIEW_STATUSES, STOP_TEXT, badgeOf, draftUrl, whyLine, type Badge, type StopClass } from './rules'
+import { NO_DRAFT_CATEGORIES, REVIEW_STATUSES, STOP_TEXT, badgeOf, draftUrl, flagOf, whyLine, type Badge, type Flag, type StopClass } from './rules'
 
 export interface InboxViewer { db: SupabaseClient; userId: string; isSuperadmin: boolean; orgIds: string[]; orgRoles?: Record<string, string> }
 
@@ -41,12 +41,13 @@ export async function reviewQueue(v: InboxViewer, connectionIds?: string[]): Pro
   return { count: messageIds.length, messageIds }
 }
 
-/** message id -> its draft's status and badge (for messages in mailboxes the caller already checked). */
-export async function draftBadges(db: SupabaseClient, messageIds: string[]): Promise<Map<string, { status: string; badge: Badge }>> {
-  const out = new Map<string, { status: string; badge: Badge }>()
+/** message id -> its draft's status, badge and sensitive or crisis flag (ruling 12), for messages in mailboxes the
+ *  caller already checked. The flag comes from the class kept in reason, in every status but skipped. */
+export async function draftBadges(db: SupabaseClient, messageIds: string[]): Promise<Map<string, { status: string; badge: Badge; flag: Flag | null }>> {
+  const out = new Map<string, { status: string; badge: Badge; flag: Flag | null }>()
   if (!messageIds.length) return out
-  const { data } = await db.from('hub_drafts').select('source_id, status').eq('source_table', 'hub_mail_messages').in('source_id', messageIds)
-  for (const r of (data ?? []) as any[]) out.set(r.source_id, { status: r.status, badge: badgeOf(r.status) })
+  const { data } = await db.from('hub_drafts').select('source_id, status, reason').eq('source_table', 'hub_mail_messages').in('source_id', messageIds)
+  for (const r of (data ?? []) as any[]) out.set(r.source_id, { status: r.status, badge: badgeOf(r.status), flag: r.status === 'skipped' ? null : flagOf(r.reason) })
   return out
 }
 
@@ -73,6 +74,8 @@ export interface Pane {
   }
   draft: null | {
     id: string; status: string; badge: Badge; reason: string | null; url: string | null
+    /** ruling 12: "Sensitive: check carefully" or "Possible crisis: review now", in every status */
+    flag: Flag | null
     live: { from: string; to: string; text: string } | null
     live_error: string | null
     why: string | null
@@ -169,7 +172,7 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
       }
     }
     draft = {
-      id: draftRow.id, status: draftRow.status, badge: badgeOf(draftRow.status),
+      id: draftRow.id, status: draftRow.status, badge: badgeOf(draftRow.status), flag: flagOf(draftRow.reason),
       reason: draftRow.status === 'needs_person' ? STOP_TEXT[draftRow.reason as StopClass] ?? 'flagged' : null,
       url: open ? draftUrl(box.email_address, draftRow.gmail_draft_message_id ?? null, draftRow.gmail_thread_id) : null,
       live, live_error: liveError, why: whyLine(draftRow.draft_shape),
@@ -177,13 +180,14 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
     }
   }
   const drafting = (await draftsMode(db, box.org_id)) === 'on'
-  const can_draft = drafting && !draftRow && !NO_DRAFT_CATEGORIES.includes(String(msg.category ?? ''))
+  // Draft a reply: no draft row yet, or a needs_person one (flagged before ruling 12, or with no usable reply)
+  const can_draft = drafting && (!draftRow || draftRow.status === 'needs_person') && !NO_DRAFT_CATEGORIES.includes(String(msg.category ?? ''))
   return { email, looked_at: looked, draft, drafting, can_draft }
 }
 
 export interface Learning {
   mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number }>
-  lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean }>
+  lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean; tag: 'sensitive' | 'crisis' | null }>
   corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; agent_priority: string | null; user_priority: string
     agent_category: string | null; user_category: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
   pin_ready: boolean
@@ -214,17 +218,17 @@ export async function learning(v: InboxViewer, now: number): Promise<Learning> {
   }
 
   let lessons: any[] = []
-  const withPins = await db.from('hub_drafts').select('id, connection_id, lesson, status, reviewed_at, sent_at, is_pinned, retired_at').in('connection_id', ids).not('lesson', 'is', null)
+  const withPins = await db.from('hub_drafts').select('id, connection_id, lesson, status, reason, reviewed_at, sent_at, is_pinned, retired_at').in('connection_id', ids).not('lesson', 'is', null)
     .order('reviewed_at', { ascending: false }).limit(100)
   if (missing(withPins.error)) {
     out.pin_ready = false
-    const plain = await db.from('hub_drafts').select('id, connection_id, lesson, status, reviewed_at, sent_at').in('connection_id', ids).not('lesson', 'is', null)
+    const plain = await db.from('hub_drafts').select('id, connection_id, lesson, status, reason, reviewed_at, sent_at').in('connection_id', ids).not('lesson', 'is', null)
       .order('reviewed_at', { ascending: false }).limit(100)
     lessons = (plain.data ?? []) as any[]
   } else lessons = (withPins.data ?? []) as any[]
   out.lessons = lessons.filter((l) => byId.has(l.connection_id)).map((l) => ({
     id: l.id, mailbox: byId.get(l.connection_id)!.email_address, lesson: String(l.lesson), status: l.status, at: l.sent_at ?? l.reviewed_at ?? null,
-    is_pinned: !!l.is_pinned, retired: !!l.retired_at,
+    is_pinned: !!l.is_pinned, retired: !!l.retired_at, tag: flagOf(l.reason)?.kind ?? null,
   }))
 
   const { data: fb, error: fErr } = await db.from('hub_priority_feedback').select('id, message_id, connection_id, sender_address, agent_priority, user_priority, agent_category, user_category, reason, created_by, created_at')

@@ -167,6 +167,63 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
       between a new `handled` status and reusing `skipped` when it reshapes drafts to be Hub-held.
     - Until then, build 1's query-level filter in ruling 10 keeps a handled message out of Needs
       review, without touching the draft row.
+12. **Automatic drafts for every email that needs a reply, sensitive ones included (Cameron,
+    2026-12-01; branch `feat/inbox-draft-anyway`; no migration).** It replaces the "Draft anyway"
+    button proposed on 2026-11-30: there is no button, and `hub_252` was withdrawn.
+    1. **Drafting.**
+       - The cron and the single-message Draft a reply now draft every email they draft today PLUS
+         every hard-stop class: clinical, legal, financial and crisis. No button press is needed.
+       - Which emails the cron considers is unchanged: the org's auto categories (default lead and
+         participant_support), the last 72 hours, no draft row yet, and the sender screen. The
+         categories that never get a draft stay as today (`NO_DRAFT_CATEGORIES`: newsletter, spam,
+         security_alert, vendor_billing).
+       - Drafts are saved and reviewed as today: the Gmail draft in the original thread, reviewed with
+         Approve, Edit, Redraft, Reject and Handled. The Hub never sends.
+    2. **Where the class is kept.** In `hub_drafts.reason` on the drafted row. Its check already
+       allows the four classes in any status, so no schema change is needed. That one value is the
+       label, the badge, the Redraft instruction and the lesson tag.
+    3. **Sensitive label.** A draft for a clinical, legal or financial email carries "Sensitive: check
+       carefully" and the class text (for example "a payment, price or refund question"). It shows in
+       the pane and as a badge in the list, in every status but skipped.
+    4. **Crisis.**
+       - A crisis email is always urgent. Triage sets it as triage's own value (priority and
+         agent_priority). Drafting sets it again, unless a person chose the priority
+         (`priority_source = 'user'`).
+       - Its draft carries a red "Possible crisis: review now" label in the pane and as a badge in the
+         list, in every status.
+    5. **Added model instructions** (`sensitiveBlock` in `src/lib/drafts/compose.ts`; it replaces the
+       style block's hard_stop line for that email):
+       - **Sensitive:**
+         - acknowledge warmly
+         - never promise or quote refunds, prices, credits or outcomes
+         - never diagnose, give medical or treatment advice, or name dosages
+         - never give legal advice or interpret a contract
+         - gather what is needed and offer next steps or a call with Cameron
+       - **Crisis:**
+         - respond warmly and take it seriously
+         - encourage calling or texting 988 (the Suicide and Crisis Lifeline), or 911 in immediate
+           danger
+         - offer a prompt call with Cameron
+         - no clinical advice, no diagnosis, no promises
+       - **All:** facts only from the email and the Hub context, and the same untrusted-email fencing.
+    6. **The reply screen.**
+       - It relaxes only that email's own class: the model's `hard_stop` answer and the screen of its
+         reply skip that class, and every other class still stops it.
+       - A reply stating a money amount, a percentage or a dosage is refused (`STATED_FIGURE`).
+       - A crisis reply that does not name 988 gets a fixed line just above the sign-off (`CRISIS_LINE`:
+         911 in immediate danger, and 988 by call or text).
+       - If no usable draft comes back, the email stays `needs_person` with its class, and Handled, as
+         today.
+    7. **Redraft** keeps the instruction and the label (the class is found again from the email and
+       written back to `reason`). A Redraft with no usable reply keeps the current draft.
+    8. **Lessons** from sensitive and crisis drafts are tagged through `reason`. The Learning tab marks
+       them "from a sensitive draft" or "from a crisis draft", so build 3 can learn from them
+       separately. They count in the scorecard like any other draft. Handled stays status only,
+       never a rejection or a lesson.
+    9. **Emails flagged before this change** are not redrafted automatically: the cron skips any
+       message with a draft row. Draft a reply on one of them drafts it under these rules, updating
+       the same `needs_person` row in place, only while it is still `needs_person`.
+    10. **Follow-up drafts** (`kind 'followup'`, not yet used) keep the old hard stop.
 
 ## 3. Files
 
@@ -222,6 +279,34 @@ drafts route call (so no rejection and no lesson). What that PATCH writes is
 
 The untampered run exits 0. Each check sits in its own block. For example, `P_REJECT_INVALID` sends
 only invalid bodies, so the other tampers cannot reach it.
+
+## 4a. Ruling 12: files and checks
+
+| File | Change |
+|---|---|
+| `src/lib/drafts/rules.ts` | `hardStopExcept`, `flagOf`, the labels, `STATED_FIGURE`, `CRISIS_LINE`, `withCrisisLine`; `validateCompose` takes the email's class |
+| `src/lib/drafts/compose.ts` | `sensitiveBlock`; `compose` drafts a reply's sensitive class instead of stopping, and returns `sensitive` |
+| `src/lib/drafts/support.ts` | The drafted row keeps the class; crisis set to urgent; Draft a reply drafts a `needs_person` row in place |
+| `src/lib/drafts/review.ts` | Redraft keeps the class |
+| `src/lib/mail/sync.ts` | Triage sets a crisis email to urgent |
+| `src/lib/drafts/inbox.ts`, `src/app/api/mail/messages/route.ts` | The flag on the list (`draft_flag`), in the pane and on Learning lessons; Draft a reply offered on `needs_person` |
+| `src/components/mail/review-pane.tsx`, `src/app/(dashboard)/mail/page.tsx`, `src/components/mail/learning-tab.tsx` | The label, the badge, the lesson tag; the needs_person note |
+| `scripts/drafts/drafts-tamper.cjs`, `scripts/mail/priority-tamper.cjs`, `scripts/verify.cjs` | Checks below |
+
+The red sets are declared from intent. `D_STOP` (the old "hard stop means no draft") is retired, and
+`D_REDRAFT_HARDSTOP` and `D_ON_DEMAND` are restated for the new rule.
+
+| Selector | Tamper | Red set (only) |
+|---|---|---|
+| `cronunlabeled` | A newly drafted row drops its class | `D_SENSITIVE_DRAFTED`: the cron drafts a clinical, a legal, a financial and a crisis email under their instructions and labels each |
+| `no988` | The crisis line is not added | `D_CRISIS_988`: a crisis email is urgent, and its Gmail draft names 988 (and 911) above the sign-off, even when the model left it out |
+| `noamount` | The money, percent and dosage screen is skipped | `D_SENSITIVE_SCREEN`: a reply stating $50, 20% or 5 mg is refused, with no Gmail draft and `needs_person` with its class |
+| `redraftblind` | The redraft composes from the note, not the email | `D_REDRAFT_SENSITIVE`: a redraft of a financial email keeps its class and instruction |
+| `ondemandoff` | Draft a reply ignores drafting mode | `D_ON_DEMAND`: Draft a reply drafts a clinical email, and drafts a pre-ruling `needs_person` row in place with its class |
+| `handledlesson` | Handled rejects a sensitive or crisis draft with a lesson | `P_HANDLED_SENSITIVE_NO_LESSON`: Handled on a sensitive draft and on a crisis draft leaves each row as it was, with no lesson |
+
+The crisis label is asserted in `D_SENSITIVE_DRAFTED`, not in `D_CRISIS_988`, so `cronunlabeled`
+reddens one check only.
 
 ## 5. Not in this build
 
