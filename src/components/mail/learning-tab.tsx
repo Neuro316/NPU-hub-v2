@@ -94,7 +94,7 @@ export function LearningTab() {
                   {l.mailbox}{l.at ? ` · ${new Date(l.at).toLocaleDateString()}` : ''} · {l.status}
                   {l.is_pinned && <span className="text-np-blue"> · pinned, always used</span>}
                   {l.retired && <span> · retired, never used</span>}
-                  {l.tag && <span className={l.tag === 'crisis' ? 'text-red-600' : 'text-amber-700'}> · {l.tag === 'crisis' ? 'from a crisis draft' : 'from a sensitive draft'}</span>}
+                  {l.tag && <span className={l.tag === 'crisis' ? 'text-red-600' : 'text-[#8a6a1f]'}> · {l.tag === 'crisis' ? 'from a crisis draft' : 'from a sensitive draft'}</span>}
                 </p>
               </div>
               {data.pin_ready && (

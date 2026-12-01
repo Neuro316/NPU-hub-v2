@@ -64,8 +64,9 @@
 //   inlinerule     mailView restates the rule inline instead of calling the helper  {V_ONE_RULE}
 //
 // Drafts for every email, owner sign-off, card links (Shane, 2026-11-23):
-//   D_ALL_CATEGORIES  the cron drafts lead and participant_support only (the default, Shane 2026-11-23): not scheduling,
-//                     partner_outreach, newsletter or vendor_billing; Draft a reply still drafts a scheduling message
+//   D_ALL_CATEGORIES  the cron drafts every category that can need a reply by default (Cameron 2026-12-01, ruling 12):
+//                     lead, participant_support, scheduling, partner_outreach and personal are drafted; newsletter and
+//                     vendor_billing (not urgent) are not, and are not read
 //   D_AUTO_SETTING    hub_drafts_mode "auto": [] makes the cron draft nothing while Draft a reply still works;
 //                     "auto": ["scheduling"] makes the cron draft scheduling only
 //   D_ON_DEMAND       Draft a reply on an uncategorised message makes exactly one draft (a second press is refused); a
@@ -81,6 +82,7 @@
 //                     line and a sent-only thread have no link; an email touch links only when not redacted
 //
 //   supportonly    the default auto list is participant_support only        {D_ALL_CATEGORIES}
+//   crisisskip     the cron never looks outside the auto list               {D_CRISIS_ANY_CATEGORY}
 //   autoignored    the org's "auto" list is ignored                         {D_AUTO_SETTING}
 //   ondemandoff    Draft a reply ignores the drafting mode                  {D_ON_DEMAND}
 //   fourtimes      the time limit is four                                   {D_SCHED_MAX3}
@@ -97,14 +99,17 @@
 //   cronunlabeled  a new drafted row drops its class                    {D_SENSITIVE_DRAFTED}
 //   no988          the crisis line is not added                         {D_CRISIS_988}
 //   noamount       the money, percent and dosage screen is skipped      {D_SENSITIVE_SCREEN}
-// TAMPER=1 reddens the sum (26).
+//   D_CRISIS_ANY_CATEGORY  a crisis email filed under newsletter (urgent from triage) is drafted under the crisis instruction;
+//                        an urgent newsletter that is not crisis is read once, closed as skipped, and never drafted
+// TAMPER=1 reddens the sum (27).
 const H = require('../agent/lib/harness.cjs')
 
 const S = 'lib/drafts/support.ts', C = 'lib/drafts/compose.ts', G = 'lib/drafts/gmail-drafts.ts', R = 'lib/drafts/rules.ts', V = 'lib/drafts/review.ts'
 const I = 'lib/drafts/inbox.ts', MG = 'lib/mail/google.ts', SY = 'lib/mail/sync.ts'
 const AC = 'lib/mail/access.ts', AV = 'lib/mail/also-visible.ts', PV = 'lib/comms/privacy.ts', RE = 'lib/comms/recent-email.ts'
 const TAMPERS = {
-  supportonly: [[R, "export const AUTO_DRAFT_CATEGORIES = ['lead', 'participant_support']", "export const AUTO_DRAFT_CATEGORIES = ['participant_support']"]],
+  supportonly: [[R, "export const AUTO_DRAFT_CATEGORIES = ['scheduling', 'lead', 'participant_support', 'partner_outreach', 'personal', 'legal_financial', 'clinical']", "export const AUTO_DRAFT_CATEGORIES = ['participant_support']"]],
+  crisisskip: [[S, '  const others = ALL_CATEGORIES.filter((c) => !setting.auto.includes(c))', '  const others: string[] = []']],
   autoignored: [[R, '  if (!Array.isArray(v)) return AUTO_DRAFT_CATEGORIES', '  if (true as boolean) return AUTO_DRAFT_CATEGORIES']],
   ondemandoff: [[S, "  if ((await draftsMode(db, box.org_id)) !== 'on') return { status: 409,", "  if (false as boolean) return { status: 409,"]],
   fourtimes: [[R, 'export const MAX_TIMES = 3', 'export const MAX_TIMES = 4']],
@@ -135,7 +140,7 @@ const RED_OF = { wrongthread: ['D_THREAD'], sends: ['D_NOSEND'], storetext: ['D_
   showprivate: ['D_PRIVATE'], ignoremode: ['D_OFF'], needsall: ['D_NEEDS_REVIEW'], editsends: ['D_EDIT_UPDATES'], redraftblind: ['D_REDRAFT_SENSITIVE'], cronunlabeled: ['D_SENSITIVE_DRAFTED'], no988: ['D_CRISIS_988'], noamount: ['D_SENSITIVE_SCREEN'],
   rejectat: ['D_REJECT_LESSON'], panesees: ['D_PRIVATE_PANE'], retiredback: ['D_PIN_RETIRE'],
   listedignored: ['V_LISTED'], listedanyone: ['V_UNLISTED'], listededits: ['V_OWNER_ONLY_EDITS'], inlinerule: ['V_ONE_RULE'],
-  supportonly: ['D_ALL_CATEGORIES'], ondemandoff: ['D_ON_DEMAND'], fourtimes: ['D_SCHED_MAX3'], cameronalways: ['D_SIGNOFF_OWNER'], linkhidden: ['D_CARD_LINK'], autoignored: ['D_AUTO_SETTING'] }
+  supportonly: ['D_ALL_CATEGORIES'], ondemandoff: ['D_ON_DEMAND'], fourtimes: ['D_SCHED_MAX3'], cameronalways: ['D_SIGNOFF_OWNER'], linkhidden: ['D_CARD_LINK'], autoignored: ['D_AUTO_SETTING'], crisisskip: ['D_CRISIS_ANY_CATEGORY'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-drafts')
 // triage (sync.triageOne) reads Gmail and the model through these two modules: both are fakes here
@@ -605,18 +610,29 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
     const cat = (row, c) => ({ ...row, category: c })
 
     const ownerCtx = (W, w = []) => ({ db: memDb(W, w), userId: OWNER, isSuperadmin: true, orgIds: [ORG] })
-    // D_ALL_CATEGORIES: the cron, one run, with the default list; then Draft a reply on the scheduling message
+    // D_ALL_CATEGORIES: the cron, one run, with the default list
     {
       const W = world('on'), g = [], m = []
       W.hub_mail_messages = [cat(msgRow('n1', SHARED, 'ab01', 'gl', 3), 'lead'), cat(msgRow('n0', SHARED, 'ab00', 'gh', 3), 'participant_support'),
         cat(msgRow(U(21), SHARED, 'ab02', 'gs', 3), 'scheduling'), cat(msgRow('n3', SHARED, 'ab03', 'gp', 3), 'partner_outreach'),
+        cat(msgRow('n6', SHARED, 'ab06', 'gu', 3), 'personal'),
         cat(msgRow('n4', SHARED, 'ab04', 'gn', 3), 'newsletter'), cat(msgRow('n5', SHARED, 'ab05', 'gv', 3), 'vendor_billing')]
       await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(m), mailbox: fakeGmail(g, new Map()) })
       const st = (id) => W.hub_drafts.find((x) => x.source_id === id)?.status ?? null
-      const cron = ['n1', 'n0', U(21), 'n3', 'n4', 'n5'].map(st)
-      const onDemand = await support.draftOnDemand(ownerCtx(W), U(21), { model: fakeModel(m), mailbox: fakeGmail(g, new Map()), now: NOW })
-      check('D_ALL_CATEGORIES', cron[0] === 'drafted' && cron[1] === 'drafted' && cron.slice(2).every((x) => x === null)
-        && onDemand.status === 200 && onDemand.body.status === 'drafted' && st(U(21)) === 'drafted', { cron, onDemand: onDemand.body })
+      const cron = ['n1', 'n0', U(21), 'n3', 'n6', 'n4', 'n5'].map(st)
+      check('D_ALL_CATEGORIES', cron.slice(0, 5).every((x) => x === 'drafted') && cron.slice(5).every((x) => x === null) && !m.some((x) => /digest|statement/i.test(x.user)), { cron })
+    }
+
+    // D_CRISIS_ANY_CATEGORY: a crisis email under newsletter is drafted; an urgent newsletter that is not crisis is not
+    {
+      const W = world('on'), g = [], m = []
+      W.hub_mail_messages = [{ ...cat(msgRow('cn', SHARED, 'ah01', 'gc', 3), 'newsletter'), priority: 'urgent' }, { ...cat(msgRow('nn', SHARED, 'ah02', 'gn', 3), 'newsletter'), priority: 'urgent' }]
+      await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(m), mailbox: fakeGmail(g, new Map()) })
+      const row = (id) => W.hub_drafts.find((x) => x.source_id === id)
+      // drafted under the crisis instruction (the stored label is D_SENSITIVE_DRAFTED's, so the two stay disjoint)
+      check('D_CRISIS_ANY_CATEGORY', row('cn')?.status === 'drafted' && row('cn')?.gmail_draft_id && row('nn')?.status === 'skipped' && !row('nn')?.gmail_draft_id
+        && g.filter((c) => c.method === 'POST').length === 1 && m.length === 1 && /unsafe/.test(m[0].user) && /may describe a crisis/.test(m[0].system ?? ''),
+      { cn: row('cn'), nn: row('nn'), posts: g.filter((c) => c.method === 'POST').length, model: m.length })
     }
 
     // D_AUTO_SETTING: "auto": [] drafts nothing on its own (Draft a reply still works); "auto": ["scheduling"] drafts scheduling only

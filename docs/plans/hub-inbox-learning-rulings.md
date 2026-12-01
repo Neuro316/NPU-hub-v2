@@ -173,10 +173,21 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
     1. **Drafting.**
        - The cron and the single-message Draft a reply now draft every email they draft today PLUS
          every hard-stop class: clinical, legal, financial and crisis. No button press is needed.
-       - Which emails the cron considers is unchanged: the org's auto categories (default lead and
-         participant_support), the last 72 hours, no draft row yet, and the sender screen. The
-         categories that never get a draft stay as today (`NO_DRAFT_CATEGORIES`: newsletter, spam,
-         security_alert, vendor_billing).
+       - **All categories (Cameron, 2026-12-01).** The default auto categories are every category
+         that can need a reply: scheduling, lead, participant_support, partner_outreach, personal,
+         legal_financial and clinical (`AUTO_DRAFT_CATEGORIES`). Everything except
+         `NO_DRAFT_CATEGORIES` (newsletter, spam, security_alert, vendor_billing) is included.
+       - An org's `org_settings` `hub_drafts_mode` `"auto": [...]` still replaces the default.
+         Neuro Progeny's row is `{"mode": "on"}` with no `auto` list, so it gets the new default
+         from code, with no data write.
+       - The 72-hour window, the sender screen and one draft per message are unchanged.
+       - **Crisis in any category, even a `NO_DRAFT_CATEGORIES` one.** Triage sets a crisis email to
+         urgent (point 4). Each run, the cron also takes up to 50 URGENT emails from the last 72 hours
+         whose category is outside the org's auto list. It reads each once from Gmail:
+         - crisis: it is drafted under the crisis rules
+         - anything else: a `skipped` row closes it, so it is never read again. Those categories are
+           never drafted, so this blocks nothing.
+       - Draft a reply still refuses `NO_DRAFT_CATEGORIES`.
        - Drafts are saved and reviewed as today: the Gmail draft in the original thread, reviewed with
          Approve, Edit, Redraft, Reject and Handled. The Hub never sends.
     2. **Where the class is kept.** In `hub_drafts.reason` on the drafted row. Its check already
@@ -185,6 +196,9 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
     3. **Sensitive label.** A draft for a clinical, legal or financial email carries "Sensitive: check
        carefully" and the class text (for example "a payment, price or refund question"). It shows in
        the pane and as a badge in the list, in every status but skipped.
+       - **Color (Cameron, 2026-12-01):** nothing sensitive reads as orange. The label, the list
+         badge and the Learning tag use the Hub's gold token (`bg-gold-light`, `border-gold/40`,
+         text `#8a6a1f`). Crisis stays red.
     4. **Crisis.**
        - A crisis email is always urgent. Triage sets it as triage's own value (priority and
          agent_priority). Drafting sets it again, unless a person chose the priority
@@ -304,6 +318,8 @@ The red sets are declared from intent. `D_STOP` (the old "hard stop means no dra
 | `redraftblind` | The redraft composes from the note, not the email | `D_REDRAFT_SENSITIVE`: a redraft of a financial email keeps its class and instruction |
 | `ondemandoff` | Draft a reply ignores drafting mode | `D_ON_DEMAND`: Draft a reply drafts a clinical email, and drafts a pre-ruling `needs_person` row in place with its class |
 | `handledlesson` | Handled rejects a sensitive or crisis draft with a lesson | `P_HANDLED_SENSITIVE_NO_LESSON`: Handled on a sensitive draft and on a crisis draft leaves each row as it was, with no lesson |
+| `supportonly` | The default auto list is participant_support only | `D_ALL_CATEGORIES` (restated): the cron drafts lead, participant_support, scheduling, partner_outreach and personal emails by default; newsletter and vendor_billing are neither drafted nor read |
+| `crisisskip` | The cron never looks outside the auto list | `D_CRISIS_ANY_CATEGORY`: a crisis email filed under newsletter is drafted under the crisis instruction (its label is asserted by `D_SENSITIVE_DRAFTED`); an urgent newsletter that is not crisis is closed as skipped and never drafted |
 
 The crisis label is asserted in `D_SENSITIVE_DRAFTED`, not in `D_CRISIS_988`, so `cronunlabeled`
 reddens one check only.

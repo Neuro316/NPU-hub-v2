@@ -17,11 +17,13 @@ export function draftsOn(raw: unknown): boolean {
   return !!raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as Record<string, unknown>).mode === 'on'
 }
 
-/** The triage categories the 10-minute cron drafts by default (Shane, 2026-11-23: only emails that nearly always need a
- *  reply). Every other allowed category is drafted on demand (Draft a reply in the review pane). */
-export const AUTO_DRAFT_CATEGORIES = ['lead', 'participant_support']
-/** Categories never drafted, not even on demand (Draft a reply in the review pane). */
+/** The triage categories the cron drafts by default: every category that can need a reply (Cameron, 2026-12-01, inbox
+ *  learning ruling 12; it was lead and participant_support, Shane 2026-11-23). An org's "auto" list still replaces it. */
+export const AUTO_DRAFT_CATEGORIES = ['scheduling', 'lead', 'participant_support', 'partner_outreach', 'personal', 'legal_financial', 'clinical']
+/** Categories never drafted, not even on demand (Draft a reply in the review pane), EXCEPT a crisis email (ruling 12). */
 export const NO_DRAFT_CATEGORIES = ['newsletter', 'spam', 'security_alert', 'vendor_billing']
+/** The two lists above split the 11 triage categories (src/lib/mail/triage.ts CATEGORIES) between them. */
+export const ALL_CATEGORIES = [...AUTO_DRAFT_CATEGORIES, ...NO_DRAFT_CATEGORIES]
 
 /**
  * The categories the cron drafts for one org: org_settings 'hub_drafts_mode' may carry "auto": [...] beside "mode". When

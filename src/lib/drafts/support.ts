@@ -26,10 +26,12 @@ import { loadVisible } from '@/lib/mail/google'
 import type { StaffContext } from '@/lib/api-guard'
 import { compose, loadVoice, type Voice } from './compose'
 import { buildReplyMime, createDraft, deleteDraft, type GmailCall } from './gmail-drafts'
-import { DEFAULT_SIGNER, NO_DRAFT_CATEGORIES, autoCategories, STOP_TEXT, draftsOn, replySubject, senderSkip, shapeOf, type SkipReason, type StopClass } from './rules'
+import { ALL_CATEGORIES, DEFAULT_SIGNER, NO_DRAFT_CATEGORIES, autoCategories, STOP_TEXT, draftsOn, hardStop, replySubject, senderSkip, shapeOf, type SkipReason, type StopClass } from './rules'
 
 export const LOOKBACK_HOURS = 72
 export const MAX_PER_RUN = 10
+/** Urgent emails outside the auto list read per run, looking for crisis (ruling 12). */
+export const CRISIS_SCAN_MAX = 50
 /** The ONLY columns read from hub_mail_messages: no subject, no summary, no body (the body is read from Gmail in memory). */
 export const MESSAGE_COLUMNS = 'id, connection_id, gmail_message_id, gmail_thread_id, from_address, received_at, category'
 
@@ -187,16 +189,28 @@ export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
   const setting = await draftsSetting(db, orgId)
   const out: SupportOut = { mode: setting.mode, drafted: 0, needs_person: 0, skipped: {}, failed: 0 }
   if (out.mode !== 'on') return out
-  if (!setting.auto.length) return out // on demand only
   const skip = (r: SkipReason | string) => { out.skipped[r] = (out.skipped[r] ?? 0) + 1 }
 
   const env = await orgEnv(db, orgId)
   if (!env.boxes.size) return out
-  const { data: msgs, error: mErr } = await db.from('hub_mail_messages').select(MESSAGE_COLUMNS)
-    .in('connection_id', Array.from(env.boxes.keys())).in('category', setting.auto)
-    .gte('received_at', new Date(now - LOOKBACK_HOURS * 3_600_000).toISOString()).order('received_at', { ascending: true }).limit(200)
-  if (mErr) throw fail('hub_mail_messages', mErr)
-  const list = (msgs ?? []) as any[]
+  const boxIds = Array.from(env.boxes.keys())
+  const since = new Date(now - LOOKBACK_HOURS * 3_600_000).toISOString()
+  // the auto list ([] = on demand only)
+  const auto = setting.auto.length
+    ? await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).in('connection_id', boxIds).in('category', setting.auto)
+      .gte('received_at', since).order('received_at', { ascending: true }).limit(200)
+    : { data: [], error: null }
+  if (auto.error) throw fail('hub_mail_messages', auto.error)
+  // crisis in any category (ruling 12): triage sets a crisis email to urgent, so an URGENT email outside the auto list is
+  // read once and drafted only when it is crisis; any other is closed as skipped (those categories are never drafted)
+  const others = ALL_CATEGORIES.filter((c) => !setting.auto.includes(c))
+  const urgent = others.length
+    ? await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).in('connection_id', boxIds).in('category', others).eq('priority', 'urgent')
+      .gte('received_at', since).order('received_at', { ascending: true }).limit(CRISIS_SCAN_MAX)
+    : { data: [], error: null }
+  if (urgent.error) throw fail('hub_mail_messages', urgent.error)
+  const crisisOnly = new Set(((urgent.data ?? []) as any[]).map((m) => m.id as string))
+  const list = [...((auto.data ?? []) as any[]), ...((urgent.data ?? []) as any[])].sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at))
   if (!list.length) return out
   const { data: done, error: dErr } = await db.from('hub_drafts').select('source_id').eq('source_table', 'hub_mail_messages').in('source_id', list.map((m) => m.id))
   if (dErr) throw fail('hub_drafts read', dErr)
@@ -210,7 +224,19 @@ export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
     if (why) { skip(why); continue }
     worked++
     try {
-      const r = await draftMessage(d, m, env)
+      let pre: { mb: Mailbox; msg: MessageForTriage } | null = null
+      if (crisisOnly.has(m.id)) {
+        const mb = await d.mailbox(m.connection_id)
+        const msg = await mb.read(m.gmail_message_id)   // body in memory only
+        if (hardStop(msg.subject, msg.body) !== 'crisis') {
+          await record(db, { org_id: orgId, connection_id: m.connection_id, gmail_thread_id: m.gmail_thread_id, kind: 'support', source_table: 'hub_mail_messages',
+            source_id: m.id, status: 'skipped', reason: null })
+          skip('not_crisis')
+          continue
+        }
+        pre = { mb, msg }
+      }
+      const r = await draftMessage(d, m, env, pre)
       if (r.status === 'drafted') out.drafted++
       else if (r.status === 'needs_person') out.needs_person++
       else skip(r.reason ?? 'skipped')

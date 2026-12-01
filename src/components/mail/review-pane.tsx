@@ -286,7 +286,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
 
 /** Ruling 12: a sensitive or crisis draft's label, in every status. */
 export const FLAG_STYLE: Record<string, string> = {
-  sensitive: 'bg-amber-50 text-amber-700 border-amber-100',
+  sensitive: 'bg-gold-light text-[#8a6a1f] border-gold/40',
   crisis: 'bg-red-600 text-white border-red-600',
 }
 function FlagLabel({ flag }: { flag: { kind: 'sensitive' | 'crisis'; text: string } }) {
