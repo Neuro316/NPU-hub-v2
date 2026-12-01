@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Inbox, ExternalLink, Check, Eye, RotateCcw, AlertTriangle, Loader2 } from 'lucide-react'
-import { ReviewPane, BADGE_STYLE, FLAG_STYLE } from '@/components/mail/review-pane'
+import { ReviewPane, BADGE_STYLE } from '@/components/mail/review-pane'
 import { LearningTab } from '@/components/mail/learning-tab'
 import { PriorityPill, CATEGORIES, type PrioritySaved } from '@/components/mail/priority-pill'
 import { markStatus, type StatusResult } from '@/lib/mail/handled-client'
@@ -38,7 +38,6 @@ interface Message {
   gmail_url: string
   draft_status: string | null
   draft_badge: string | null
-  draft_flag: { kind: 'sensitive' | 'crisis'; text: string } | null
   priority_set_by: 'you' | 'teammate' | null
 }
 const REVIEW = ['drafted', 'needs_person']
@@ -233,7 +232,6 @@ export default function MailInboxPage() {
                   <p className="text-[10px] text-red-500 mt-1">Not classified: {m.triage_error || 'triage failed'}</p>
                 )}
                 <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-                  {m.draft_flag && <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${FLAG_STYLE[m.draft_flag.kind] ?? ''}`}>{m.draft_flag.kind === 'crisis' ? m.draft_flag.text : 'Sensitive: check carefully'}</span>}
                   {m.draft_badge && <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${BADGE_STYLE[m.draft_badge] ?? ''}`}>{m.draft_badge}</span>}
                   {m.category && <span className="px-1.5 py-0.5 rounded border border-gray-100 bg-gray-50 text-[10px] text-gray-600">{label(m.category)}</span>}
                   {m.triage === 'done' && <PriorityPill messageId={m.id} priority={m.priority} category={m.category} agentPriority={m.agent_priority}

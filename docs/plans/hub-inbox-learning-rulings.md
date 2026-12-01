@@ -239,6 +239,28 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
        the same `needs_person` row in place, only while it is still `needs_person`.
     10. **Follow-up drafts** (`kind 'followup'`, not yet used) keep the old hard stop.
 
+13. **Simple drafting (Cameron, 2026-12-01; branch `fix/inbox-drafts-simple`; no migration). It replaces ruling
+    12's topic rules.**
+    - **What gets a draft.** Any email from a real person that might need a reply is drafted
+      automatically and shown in the Hub. The owner sends it from Gmail, and Handled stays on every email.
+    - **The cron skips:**
+      - machine senders (no-reply, notifications, alerts, receipts, billing, statements, invoices and
+        similar)
+      - emails triage marked priority low
+      - newsletter, spam, security_alert and vendor_billing
+    - **Draft a reply** works on any email, in any category and from any sender except our own; an
+      empty sender or an existing reply still refuses it.
+    - **No topic rules.** There is no hard stop, no refused reply, no sensitive or crisis screen, and no
+      amount or dosage screen. Every reply prompt carries one line instead: "Be warm and careful. Do
+      not promise refunds, prices or outcomes, give medical or legal advice, or state amounts or
+      dosages. If someone may be in crisis, include 988 and 911."
+    - The sensitive and crisis labels, badges and lesson tags are removed. Triage still sets priority
+      as it does now (crisis wording is urgent).
+    - **Old needs_person emails:** Draft a reply drafts them normally, in place.
+    - **Harness:** ruling 12's topic checks are retired. New checks: `D_TOPICS_DRAFTED` (`topicstop`),
+      `D_CAREFUL_LINE` (`nocare`) and `D_REAL_PERSON` (`lowdrafted`). `D_REDRAFT` and `D_ON_DEMAND` are
+      restated.
+
 ## 3. Files
 
 | File | Change |

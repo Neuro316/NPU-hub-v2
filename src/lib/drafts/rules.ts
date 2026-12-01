@@ -38,7 +38,9 @@ export function autoCategories(raw: unknown): string[] {
 
 // ── who never gets a draft (plan A1: our own replies and automated notices) ───────────────────────────────────
 export const OUR_DOMAINS = ['neuroprogeny.com']
-const AUTOMATED = /(^|[._+-])(no-?reply|do-?not-?reply|notifications?|notify|mailer-daemon|postmaster|bounce|alerts?)([._+-]|@)|@(.*\.)?(zoom\.us|circle\.so|zoomgov\.com|calendly\.com|stripe\.com|google\.com)$/i
+// Machine addresses (ruling 13): no-reply and do-not-reply in any spelling, notifications, alerts, receipts, billing,
+// statements, invoices and similar local parts, plus known notification domains.
+const AUTOMATED = /(^|[._+-])(no-?reply|do-?not-?reply|notifications?|notify|mailer-daemon|postmaster|bounces?|alerts?|receipts?|billing|statements?|invoices?|payments?|accounts?-?payable|newsletters?|news|updates?|digest|marketing|automated|auto-?confirm|system)([._+-]|@)|@(.*\.)?(zoom\.us|circle\.so|zoomgov\.com|calendly\.com|stripe\.com|google\.com)$/i
 
 export type SkipReason = 'own_sender' | 'automated_sender' | 'thanks_only' | 'already_replied' | 'already_drafted' | 'not_support' | 'no_sender'
 export function senderSkip(from: string | null | undefined, ourMailboxes: string[]): SkipReason | null {
@@ -79,13 +81,10 @@ export const HARD_STOP: Record<StopClass, RegExp> = {
   crisis: /\b(suicid\w*|kill myself|self-?harm|hurt myself|overdose\w*|emergency|911|988|abuse\w*|unsafe|crisis|can'?t go on)\b/i,
 }
 export const STOP_ORDER: StopClass[] = ['crisis', 'clinical', 'legal', 'financial']
+/** Triage only (crisis wording sets priority urgent). Reply drafting has no topic rules (ruling 13). */
 export function hardStop(...texts: Array<string | null | undefined>): StopClass | null {
-  return hardStopExcept(null, ...texts)
-}
-/** The first stop class the text matches, leaving out `skip` (a sensitive draft's own topic, ruling 12). */
-export function hardStopExcept(skip: StopClass | null, ...texts: Array<string | null | undefined>): StopClass | null {
   const t = texts.filter(Boolean).join('\n')
-  for (const c of STOP_ORDER) if (c !== skip && HARD_STOP[c].test(t)) return c
+  for (const c of STOP_ORDER) if (HARD_STOP[c].test(t)) return c
   return null
 }
 export const STOP_TEXT: Record<StopClass, string> = {
@@ -96,22 +95,6 @@ export const STOP_TEXT: Record<StopClass, string> = {
 }
 export const needsPersonText = (c: StopClass) => `Needs a person: ${STOP_TEXT[c]}`
 
-// ── sensitive and crisis drafts (inbox learning ruling 12) ──────────────────────────────────────────────────────
-// Every hard-stop class is drafted now. The class is kept in hub_drafts.reason on the drafted row, and it is the label,
-// the Redraft instruction and the lesson tag. No schema change.
-export const SENSITIVE_LABEL = 'Sensitive: check carefully'
-export const CRISIS_LABEL = 'Possible crisis: review now'
-export type Flag = { kind: 'sensitive' | 'crisis'; text: string }
-export function flagOf(reason: unknown): Flag | null {
-  if (reason === 'crisis') return { kind: 'crisis', text: CRISIS_LABEL }
-  if (reason === 'clinical' || reason === 'legal' || reason === 'financial') return { kind: 'sensitive', text: `${SENSITIVE_LABEL}: ${STOP_TEXT[reason]}` }
-  return null
-}
-/** A sensitive or crisis reply never states a money amount, a percentage or a dosage. */
-export const STATED_FIGURE = /(\$\s?\d|\b\d[\d,.]*\s?(?:usd|dollars?)\b|\b\d+(?:\.\d+)?\s?(?:%|percent\b)|\b\d+(?:\.\d+)?\s?(?:mg|mcg|ml|milligrams?|micrograms?|milliliters?|iu)\b)/i
-/** Added to a crisis reply that does not already name 988, just above the sign-off. */
-export const CRISIS_LINE = 'If you are in immediate danger, please call 911. You can also call or text 988, the Suicide and Crisis Lifeline, any time, day or night.'
-
 // ── untrusted input (hub_217 ruling 5) ───────────────────────────────────────────────────────────────────────
 export function fence(s: string): string {
   return String(s ?? '').replace(/<\/?email_data/gi, '[email_data')
@@ -121,6 +104,8 @@ export function fence(s: string): string {
 /** The sign-off: "Warmly," and the first name of the owner of the mailbox the email arrived in (2026-11-23). */
 export const signOff = (signer: string) => `Warmly,\n${signer}`
 export const DEFAULT_SIGNER = 'Cameron'
+/** The one care line every reply draft carries (ruling 13: it replaces the topic rules). */
+export const CAREFUL_LINE = 'Be warm and careful. Do not promise refunds, prices or outcomes, give medical or legal advice, or state amounts or dosages. If someone may be in crisis, include 988 and 911.'
 export const SIGN_OFF = signOff(DEFAULT_SIGNER)
 /** The fixed style block, for the mailbox owner who signs. Cameron's wording is unchanged. */
 export const styleFor = (signer: string) => [
@@ -128,7 +113,7 @@ export const styleFor = (signer: string) => [
     : `Write as ${signer} of the Neuro Progeny team, to one person. Warm, direct and plain.`,
   'Plain words, short paragraphs, one idea per sentence, ninth grade reading level.',
   'Never use an em dash or an en dash. Use a comma, a full stop or a colon.',
-  'Never give clinical, medical, legal or financial advice, prices or refunds. If the email needs any of these, set hard_stop.',
+  CAREFUL_LINE,
   `Answer only what was asked. If you do not know a fact (a date, a link, a time), say ${signer} will confirm it rather than inventing it.`,
   `End with exactly this sign-off on its own lines:\n${signOff(signer)}`,
 ].join('\n')
@@ -149,42 +134,23 @@ export function offeredTimes(body: string): string[] {
 }
 
 export interface Composed { subject: string; body: string }
-/** sensitive: the email's own stop class when it was drafted under ruling 12 (null for an ordinary email). */
-export type ComposeOut = { ok: true; draft: Composed; sensitive?: StopClass | null } | { ok: false; stop: StopClass; sensitive?: StopClass | null }
-  | { ok: false; skip: 'thanks_only' | 'invalid'; sensitive?: StopClass | null }
+export type ComposeOut = { ok: true; draft: Composed } | { ok: false; skip: 'thanks_only' | 'invalid' }
 
 const DASH = /[\u2013\u2014]/g
-/** The model's JSON, kept only when it is a usable draft. A hard stop from the model wins. The body is screened again.
- *  sensitive (ruling 12): the email's own stop class. Only that class is relaxed, in the model's answer and in the
- *  screen of its reply; every other class still stops it, and a reply stating a money amount, a percentage or a dosage
- *  is refused. A crisis reply always names 988. */
-export function validateCompose(raw: unknown, fallbackSubject: string, signer: string = DEFAULT_SIGNER, category: string | null = null, sensitive: StopClass | null = null): ComposeOut {
+/** The model's JSON, kept only when it is a usable draft. No topic screen (ruling 13): any email may be drafted. */
+export function validateCompose(raw: unknown, fallbackSubject: string, signer: string = DEFAULT_SIGNER, category: string | null = null): ComposeOut {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, skip: 'invalid' }
   const r = raw as Record<string, unknown>
-  const stop = STOP_ORDER.find((c) => c === r.hard_stop && c !== sensitive)
-  if (stop) return { ok: false, stop }
-  if (r.hard_stop !== 'none' && r.hard_stop !== sensitive) return { ok: false, skip: 'invalid' }
-  if (r.is_question === false && !sensitive) return { ok: false, skip: 'thanks_only' }
+  if (r.is_question === false) return { ok: false, skip: 'thanks_only' }
   const body = typeof r.body === 'string' ? r.body.replace(DASH, ',').trim().slice(0, 4000) : ''
   if (body.length < 20) return { ok: false, skip: 'invalid' }
-  const out = hardStopExcept(sensitive, body)
-  if (out) return { ok: false, stop: out }
-  if (sensitive && STATED_FIGURE.test(body)) return { ok: false, skip: 'invalid' }
   // a scheduling draft offering more than three times is not kept (the prompt asks for two or three)
   if (category === 'scheduling' && offeredTimes(body).length > MAX_TIMES) return { ok: false, skip: 'invalid' }
   const subject = (typeof r.subject === 'string' && r.subject.trim() ? r.subject : fallbackSubject).replace(DASH, ',').replace(/[\r\n]+/g, ' ').trim().slice(0, 200)
   // a model that signed as Cameron on someone else's mailbox is corrected to the owner's name
   const text = signer === DEFAULT_SIGNER ? body : body.replace(/Warmly,[ \t]*\n[ \t]*Cameron[ \t]*$/i, signOff(signer))
   const signed = new RegExp(`\\b${signer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(text.split('\n').slice(-3).join(' '))
-  const final = signed ? text : `${text}\n\n${signOff(signer)}`
-  return { ok: true, draft: { subject, body: sensitive === 'crisis' ? withCrisisLine(final) : final } }
-}
-
-/** The crisis line just above the sign-off, unless the reply already names 988. */
-export function withCrisisLine(body: string): string {
-  if (/\b988\b/.test(body)) return body
-  const at = body.lastIndexOf('\nWarmly,')
-  return at < 0 ? `${body}\n\n${CRISIS_LINE}` : `${body.slice(0, at).trimEnd()}\n\n${CRISIS_LINE}\n${body.slice(at)}`
+  return { ok: true, draft: { subject, body: signed ? text : `${text}\n\n${signOff(signer)}` } }
 }
 
 export const replySubject = (s: string | null | undefined) => {
