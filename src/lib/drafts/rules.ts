@@ -17,11 +17,13 @@ export function draftsOn(raw: unknown): boolean {
   return !!raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as Record<string, unknown>).mode === 'on'
 }
 
-/** The triage categories the 10-minute cron drafts by default (Shane, 2026-11-23: only emails that nearly always need a
- *  reply). Every other allowed category is drafted on demand (Draft a reply in the review pane). */
-export const AUTO_DRAFT_CATEGORIES = ['lead', 'participant_support']
-/** Categories never drafted, not even on demand (Draft a reply in the review pane). */
+/** The triage categories the cron drafts by default: every category that can need a reply (Cameron, 2026-12-01, inbox
+ *  learning ruling 12; it was lead and participant_support, Shane 2026-11-23). An org's "auto" list still replaces it. */
+export const AUTO_DRAFT_CATEGORIES = ['scheduling', 'lead', 'participant_support', 'partner_outreach', 'personal', 'legal_financial', 'clinical']
+/** Categories never drafted, not even on demand (Draft a reply in the review pane), EXCEPT a crisis email (ruling 12). */
 export const NO_DRAFT_CATEGORIES = ['newsletter', 'spam', 'security_alert', 'vendor_billing']
+/** The two lists above split the 11 triage categories (src/lib/mail/triage.ts CATEGORIES) between them. */
+export const ALL_CATEGORIES = [...AUTO_DRAFT_CATEGORIES, ...NO_DRAFT_CATEGORIES]
 
 /**
  * The categories the cron drafts for one org: org_settings 'hub_drafts_mode' may carry "auto": [...] beside "mode". When
@@ -78,8 +80,12 @@ export const HARD_STOP: Record<StopClass, RegExp> = {
 }
 export const STOP_ORDER: StopClass[] = ['crisis', 'clinical', 'legal', 'financial']
 export function hardStop(...texts: Array<string | null | undefined>): StopClass | null {
+  return hardStopExcept(null, ...texts)
+}
+/** The first stop class the text matches, leaving out `skip` (a sensitive draft's own topic, ruling 12). */
+export function hardStopExcept(skip: StopClass | null, ...texts: Array<string | null | undefined>): StopClass | null {
   const t = texts.filter(Boolean).join('\n')
-  for (const c of STOP_ORDER) if (HARD_STOP[c].test(t)) return c
+  for (const c of STOP_ORDER) if (c !== skip && HARD_STOP[c].test(t)) return c
   return null
 }
 export const STOP_TEXT: Record<StopClass, string> = {
@@ -89,6 +95,22 @@ export const STOP_TEXT: Record<StopClass, string> = {
   crisis: 'possible crisis language',
 }
 export const needsPersonText = (c: StopClass) => `Needs a person: ${STOP_TEXT[c]}`
+
+// ── sensitive and crisis drafts (inbox learning ruling 12) ──────────────────────────────────────────────────────
+// Every hard-stop class is drafted now. The class is kept in hub_drafts.reason on the drafted row, and it is the label,
+// the Redraft instruction and the lesson tag. No schema change.
+export const SENSITIVE_LABEL = 'Sensitive: check carefully'
+export const CRISIS_LABEL = 'Possible crisis: review now'
+export type Flag = { kind: 'sensitive' | 'crisis'; text: string }
+export function flagOf(reason: unknown): Flag | null {
+  if (reason === 'crisis') return { kind: 'crisis', text: CRISIS_LABEL }
+  if (reason === 'clinical' || reason === 'legal' || reason === 'financial') return { kind: 'sensitive', text: `${SENSITIVE_LABEL}: ${STOP_TEXT[reason]}` }
+  return null
+}
+/** A sensitive or crisis reply never states a money amount, a percentage or a dosage. */
+export const STATED_FIGURE = /(\$\s?\d|\b\d[\d,.]*\s?(?:usd|dollars?)\b|\b\d+(?:\.\d+)?\s?(?:%|percent\b)|\b\d+(?:\.\d+)?\s?(?:mg|mcg|ml|milligrams?|micrograms?|milliliters?|iu)\b)/i
+/** Added to a crisis reply that does not already name 988, just above the sign-off. */
+export const CRISIS_LINE = 'If you are in immediate danger, please call 911. You can also call or text 988, the Suicide and Crisis Lifeline, any time, day or night.'
 
 // ── untrusted input (hub_217 ruling 5) ───────────────────────────────────────────────────────────────────────
 export function fence(s: string): string {
@@ -127,28 +149,42 @@ export function offeredTimes(body: string): string[] {
 }
 
 export interface Composed { subject: string; body: string }
-export type ComposeOut = { ok: true; draft: Composed } | { ok: false; stop: StopClass } | { ok: false; skip: 'thanks_only' | 'invalid' }
+/** sensitive: the email's own stop class when it was drafted under ruling 12 (null for an ordinary email). */
+export type ComposeOut = { ok: true; draft: Composed; sensitive?: StopClass | null } | { ok: false; stop: StopClass; sensitive?: StopClass | null }
+  | { ok: false; skip: 'thanks_only' | 'invalid'; sensitive?: StopClass | null }
 
 const DASH = /[\u2013\u2014]/g
-/** The model's JSON, kept only when it is a usable draft. A hard stop from the model wins. The body is screened again. */
-export function validateCompose(raw: unknown, fallbackSubject: string, signer: string = DEFAULT_SIGNER, category: string | null = null): ComposeOut {
+/** The model's JSON, kept only when it is a usable draft. A hard stop from the model wins. The body is screened again.
+ *  sensitive (ruling 12): the email's own stop class. Only that class is relaxed, in the model's answer and in the
+ *  screen of its reply; every other class still stops it, and a reply stating a money amount, a percentage or a dosage
+ *  is refused. A crisis reply always names 988. */
+export function validateCompose(raw: unknown, fallbackSubject: string, signer: string = DEFAULT_SIGNER, category: string | null = null, sensitive: StopClass | null = null): ComposeOut {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, skip: 'invalid' }
   const r = raw as Record<string, unknown>
-  const stop = STOP_ORDER.find((c) => c === r.hard_stop)
+  const stop = STOP_ORDER.find((c) => c === r.hard_stop && c !== sensitive)
   if (stop) return { ok: false, stop }
-  if (r.hard_stop !== 'none') return { ok: false, skip: 'invalid' }
-  if (r.is_question === false) return { ok: false, skip: 'thanks_only' }
+  if (r.hard_stop !== 'none' && r.hard_stop !== sensitive) return { ok: false, skip: 'invalid' }
+  if (r.is_question === false && !sensitive) return { ok: false, skip: 'thanks_only' }
   const body = typeof r.body === 'string' ? r.body.replace(DASH, ',').trim().slice(0, 4000) : ''
   if (body.length < 20) return { ok: false, skip: 'invalid' }
-  const out = hardStop(body)
+  const out = hardStopExcept(sensitive, body)
   if (out) return { ok: false, stop: out }
+  if (sensitive && STATED_FIGURE.test(body)) return { ok: false, skip: 'invalid' }
   // a scheduling draft offering more than three times is not kept (the prompt asks for two or three)
   if (category === 'scheduling' && offeredTimes(body).length > MAX_TIMES) return { ok: false, skip: 'invalid' }
   const subject = (typeof r.subject === 'string' && r.subject.trim() ? r.subject : fallbackSubject).replace(DASH, ',').replace(/[\r\n]+/g, ' ').trim().slice(0, 200)
   // a model that signed as Cameron on someone else's mailbox is corrected to the owner's name
   const text = signer === DEFAULT_SIGNER ? body : body.replace(/Warmly,[ \t]*\n[ \t]*Cameron[ \t]*$/i, signOff(signer))
   const signed = new RegExp(`\\b${signer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(text.split('\n').slice(-3).join(' '))
-  return { ok: true, draft: { subject, body: signed ? text : `${text}\n\n${signOff(signer)}` } }
+  const final = signed ? text : `${text}\n\n${signOff(signer)}`
+  return { ok: true, draft: { subject, body: sensitive === 'crisis' ? withCrisisLine(final) : final } }
+}
+
+/** The crisis line just above the sign-off, unless the reply already names 988. */
+export function withCrisisLine(body: string): string {
+  if (/\b988\b/.test(body)) return body
+  const at = body.lastIndexOf('\nWarmly,')
+  return at < 0 ? `${body}\n\n${CRISIS_LINE}` : `${body.slice(0, at).trimEnd()}\n\n${CRISIS_LINE}\n${body.slice(at)}`
 }
 
 export const replySubject = (s: string | null | undefined) => {

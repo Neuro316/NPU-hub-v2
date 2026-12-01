@@ -9,7 +9,7 @@ import { PRIORITY_STYLE } from './priority-pill'
 
 interface Learning {
   mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number }>
-  lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean }>
+  lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean; tag: 'sensitive' | 'crisis' | null }>
   corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; agent_priority: string | null; user_priority: string
     agent_category: string | null; user_category: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
   pin_ready: boolean
@@ -94,6 +94,7 @@ export function LearningTab() {
                   {l.mailbox}{l.at ? ` · ${new Date(l.at).toLocaleDateString()}` : ''} · {l.status}
                   {l.is_pinned && <span className="text-np-blue"> · pinned, always used</span>}
                   {l.retired && <span> · retired, never used</span>}
+                  {l.tag && <span className={l.tag === 'crisis' ? 'text-red-600' : 'text-[#8a6a1f]'}> · {l.tag === 'crisis' ? 'from a crisis draft' : 'from a sensitive draft'}</span>}
                 </p>
               </div>
               {data.pin_ready && (

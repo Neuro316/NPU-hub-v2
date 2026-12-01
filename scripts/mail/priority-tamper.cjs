@@ -25,6 +25,8 @@
 //                             before it, leaves the later one open, never touches the same thread id in another mailbox,
 //                             returns the closed ids, and the earlier email closes as status only: no feedback row for
 //                             it, its draft row (and lesson) unchanged
+//   P_HANDLED_SENSITIVE_NO_LESSON  Handled on a sensitive draft and on a crisis draft (ruling 12) leaves each draft row as
+//                             it was: same status, no lesson, class kept (never a rejection)
 //
 //   badvalue    the validator takes any priority, category and reason as given           {P_REJECT_INVALID}
 //   nochange    the no-change early return is skipped                                     {P_NOCHANGE_NO_ROW}
@@ -33,7 +35,8 @@
 //   handledfx   Handled also records a feedback row and calls Gmail                       {P_HANDLED_NO_SIDE_EFFECTS}
 //   panereject  the pane's Handled also rejects the draft through the drafts route        {P_PANE_HANDLED}
 //   threadall   Handled closes every open email in the thread, later ones included        {P_THREAD_EARLIER}
-// TAMPER=1 reddens the sum (7).
+//   handledlesson  Handled rejects a sensitive or crisis draft with a lesson                {P_HANDLED_SENSITIVE_NO_LESSON}
+// TAMPER=1 reddens the sum (8).
 const H = require('../agent/lib/harness.cjs')
 
 const P = 'lib/mail/priority.ts', R = 'app/api/mail/messages/route.ts', HC = 'lib/mail/handled-client.ts'
@@ -53,10 +56,14 @@ const TAMPERS = {
   panereject: [[HC, "  return markStatus(pane.email.id, 'done', fetcher)",
     "  if (pane.draft) await fetcher(`/api/mail/drafts/${pane.draft.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reject' }) })\n  return markStatus(pane.email.id, 'done', fetcher)"]],
   threadall: [[R, '.filter((r) => Date.parse(r.received_at ?? r.created_at) <= at)', '.filter(() => true)']],
+  handledlesson: [[R, "  if (body.status === 'done') closed.push(...(await closeEarlierInThread(ctx, msg)))",
+    "  const { data: sd } = await ctx.db.from('hub_drafts').select('id').eq('source_id', msg.id).in('reason', ['clinical', 'legal', 'financial', 'crisis'])\n" +
+    "  if (body.status === 'done' && (sd ?? []).length) await ctx.db.from('hub_drafts').update({ status: 'rejected', lesson: 'Handled outside the Hub.' }).eq('source_id', msg.id)\n" +
+    "  if (body.status === 'done') closed.push(...(await closeEarlierInThread(ctx, msg)))"]],
 }
 const RED_OF = {
   badvalue: ['P_REJECT_INVALID'], nochange: ['P_NOCHANGE_NO_ROW'], crossconn: ['P_SAME_CONNECTION_ONLY'],
-  agentwrite: ['P_AGENT_PRIORITY_KEPT'], handledfx: ['P_HANDLED_NO_SIDE_EFFECTS'], panereject: ['P_PANE_HANDLED'], threadall: ['P_THREAD_EARLIER'],
+  agentwrite: ['P_AGENT_PRIORITY_KEPT'], handledfx: ['P_HANDLED_NO_SIDE_EFFECTS'], panereject: ['P_PANE_HANDLED'], threadall: ['P_THREAD_EARLIER'], handledlesson: ['P_HANDLED_SENSITIVE_NO_LESSON'],
 }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-priority')
@@ -245,6 +252,20 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
       && JSON.stringify([...r.body.closed].sort()) === JSON.stringify([U(11), U(12)].sort())
       && !W.hub_priority_feedback.some((f) => f.message_id === U(11) || f.message_id === U(13)) && d11.status === 'needs_person' && d11.lesson === null,
       { status: r.status, closed: r.body.closed, states: [11, 12, 13, 14].map(st) })
+  }
+
+  // P_HANDLED_SENSITIVE_NO_LESSON
+  {
+    const W = world()
+    W.hub_mail_messages.push({ id: U(21), connection_id: BOX_A, priority: 'normal', category: 'participant_support', status: 'new', triaged_at: ago(1), created_at: ago(1) },
+      { id: U(22), connection_id: BOX_A, priority: 'urgent', category: 'personal', status: 'new', triaged_at: ago(1), created_at: ago(1) })
+    W.hub_drafts.push({ id: 'ds', source_table: 'hub_mail_messages', source_id: U(21), connection_id: BOX_A, status: 'drafted', reason: 'financial', lesson: null, gmail_draft_id: 'g21' },
+      { id: 'dx', source_table: 'hub_mail_messages', source_id: U(22), connection_id: BOX_A, status: 'drafted', reason: 'crisis', lesson: null, gmail_draft_id: 'g22' })
+    const a = await patch(W, { id: U(21), status: 'done' }), b = await patch(W, { id: U(22), status: 'done' })
+    const d = (id) => W.hub_drafts.find((x) => x.id === id)
+    check('P_HANDLED_SENSITIVE_NO_LESSON', a.status === 200 && b.status === 200 && msgOf(W, 21).status === 'done' && msgOf(W, 22).status === 'done'
+      && ['ds', 'dx'].every((id) => d(id).status === 'drafted' && d(id).lesson === null) && d('ds').reason === 'financial' && d('dx').reason === 'crisis',
+      { ds: d('ds'), dx: d('dx') })
   }
 
   H.report(rows, active, RED_OF)

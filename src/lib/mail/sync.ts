@@ -19,6 +19,7 @@ import { accessTokenFor, refreshTokenFor, MailError, isPermanent, isTransient, l
 import { currentHistoryId, getMessageForTriage, inboxAddedSince, sentAddedSince, getSentMetadata } from '@/lib/mail/gmail'
 import { classifyEmail } from '@/lib/mail/triage'
 import { correctionLines, loadCorrections } from '@/lib/mail/priority'
+import { hardStop } from '@/lib/drafts/rules'
 
 export const TRIAGE_PER_MAILBOX = 10
 const TRIAGE_CONCURRENCY = 3
@@ -72,9 +73,11 @@ export async function triageOne(db: SupabaseClient, accessToken: string, row: { 
     meta = { from_address: msg.fromAddress, from_name: msg.fromName, subject: msg.subject, received_at: msg.receivedAt }
     const corrections = await loadCorrections(db, row.connection_id, msg.fromAddress).catch(() => [])
     const g = await classifyEmail(msg, correctionLines(corrections))
-    const t = { category: g.category, priority: g.priority, summary: g.summary, suggested_action: g.suggested_action }
+    // a crisis email is always urgent (inbox learning ruling 12): a deterministic triage rule, so it is triage's value
+    const priority = hardStop(msg.subject, msg.body) === 'crisis' ? 'urgent' : g.priority
+    const t = { category: g.category, priority, summary: g.summary, suggested_action: g.suggested_action }
     const { error } = await db.from('hub_mail_messages').update({
-      ...meta, ...t, agent_priority: g.priority, agent_category: g.category, priority_source: 'agent', priority_reason: null,
+      ...meta, ...t, agent_priority: priority, agent_category: g.category, priority_source: 'agent', priority_reason: null,
       triaged_at: new Date().toISOString(), triage_attempts: row.triage_attempts + 1, triage_error: null,
     }).eq('id', row.id).is('triaged_at', null)
     return !error

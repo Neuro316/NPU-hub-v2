@@ -6,7 +6,8 @@
 //   approve          mark it approved and return its Gmail link (the person sends it from Gmail; the Hub never sends)
 //   edit             "Approve my version": drafts.update with the person's text, mark it edited (never sent)
 //   reject           a reason chip and an optional line become the row's lesson; the Gmail draft is deleted
-//   redraft          compose again with an optional note; a hard stop makes it needs_person and leaves no draft;
+//   redraft          compose again with an optional note, keeping a sensitive email's instruction (ruling 12); a hard stop of
+//                    another class makes it needs_person and leaves no draft;
 //                    otherwise the new Gmail draft replaces the old one (created first, then the old one deleted)
 //   pin / unpin / retire / restore   the Learning tab's controls on a lesson (hub_247)
 // Reached from the Inbox's review pane (feat/drafts-inbox-review).
@@ -17,7 +18,7 @@ import type { ModelClient } from '@/lib/agent/model'
 import { compose, loadVoice } from './compose'
 import { buildReplyMime, createDraft, deleteDraft, getDraft, updateDraft } from './gmail-drafts'
 import { MESSAGE_COLUMNS, composeExtras, signerFor, type Mailbox } from './support'
-import { STOP_TEXT, draftUrl, draftsOn, hardStop, personLine, rejectLesson, replySubject, shapeOf, type ComposeOut, type StopClass } from './rules'
+import { STOP_TEXT, draftUrl, draftsOn, personLine, rejectLesson, replySubject, shapeOf, type ComposeOut, type StopClass } from './rules'
 
 export interface DraftView {
   id: string; kind: string; contact: string | null; contact_id: string | null; mailbox: string; created_at: string
@@ -149,10 +150,8 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
   const { data: c } = row.contact_id ? await db.from('contacts').select('first_name').eq('id', row.contact_id).maybeSingle() : { data: null }
   const firstName = (c as any)?.first_name ?? null
   const signer = await signerFor(db, row.org_id, box.owner_user_id ?? null)
-  // the email is screened here first, before any model call; compose screens it again
-  const early = hardStop(msg.subject, msg.body)
-  const out: ComposeOut = early ? { ok: false, stop: early }
-    : await compose(input.model, 'support', { fromName: msg.fromName, fromAddress: msg.fromAddress, subject: msg.subject, body: msg.body, firstName, note,
+  // compose finds the email's sensitive class and keeps its instruction (ruling 12); another class still stops it
+  const out: ComposeOut = await compose(input.model, 'support', { fromName: msg.fromName, fromAddress: msg.fromAddress, subject: msg.subject, body: msg.body, firstName, note,
       category: (m as any).category ?? null, signer, extra: await composeExtras(db, row.org_id, (m as any).category ?? null, box.owner_user_id ?? null) }, await loadVoice(db, row.org_id))
   if (!out.ok && 'stop' in out) {
     if (row.gmail_draft_id) await deleteDraft(mb.gmail, row.gmail_draft_id)
@@ -161,12 +160,13 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
     if (error) return { status: 500, body: { error: 'The draft could not be updated.' } }
     return { status: 200, body: { status: 'needs_person', reason: out.stop, url: null } }
   }
+  // a sensitive email with no usable reply keeps its current draft
   if (!out.ok) return { status: 422, body: { error: 'The redraft did not produce a usable reply. The current draft is unchanged.' } }
   const raw = buildReplyMime({ from: box.email_address, to: msg.fromAddress ?? (m as any).from_address, subject: replySubject(msg.subject), text: out.draft.body,
     inReplyTo: msg.rfcMessageId ?? null, references: msg.references ?? null })
   const made = await createDraft(mb.gmail, raw, row.gmail_thread_id)
   if (row.gmail_draft_id) await deleteDraft(mb.gmail, row.gmail_draft_id)
-  const { error } = await db.from('hub_drafts').update({ status: 'drafted', gmail_draft_id: made.draftId, gmail_draft_message_id: made.messageId,
+  const { error } = await db.from('hub_drafts').update({ status: 'drafted', gmail_draft_id: made.draftId, gmail_draft_message_id: made.messageId, reason: out.sensitive ?? null,
     draft_shape: shapeOf(out.draft.body, firstName, signer), reviewed_at: null, reviewed_by: null, updated_at: iso }).eq('id', id)
   if (error) return { status: 500, body: { error: 'Gmail has the new draft, but the Hub could not record it.' } }
   return { status: 200, body: { status: 'drafted', url: link(made.messageId) } }
