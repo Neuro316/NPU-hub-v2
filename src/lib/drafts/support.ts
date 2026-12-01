@@ -7,17 +7,17 @@
 //   - no hub_drafts row for that message yet (one draft per message, ever)
 //   - the sender is not ours (a connected mailbox, @neuroprogeny.com) and not an automated sender
 //   - nobody has replied in that thread from that mailbox since it arrived (hub_mail_sent)
-//   - read from Gmail now, in memory only: not a thank-you, and not clinical, legal, financial or crisis
+//   - triage did not mark it priority low ("no action needed")
+//   - read from Gmail now, in memory only: not a thank-you with nothing to answer
 // it composes a reply and saves it as a Gmail draft (drafts.create) IN THE ORIGINAL THREAD, IN THE MAILBOX THE EMAIL
 // ARRIVED IN, with In-Reply-To and References, signed with the first name of that mailbox's owner. The Hub stores a
-// pointer (draft id, draft message id, thread id) and a shape of counts, never a subject, a body or the draft text. A
-// hard stop stores needs_person with the class, and makes no draft. The Hub never sends.
-// Ruling 12 (inbox learning, 2026-12-01): a clinical, legal, financial or crisis email IS drafted now, under that class's
-// instruction, and the drafted row keeps the class in `reason` (its label and lesson tag). A crisis email is set to
-// urgent unless a person set its priority. When no usable draft comes back the email stays needs_person, as before.
+// pointer (draft id, draft message id, thread id) and a shape of counts, never a subject, a body or the draft text. The
+// Hub never sends.
+// Ruling 13 (inbox learning, Cameron 2026-12-01): no topic rules. Any email from a real person that might need a reply is
+// drafted, whatever it is about; the prompt carries one care line (rules.CAREFUL_LINE).
 //
 // draftOnDemand runs the SAME pipeline (draftMessage) for one message, from the review pane's Draft a reply: superadmin,
-// the mailbox rule (loadVisible), drafting mode on, any category but NO_DRAFT_CATEGORIES (the "auto" list does not apply).
+// the mailbox rule (loadVisible), drafting mode on, any category (the "auto" list and priority do not apply).
 // Every draft keeps kind 'support'.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { ModelClient } from '@/lib/agent/model'
@@ -26,12 +26,10 @@ import { loadVisible } from '@/lib/mail/google'
 import type { StaffContext } from '@/lib/api-guard'
 import { compose, loadVoice, type Voice } from './compose'
 import { buildReplyMime, createDraft, deleteDraft, type GmailCall } from './gmail-drafts'
-import { ALL_CATEGORIES, DEFAULT_SIGNER, NO_DRAFT_CATEGORIES, autoCategories, STOP_TEXT, draftsOn, hardStop, replySubject, senderSkip, shapeOf, type SkipReason, type StopClass } from './rules'
+import { DEFAULT_SIGNER, autoCategories, draftsOn, replySubject, senderSkip, shapeOf, type SkipReason } from './rules'
 
 export const LOOKBACK_HOURS = 72
 export const MAX_PER_RUN = 10
-/** Urgent emails outside the auto list read per run, looking for crisis (ruling 12). */
-export const CRISIS_SCAN_MAX = 50
 /** The ONLY columns read from hub_mail_messages: no subject, no summary, no body (the body is read from Gmail in memory). */
 export const MESSAGE_COLUMNS = 'id, connection_id, gmail_message_id, gmail_thread_id, from_address, received_at, category'
 
@@ -126,14 +124,9 @@ export async function screen(db: SupabaseClient, m: any, env: Env): Promise<Skip
 
 export interface OneOut { status: 'drafted' | 'needs_person' | 'skipped'; reason: string | null }
 
-/** A crisis email is always urgent (ruling 12), unless a person chose its priority. */
-async function crisisUrgent(db: SupabaseClient, messageId: string) {
-  await db.from('hub_mail_messages').update({ priority: 'urgent' }).eq('id', messageId).neq('priority_source', 'user')
-}
-
 /** The pipeline for ONE message (cron and Draft a reply alike). The hard stop and the thanks-only skip run in compose,
  *  before any model call. Throws a short code on a Gmail or model failure. pre.existing: the id of this message's
- *  needs_person row (Draft a reply on an email flagged before ruling 12): it is updated in place instead of inserted. */
+ *  needs_person row (Draft a reply on an email flagged by the old topic rules): it is updated in place, not inserted. */
 export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: Mailbox; msg: MessageForTriage; existing?: string | null } | null = null): Promise<OneOut> {
   const { db } = d
   const box = env.boxes.get(m.connection_id)!
@@ -151,24 +144,15 @@ export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: 
   const r = await compose(d.model, 'support', { fromName: msg.fromName, fromAddress: msg.fromAddress, subject: msg.subject, body: msg.body, firstName: contact?.first_name ?? null,
     category, signer, extra }, env.voice)
   const existing = pre?.existing ?? null
-  if (r.sensitive === 'crisis' || (!r.ok && 'stop' in r && r.stop === 'crisis')) await crisisUrgent(db, m.id)
-  // a hard stop of another class, or a sensitive email with no usable reply: needs a person, as before ruling 12
-  const stopped = !r.ok && 'stop' in r ? r.stop : !r.ok && r.sensitive ? r.sensitive : null
-  if (stopped) {
-    if (existing) return { status: 'needs_person', reason: stopped }   // the flagged row stays as it is
-    const ok = await record(db, { ...base, contact_id: contact?.id ?? null, status: 'needs_person', reason: stopped })
-    return ok ? { status: 'needs_person', reason: stopped } : { status: 'skipped', reason: 'already_drafted' }
-  }
   if (!r.ok) {
-    const skip = 'skip' in r ? r.skip : 'invalid'
-    if (existing) return { status: 'skipped', reason: skip }
-    await record(db, { ...base, contact_id: contact?.id ?? null, status: 'skipped', reason: skip })
-    return { status: 'skipped', reason: skip }
+    if (existing) return { status: 'skipped', reason: r.skip }   // the old needs_person row stays as it is
+    await record(db, { ...base, contact_id: contact?.id ?? null, status: 'skipped', reason: r.skip })
+    return { status: 'skipped', reason: r.skip }
   }
   const raw = buildReplyMime({ from: box.email_address, to: msg.fromAddress ?? m.from_address, subject: replySubject(msg.subject), text: r.draft.body,
     inReplyTo: msg.rfcMessageId ?? null, references: msg.references ?? null })
   const made = await createDraft(mb.gmail, raw, m.gmail_thread_id)
-  const drafted = { status: 'drafted', gmail_draft_id: made.draftId, gmail_draft_message_id: made.messageId, reason: r.sensitive ?? null,
+  const drafted = { status: 'drafted', gmail_draft_id: made.draftId, gmail_draft_message_id: made.messageId, reason: null,
     draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) }
   let ok: boolean
   if (existing) {
@@ -181,7 +165,7 @@ export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: 
     ok = await record(db, { ...base, contact_id: contact?.id ?? null, ...drafted })
   }
   if (!ok) { await deleteDraft(mb.gmail, made.draftId); return { status: 'skipped', reason: 'already_drafted' } }
-  return { status: 'drafted', reason: r.sensitive ?? null }
+  return { status: 'drafted', reason: null }
 }
 
 export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
@@ -195,22 +179,12 @@ export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
   if (!env.boxes.size) return out
   const boxIds = Array.from(env.boxes.keys())
   const since = new Date(now - LOOKBACK_HOURS * 3_600_000).toISOString()
-  // the auto list ([] = on demand only)
-  const auto = setting.auto.length
-    ? await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).in('connection_id', boxIds).in('category', setting.auto)
-      .gte('received_at', since).order('received_at', { ascending: true }).limit(200)
-    : { data: [], error: null }
-  if (auto.error) throw fail('hub_mail_messages', auto.error)
-  // crisis in any category (ruling 12): triage sets a crisis email to urgent, so an URGENT email outside the auto list is
-  // read once and drafted only when it is crisis; any other is closed as skipped (those categories are never drafted)
-  const others = ALL_CATEGORIES.filter((c) => !setting.auto.includes(c))
-  const urgent = others.length
-    ? await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).in('connection_id', boxIds).in('category', others).eq('priority', 'urgent')
-      .gte('received_at', since).order('received_at', { ascending: true }).limit(CRISIS_SCAN_MAX)
-    : { data: [], error: null }
-  if (urgent.error) throw fail('hub_mail_messages', urgent.error)
-  const crisisOnly = new Set(((urgent.data ?? []) as any[]).map((m) => m.id as string))
-  const list = [...((auto.data ?? []) as any[]), ...((urgent.data ?? []) as any[])].sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at))
+  if (!setting.auto.length) return out // on demand only
+  // the auto list, minus what triage marked priority low ("no action needed", ruling 13)
+  const { data: msgs, error: mErr } = await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).in('connection_id', boxIds).in('category', setting.auto)
+    .neq('priority', 'low').gte('received_at', since).order('received_at', { ascending: true }).limit(200)
+  if (mErr) throw fail('hub_mail_messages', mErr)
+  const list = (msgs ?? []) as any[]
   if (!list.length) return out
   const { data: done, error: dErr } = await db.from('hub_drafts').select('source_id').eq('source_table', 'hub_mail_messages').in('source_id', list.map((m) => m.id))
   if (dErr) throw fail('hub_drafts read', dErr)
@@ -224,19 +198,7 @@ export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
     if (why) { skip(why); continue }
     worked++
     try {
-      let pre: { mb: Mailbox; msg: MessageForTriage } | null = null
-      if (crisisOnly.has(m.id)) {
-        const mb = await d.mailbox(m.connection_id)
-        const msg = await mb.read(m.gmail_message_id)   // body in memory only
-        if (hardStop(msg.subject, msg.body) !== 'crisis') {
-          await record(db, { org_id: orgId, connection_id: m.connection_id, gmail_thread_id: m.gmail_thread_id, kind: 'support', source_table: 'hub_mail_messages',
-            source_id: m.id, status: 'skipped', reason: null })
-          skip('not_crisis')
-          continue
-        }
-        pre = { mb, msg }
-      }
-      const r = await draftMessage(d, m, env, pre)
+      const r = await draftMessage(d, m, env)
       if (r.status === 'drafted') out.drafted++
       else if (r.status === 'needs_person') out.needs_person++
       else skip(r.reason ?? 'skipped')
@@ -260,7 +222,7 @@ const SKIP_TEXT: Record<string, string> = {
 
 /**
  * Draft a reply, from the review pane: the cron's pipeline for one message. Superadmin only; the mailbox rule decides
- * (a message the caller may not see is 404); drafting mode must be on (409); never for NO_DRAFT_CATEGORIES.
+ * (a message the caller may not see is 404); drafting mode must be on (409); any category (ruling 13).
  */
 export async function draftOnDemand(ctx: Pick<StaffContext, 'db' | 'userId' | 'isSuperadmin' | 'orgIds'>, messageId: unknown, deps: { model: ModelClient; mailbox: SupportDeps['mailbox']; now: number }):
   Promise<{ status: number; body: Record<string, unknown> }> {
@@ -270,20 +232,20 @@ export async function draftOnDemand(ctx: Pick<StaffContext, 'db' | 'userId' | 'i
   const { data: m } = await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).eq('id', messageId).maybeSingle()
   const box = m ? await loadVisible(ctx as StaffContext, (m as any).connection_id) : null
   if (!m || !box) return { status: 404, body: { error: 'Not found.' } }
-  if (NO_DRAFT_CATEGORIES.includes(String((m as any).category ?? ''))) return { status: 400, body: { error: 'This kind of email is never drafted.' } }
   if ((await draftsMode(db, box.org_id)) !== 'on') return { status: 409, body: { error: 'Drafting is off for this organization, so no draft was written.' } }
-  // one draft per message, ever; a needs_person row (flagged before ruling 12, or with no usable reply) may be drafted
+  // one draft per message, ever; a needs_person row left by the old topic rules may be drafted, in place
   const { data: had } = await db.from('hub_drafts').select('id, status').eq('source_table', 'hub_mail_messages').eq('source_id', messageId).limit(1)
   const prior = ((had as any[] | null) ?? [])[0] ?? null
   if (prior && prior.status !== 'needs_person') return { status: 409, body: { error: SKIP_TEXT.already_drafted } }
   const env = await orgEnv(db, box.org_id)
   if (!env.boxes.has((m as any).connection_id)) return { status: 409, body: { error: 'This mailbox is not connected right now. Reconnect it in Settings, Mailboxes.' } }
+  // a person asked for this one: only our own address, no sender and an existing reply refuse it (a machine-looking
+  // sender does not, ruling 13; that skip is for the automatic drafting)
   const why = await screen(db, m, env)
-  if (why) return { status: 422, body: { error: SKIP_TEXT[why] ?? 'No draft was written.' } }
+  if (why && why !== 'automated_sender') return { status: 422, body: { error: SKIP_TEXT[why] ?? 'No draft was written.' } }
   const mb = await deps.mailbox((m as any).connection_id)
   const msg = await mb.read((m as any).gmail_message_id)   // body in memory only
   const r = await draftMessage({ db, orgId: box.org_id, now: deps.now, model: deps.model, mailbox: deps.mailbox }, m, env, { mb, msg, existing: prior?.id ?? null })
   if (r.status === 'drafted') return { status: 200, body: { status: 'drafted' } }
-  if (r.status === 'needs_person') return { status: 200, body: { status: 'needs_person', message: `No usable draft came back for ${STOP_TEXT[r.reason as StopClass] ?? 'this email'}. Answer it yourself in Gmail, then mark it Handled here.` } }
   return { status: 200, body: { status: null, message: SKIP_TEXT[r.reason ?? ''] ?? 'No draft was written.' } }
 }
