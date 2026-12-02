@@ -101,10 +101,39 @@
 //   topicstop   compose stops on topic words again                         {D_TOPICS_DRAFTED}
 //   nocare      the care line is left out of the style block               {D_CAREFUL_LINE}
 //   lowdrafted  the cron ignores triage's priority low                     {D_REAL_PERSON}
-// TAMPER=1 reddens the sum (26).
+// Reply-all and hold until Approve (inbox learning rulings 14 and 15, Cameron 2026-12-02; hub_252). A new draft is held in
+// the Hub (status 'pending', its text, subject, To and Cc on the row) and Approve is the only path to Gmail. Restated for
+// it: D_THREAD (the thread, In-Reply-To and References are checked on the Gmail draft Approve makes), D_NOTEXT (the
+// email's body and the sent text are never stored; the draft text and reply subject live only in hub_drafts' subject and
+// body columns, never in draft_shape, a lesson or any other table), D_SKIP, D_TOPICS_DRAFTED, D_REAL_PERSON,
+// D_ALL_CATEGORIES, D_AUTO_SETTING, D_ON_DEMAND and D_PRIVATE (a new draft is 'pending', not 'drafted'), D_NEEDS_REVIEW
+// (pending counts) and D_SIGNOFF_OWNER (read from the held text).
+//   D_REPLY_ALL       To is the Reply-To when there is one, else the sender; Cc is everyone else in the original To and Cc,
+//                     deduplicated without regard to case, display names kept; the held row and the Gmail draft Approve
+//                     makes carry them, and there is no Bcc
+//   D_NO_SELF_CC      no connected mailbox address of the org is ever in the Cc, in any case
+//   D_EDIT_KEEPS_CC   Approve my version on a Gmail draft keeps its Cc; editing a held draft's text keeps its stored Cc
+//   D_GROUP_GREETING  with two or more people besides us on the reply, the prompt asks for a group greeting and a draft
+//                     that greets one person is changed to "Hi all,"; a reply to one person keeps "Hi Jo,"
+//   D_HOLD_NO_GMAIL   the cron and Draft a reply make a 'pending' row with the text, To and subject, and no Gmail call
+//   D_APPROVE_CREATES Approve is the only path that writes a held draft to Gmail: Edit and Redraft on it make no Gmail
+//                     call; Approve makes one drafts.create in the thread with the held text and Cc, and the row becomes
+//                     'approved' with its pointer; when Gmail fails it stays 'pending' with its text
+//   D_REJECT_PENDING  Reject (with its lesson) and Handled on a held draft never call Gmail; Handled makes held drafts
+//                     'rejected' with no lesson and leaves a Gmail draft's row as it is
+//
+//   noreplyall    the Cc leaves out the original To                         {D_REPLY_ALL}
+//   selfcc        our own mailboxes are not removed from the Cc             {D_NO_SELF_CC}
+//   editdropcc    Approve my version rebuilds the draft without its Cc      {D_EDIT_KEEPS_CC}
+//   onegreet      a group needs 99 people                                   {D_GROUP_GREETING}
+//   holdoff       drafting creates the Gmail draft at once again            {D_HOLD_NO_GMAIL}
+//   editcreates   Edit on a held draft also creates a Gmail draft           {D_APPROVE_CREATES}
+//   rejectgmail   Reject on a held draft calls Gmail                        {D_REJECT_PENDING}
+// TAMPER=1 reddens the sum (33).
 const H = require('../agent/lib/harness.cjs')
 
 const S = 'lib/drafts/support.ts', C = 'lib/drafts/compose.ts', G = 'lib/drafts/gmail-drafts.ts', R = 'lib/drafts/rules.ts', V = 'lib/drafts/review.ts'
+const RC = 'lib/drafts/recipients.ts'
 const I = 'lib/drafts/inbox.ts', MG = 'lib/mail/google.ts', SY = 'lib/mail/sync.ts'
 const AC = 'lib/mail/access.ts', AV = 'lib/mail/also-visible.ts', PV = 'lib/comms/privacy.ts', RE = 'lib/comms/recent-email.ts'
 const TAMPERS = {
@@ -118,7 +147,7 @@ const TAMPERS = {
   listedanyone: [[PV, "  if (owner) return 'full'", "  if (owner || (box.also_visible_to ?? []).length > 0) return 'full'"]],
   listededits: [[AV, '  if (!isOwner(ctx, row)) return forbidden(', '  if (!isOwner(ctx, row) && !(row.also_visible_to ?? []).includes(ctx.userId)) return forbidden(']],
   inlinerule: [[PV, '  const owner = ownerEquivalent(viewer, box)', '  const owner = box.owner_user_id === viewer.userId || (Array.isArray(box.also_visible_to) && box.also_visible_to.includes(viewer.userId))']],
-  wrongthread: [[S, 'const made = await createDraft(mb.gmail, raw, m.gmail_thread_id)', "const made = await createDraft(mb.gmail, raw, '')"]],
+  wrongthread: [[V, '      made = await createDraft(gmail, mime, row.gmail_thread_id)', "      made = await createDraft(gmail, mime, '')"]],
   sends: [[G, "const { status, data } = await gmail('POST', '/drafts', { message: { raw, threadId } })", "const { status, data } = await gmail('POST', '/drafts/send', { message: { raw, threadId } })"]],
   storetext: [[S, '    draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) }', '    draft_shape: { ...shapeOf(r.draft.body, contact?.first_name ?? null, signer), preview: r.draft.body.slice(0, 80) } }']],
   nothanks: [[C, "if (kind === 'support' && thanksOnly(ctx.body)) return { ok: false, skip: 'thanks_only' }", "if (false as boolean) return { ok: false, skip: 'thanks_only' }"]],
@@ -129,7 +158,16 @@ const TAMPERS = {
   keepquote: [[R, '  if (sources.some((src) => quotes(s, src))) return null\n', '']],
   showprivate: [[V, ".filter((b) => mailView(viewer, b, null) === 'full')", '.filter(() => true)']],
   ignoremode: [[S, "  if (out.mode !== 'on') return out\n", '']],
-  needsall: [[R, "export const REVIEW_STATUSES: DraftStatus[] = ['drafted', 'needs_person']", "export const REVIEW_STATUSES: DraftStatus[] = ['drafted', 'needs_person', 'approved', 'edited']"]],
+  needsall: [[R, "export const REVIEW_STATUSES: DraftStatus[] = ['pending', 'drafted', 'needs_person']", "export const REVIEW_STATUSES: DraftStatus[] = ['pending', 'drafted', 'needs_person', 'approved', 'edited']"]],
+  noreplyall: [[RC, '[...parseMailboxList(msg.to), ...parseMailboxList(msg.cc)]', '[...parseMailboxList(msg.cc)]']],
+  selfcc: [[RC, '!toSet.has(m.address) && !own.has(m.address)', '!toSet.has(m.address)']],
+  editdropcc: [[V, 'to: live.to, cc: live.cc, subject', 'to: live.to, subject']],
+  onegreet: [[RC, 'names.length >= 2', 'names.length >= 99']],
+  holdoff: [[S, "import type { GmailCall } from './gmail-drafts'", "import { createDraft, type GmailCall } from './gmail-drafts'"],
+    [S, '  // held in the Hub until Approve (ruling 15): no Gmail draft yet\n', "  await createDraft(mb.gmail, 'x', m.gmail_thread_id)\n"]],
+  editcreates: [[V, '    // saved in the Hub only; Gmail is not called\n', "    await createDraft((await mailbox(row.connection_id)).gmail, 'x', row.gmail_thread_id)\n"]],
+  rejectgmail: [[V, 'if (row.status !== \'pending\' && row.gmail_draft_id) await deleteDraft((await mailbox(row.connection_id)).gmail, row.gmail_draft_id)',
+    "await deleteDraft((await mailbox(row.connection_id)).gmail, row.gmail_draft_id ?? 'held')"]],
   editsends: [[G, "gmail('PUT', `/drafts/${encodeURIComponent(draftId)}`, { id: draftId, message: { raw, threadId } })", "gmail('POST', '/drafts/send', { id: draftId, message: { raw, threadId } })"]],
   redraftblind: [[V, 'const msg = await mb.read((m as any).gmail_message_id)', "const msg = { ...(await mb.read((m as any).gmail_message_id)), body: String(note ?? '') }"]],
   rejectat: [[R, "if (/[\\r\\n]/.test(raw) || raw.includes('@')) return undefined", "if (/[\\r\\n]/.test(raw)) return undefined"]],
@@ -140,6 +178,8 @@ const RED_OF = { wrongthread: ['D_THREAD'], sends: ['D_NOSEND'], storetext: ['D_
   showprivate: ['D_PRIVATE'], ignoremode: ['D_OFF'], needsall: ['D_NEEDS_REVIEW'], editsends: ['D_EDIT_UPDATES'], redraftblind: ['D_REDRAFT'], topicstop: ['D_TOPICS_DRAFTED'], nocare: ['D_CAREFUL_LINE'], lowdrafted: ['D_REAL_PERSON'],
   rejectat: ['D_REJECT_LESSON'], panesees: ['D_PRIVATE_PANE'], retiredback: ['D_PIN_RETIRE'],
   listedignored: ['V_LISTED'], listedanyone: ['V_UNLISTED'], listededits: ['V_OWNER_ONLY_EDITS'], inlinerule: ['V_ONE_RULE'],
+  noreplyall: ['D_REPLY_ALL'], selfcc: ['D_NO_SELF_CC'], editdropcc: ['D_EDIT_KEEPS_CC'], onegreet: ['D_GROUP_GREETING'], holdoff: ['D_HOLD_NO_GMAIL'],
+  editcreates: ['D_APPROVE_CREATES'], rejectgmail: ['D_REJECT_PENDING'],
   supportonly: ['D_ALL_CATEGORIES'], ondemandoff: ['D_ON_DEMAND'], fourtimes: ['D_SCHED_MAX3'], cameronalways: ['D_SIGNOFF_OWNER'], linkhidden: ['D_CARD_LINK'], autoignored: ['D_AUTO_SETTING'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-drafts')
@@ -150,6 +190,7 @@ const load = H.install(out, {
     getMessageForTriage: async (_token, id) => ({ threadId: 't', fromName: 'Sender', fromAddress: TRIAGE.fromAddress, subject: `Subject ${id}`, receivedAt: new Date().toISOString(), body: 'SECRETBODY', rfcMessageId: null, references: null }),
     currentHistoryId: async () => '1', inboxAddedSince: async () => ({ added: [], historyId: '1' }), sentAddedSince: async () => ({ added: [], historyId: '1' }),
     getSentMetadata: async () => ({ recipients: [], sentAt: null }),
+    parseAddressList: (...a) => load('lib/mail/gmail.ts').parseAddressList(...a),   // the real parser
   },
   '@/lib/mail/triage': {
     CATEGORIES: [], PRIORITIES: ['urgent', 'normal', 'low'],
@@ -185,6 +226,12 @@ const MAIL = {
   gr: { from: 'receipts@shop.example', name: 'Shop', subject: 'Your receipt', body: 'Thanks for your order, any questions? SECRETBODY' },
   gb: { from: 'billing@vendor.example', name: 'Vendor', subject: 'Your bill', body: 'Your bill is ready, can we help? SECRETBODY' },
   gt: { from: 'statements@bank.example', name: 'Bank', subject: 'Statement', body: 'Your statement is ready, any questions? SECRETBODY' },
+  g9: { from: 'mitch@example.com', name: 'Mitchell Ames', subject: 'Group plan', body: 'Can we all join the next cohort together? SECRETBODY', rfc: '<orig-9@mail.example>',
+    to: '"Ana Ruiz" <ana@example.com>, bo@example.com, mitch@example.com', cc: 'Cy Lee <cy@example.com>, ANA@Example.com' },
+  gy: { from: 'mitch@example.com', name: 'Mitchell Ames', subject: 'Group plan', body: 'Can we all join the next cohort together? SECRETBODY', replyTo: 'Help Desk <help@example.org>',
+    to: '"Ana Ruiz" <ana@example.com>, bo@example.com, mitch@example.com', cc: 'Cy Lee <cy@example.com>, ANA@Example.com' },
+  gz: { from: 'mitch@example.com', name: 'Mitchell Ames', subject: 'Group plan', body: 'Can we all join the next cohort together? SECRETBODY',
+    to: 'admin@neuroprogeny.com, Owner <OWNER@NeuroProgeny.com>', cc: 'Cameron <Admin@NeuroProgeny.com>, ana@example.com, bo@example.com' },
   gh: { from: 'hal@example.com', name: 'Hal', subject: 'Question', body: 'Where do I find the session recordings? SECRETBODY' },
   sA: { from: 'admin@neuroprogeny.com', name: 'Cameron', subject: 'Re: x', body: 'ALPHA Hi Jo, the Tuesday call link is in your welcome email and starts at noon eastern time. Warmly, Cameron SENTTEXT' },
   sB: { from: 'admin@neuroprogeny.com', name: 'Cameron', subject: 'Re: y', body: 'BRAVO Hi Pat, you can sign in with the same email you used before and your progress carries over. SENTTEXT' },
@@ -267,7 +314,7 @@ function fakeGmail(log, drafts) {
       if (method === 'POST' && path.startsWith('/drafts')) { const id = `r${++n}${connectionId.slice(4, 8)}`; drafts.set(id, body); return { status: 200, data: { id, message: { id: `d${n}`, threadId: body?.message?.threadId } } } }
       if (method === 'GET' && path.startsWith('/drafts/')) {
         const id = decodeURIComponent(path.split('/')[2].split('?')[0])
-        const headers = [{ name: 'From', value: 'admin@neuroprogeny.com' }, { name: 'To', value: 'jo@example.com' }, { name: 'Subject', value: 'Re: Tuesday call' },
+        const headers = [{ name: 'From', value: 'admin@neuroprogeny.com' }, { name: 'To', value: 'jo@example.com' }, { name: 'Cc', value: 'Ana Ruiz <ana@example.com>' }, { name: 'Subject', value: 'Re: Tuesday call' },
           { name: 'In-Reply-To', value: '<orig-1@mail.example>' }, { name: 'References', value: '<orig-0@mail.example> <orig-1@mail.example>' }]
         return drafts.has(id) ? { status: 200, data: { message: { threadId: 'aa01', payload: { mimeType: 'text/plain', headers, body: { data: Buffer.from('DRAFTTEXT kept draft').toString('base64url') } } } } } : { status: 404, data: {} }
       }
@@ -275,11 +322,12 @@ function fakeGmail(log, drafts) {
       if (method === 'DELETE' && path.startsWith('/drafts/')) { drafts.delete(path.split('/')[2]); return { status: 204, data: {} } }
       return { status: 404, data: {} }
     },
-    read: async (gid) => { const m = MAIL[gid]; return { threadId: 't', fromName: m.name, fromAddress: m.from, subject: m.subject, receivedAt: ago(5), body: m.body, rfcMessageId: m.rfc ?? null, references: m.refs ?? null } },
+    read: async (gid) => { const m = MAIL[gid]; return { threadId: 't', fromName: m.name, fromAddress: m.from, subject: m.subject, receivedAt: ago(5), body: m.body, rfcMessageId: m.rfc ?? null, references: m.refs ?? null,
+      replyTo: m.replyTo ?? null, to: m.to ?? null, cc: m.cc ?? null } },
   })
 }
 
-const FAKE_BODY = { next: null }
+const FAKE_BODY = { next: null, greet: null }
 function fakeModel(log, lessonFor = () => 'Cameron keeps replies short.') {
   return {
     async create(req) {
@@ -292,7 +340,7 @@ function fakeModel(log, lessonFor = () => 'Cameron keeps replies short.') {
       log[log.length - 1].system = sys
       const middle = FAKE_BODY.next ?? 'DRAFTTEXT Thanks for asking. The details are on the way.'
       return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ hard_stop: 'none', is_question: true, subject: 'Re: your question',
-        body: `Hi ${name ?? 'there'},\n\n${middle}\n\nWarmly,\n${signer}` }) }] }
+        body: `${FAKE_BODY.greet ?? `Hi ${name ?? 'there'},`}\n\n${middle}\n\nWarmly,\n${signer}` }) }] }
     },
   }
 }
@@ -309,14 +357,17 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
   const r1 = await support.runSupportDrafts({ db, orgId: ORG, now: NOW, model: fakeModel(modelLog), mailbox })
   const byMsg = (id) => T.hub_drafts.filter((d) => d.source_id === id)
 
-  // D_THREAD
+  // D_THREAD: the Gmail draft Approve makes from the held m1 draft
+  const approveLog = []
+  const held1 = byMsg('m1')[0]
+  const ap = await review.act(memDb(T, writes), { userId: OWNER, isSuperadmin: true }, [ORG], held1.id, 'approve', fakeGmail(approveLog, drafts), new Date(NOW))
   {
-    const post = gmailLog.find((c) => c.method === 'POST' && c.connectionId === SHARED)
+    const post = approveLog.find((c) => c.method === 'POST' && c.connectionId === SHARED)
     const mime = raw(post?.body)
     const row = byMsg('m1')[0]
-    check('D_THREAD', post && post.body.message.threadId === 'aa01' && /^In-Reply-To: <orig-1@mail\.example>$/m.test(mime)
-      && /^References: <orig-0@mail\.example> <orig-1@mail\.example>$/m.test(mime) && /^Subject: Re: Tuesday call/m.test(mime) && /^To: jo@example\.com$/m.test(mime)
-      && row?.status === 'drafted' && row.connection_id === SHARED && row.gmail_thread_id === 'aa01', { threadId: post?.body?.message?.threadId, mime: mime.split('\r\n').slice(0, 6) })
+    check('D_THREAD', ap.status === 200 && post && post.body.message.threadId === 'aa01' && /^In-Reply-To: <orig-1@mail\.example>$/m.test(mime)
+      && /^References: <orig-0@mail\.example> <orig-1@mail\.example>$/m.test(mime) && /^Subject: Re: Tuesday call/m.test(mime) && /^To: "Jo Doe" <jo@example\.com>$/m.test(mime)
+      && row?.status === 'approved' && row.connection_id === SHARED && row.gmail_thread_id === 'aa01', { ap: ap.status, threadId: post?.body?.message?.threadId, mime: mime.split('\r\n').slice(0, 6) })
   }
 
   // ── learning and a rejection, on rows like the ones above ──
@@ -336,22 +387,27 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
 
   // D_NOSEND
   {
-    const all = [...gmailLog, ...lGmail, ...rejectLog]
+    const all = [...gmailLog, ...approveLog, ...lGmail, ...rejectLog]
     const bad = all.filter((c) => /send/i.test(c.path) || !((c.method === 'POST' && c.path === '/drafts') || (c.method === 'GET' && /^\/drafts\/[^/]+(\?|$)/.test(c.path)) || (c.method === 'DELETE' && /^\/drafts\/[^/?]+$/.test(c.path))))
     check('D_NOSEND', all.length > 0 && bad.length === 0 && rj.status === 200 && rejectLog.some((c) => c.method === 'DELETE'), bad.map((c) => `${c.method} ${c.path}`))
   }
 
   // D_NOTEXT
   {
-    const stored = [...writes, ...lWrites].map((w) => w.row).join('\n')
+    // the draft's own text and reply subject may live in hub_drafts' text columns (ruling 15) and nowhere else
+    const TEXT_COLS = ['subject', 'body', 'to_header', 'cc_header']
+    const strip = (w) => { const v = JSON.parse(w.row); const one = (r) => (w.table === 'hub_drafts' ? Object.fromEntries(Object.entries(r).filter(([k]) => !TEXT_COLS.includes(k))) : r); return JSON.stringify(Array.isArray(v) ? v.map(one) : one(v)) }
+    const all = [...writes, ...lWrites]
+    const everything = all.map((w) => w.row).join('\n'), outside = all.map(strip).join('\n')
     const sels = db.calls.filter((c) => c.table === 'hub_mail_messages').map((c) => String(c.ops.find((o) => o[0] === 'select')?.[1][0] ?? '*'))
-    check('D_NOTEXT', !/SECRETBODY|SECRETSUBJECT|DRAFTTEXT|SENTTEXT|Tuesday call|Zoom link/.test(stored) && sels.length > 0 && sels.every((s) => s !== '*' && !/\b(subject|body|summary|snippet)\b/.test(s)),
-      { leaked: (stored.match(/SECRETBODY|SECRETSUBJECT|DRAFTTEXT|SENTTEXT/g) ?? []).slice(0, 3), sels })
+    check('D_NOTEXT', !/SECRETBODY|SENTTEXT/.test(everything) && !/SECRETSUBJECT|DRAFTTEXT|Tuesday call|Zoom link/.test(outside) && /DRAFTTEXT/.test(everything)
+      && sels.length > 0 && sels.every((s) => s !== '*' && !/\b(subject|body|summary|snippet)\b/.test(s)),
+      { leaked: (outside.match(/SECRETBODY|SECRETSUBJECT|DRAFTTEXT|SENTTEXT/g) ?? []).slice(0, 3), sels })
   }
 
   // D_SKIP
   {
-    const draftedFor = (id) => byMsg(id).some((d) => d.status === 'drafted')
+    const draftedFor = (id) => byMsg(id).some((d) => d.status === 'pending' || d.status === 'drafted')
     check('D_SKIP', !draftedFor('m2') && !draftedFor('m3') && !draftedFor('m4') && byMsg('m2')[0]?.status === 'skipped' && byMsg('m3').length === 0 && byMsg('m4').length === 0
       && !gmailLog.some((c) => c.method === 'POST' && raw(c.body).includes('To: no-reply@zoom.us')), { m2: byMsg('m2')[0]?.status, m3: byMsg('m3').length, m4: byMsg('m4').length })
   }
@@ -364,8 +420,8 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       W.hub_mail_messages = [msgRow('sf', SHARED, 'af01', 'g5', 4), msgRow('sc', SHARED, 'af02', 'g6', 4), msgRow('sl', SHARED, 'af03', 'g7', 4), msgRow('sx', SHARED, 'af04', 'gc', 4)]
       const out = await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(ml), mailbox: fakeGmail(g, new Map()) })
       const row = (id) => W.hub_drafts.find((d) => d.source_id === id)
-      check('D_TOPICS_DRAFTED', out.drafted === 4 && out.needs_person === 0 && ['sf', 'sc', 'sl', 'sx'].every((id) => row(id)?.status === 'drafted' && row(id)?.gmail_draft_id && (row(id)?.reason ?? null) === null)
-        && g.filter((c) => c.method === 'POST').length === 4, { out, rows: ['sf', 'sc', 'sl', 'sx'].map((id) => [row(id)?.status, row(id)?.reason]) })
+      check('D_TOPICS_DRAFTED', out.drafted === 4 && out.needs_person === 0 && ['sf', 'sc', 'sl', 'sx'].every((id) => row(id)?.status === 'pending' && /DRAFTTEXT/.test(row(id)?.body ?? '') && (row(id)?.reason ?? null) === null),
+        { out, rows: ['sf', 'sc', 'sl', 'sx'].map((id) => [row(id)?.status, row(id)?.reason]) })
     }
 
     // D_CAREFUL_LINE: one care line in every reply prompt, no hard_stop instruction
@@ -382,7 +438,7 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
         { ...msgRow('rr', SHARED, 'ai03', 'gr', 4), priority: 'normal' }, { ...msgRow('rb', SHARED, 'ai04', 'gb', 4), priority: 'normal' }, { ...msgRow('rt', SHARED, 'ai05', 'gt', 4), priority: 'normal' }]
       await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(ml), mailbox: fakeGmail(g, new Map()) })
       const st = (id) => W.hub_drafts.find((d) => d.source_id === id)?.status ?? null
-      check('D_REAL_PERSON', st('rp') === 'drafted' && st('rl') === null && st('rr') === null && st('rb') === null && st('rt') === null && ml.length === 1,
+      check('D_REAL_PERSON', st('rp') === 'pending' && st('rl') === null && st('rr') === null && st('rb') === null && st('rt') === null && ml.length === 1,
         { states: ['rp', 'rl', 'rr', 'rb', 'rt'].map(st), model: ml.length })
     }
   }
@@ -397,7 +453,7 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
   {
     const viewOwner = await review.listDrafts(memDb(T, []), { userId: OWNER, isSuperadmin: true }, [ORG])
     const viewOther = await review.listDrafts(memDb(T, []), { userId: OTHER, isSuperadmin: true }, [ORG])
-    const privDraft = T.hub_drafts.find((d) => d.connection_id === PRIV && d.status === 'drafted')
+    const privDraft = T.hub_drafts.find((d) => d.connection_id === PRIV && d.status === 'pending')
     const tryAct = await review.act(memDb(T, []), { userId: OTHER, isSuperadmin: true }, [ORG], privDraft.id, 'approve', fakeGmail([], new Map()), new Date(NOW))
     check('D_PRIVATE', viewOwner.drafts.some((d) => d.mailbox === 'owner@neuroprogeny.com') && !viewOther.drafts.some((d) => d.mailbox === 'owner@neuroprogeny.com')
       && viewOther.drafts.some((d) => d.mailbox === 'admin@neuroprogeny.com') && tryAct.status === 404, { other: viewOther.drafts.map((d) => d.mailbox), act: tryAct.status })
@@ -426,10 +482,10 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
     W.hub_drafts.push(dRow('q1', SHARED, 'm1', 'drafted', { gmail_draft_id: 'x1' }), dRow('q2', PRIV, 'm2', 'needs_person', { reason: 'financial' }),
       dRow('q3', PRIV, 'm3', 'approved', { gmail_draft_id: 'x3' }), dRow('q4', PRIV, 'm4', 'edited', { gmail_draft_id: 'x4' }), dRow('q5', PRIV, 'm5', 'rejected'),
       dRow('q6', PRIV, 'm6', 'sent', { gmail_draft_id: 'x6' }), dRow('q7', PRIV, 'm7', 'skipped'),
-      dRow('q8', PRIV, 'sit-1', 'drafted', { kind: 'followup', source_table: 'hub_touchpoint_situations', gmail_draft_id: 'x8' }))
+      dRow('q8', PRIV, 'sit-1', 'drafted', { kind: 'followup', source_table: 'hub_touchpoint_situations', gmail_draft_id: 'x8' }), dRow('q9', PRIV, 'm8', 'pending', { body: 'held' }))
     const q = await inbox.reviewQueue(ownerV(memDb(W, [])))
     const one = await inbox.reviewQueue(ownerV(memDb(W, [])), [SHARED])
-    check('D_NEEDS_REVIEW', q.count === 2 && q.messageIds.slice().sort().join() === 'm1,m2' && one.count === 1 && one.messageIds[0] === 'm1', { count: q.count, ids: q.messageIds, shared: one })
+    check('D_NEEDS_REVIEW', q.count === 3 && q.messageIds.slice().sort().join() === 'm1,m2,m8' && one.count === 1 && one.messageIds[0] === 'm1', { count: q.count, ids: q.messageIds, shared: one })
   }
 
   // D_EDIT_UPDATES
@@ -601,7 +657,7 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(m), mailbox: fakeGmail(g, new Map()) })
       const st = (id) => W.hub_drafts.find((x) => x.source_id === id)?.status ?? null
       const cron = ['n1', 'n0', U(21), 'n3', 'n6', 'n4', 'n5'].map(st)
-      check('D_ALL_CATEGORIES', cron.slice(0, 5).every((x) => x === 'drafted') && cron.slice(5).every((x) => x === null) && !m.some((x) => /digest|statement/i.test(x.user)), { cron })
+      check('D_ALL_CATEGORIES', cron.slice(0, 5).every((x) => x === 'pending') && cron.slice(5).every((x) => x === null) && !m.some((x) => /digest|statement/i.test(x.user)), { cron })
     }
 
     // D_AUTO_SETTING: "auto": [] drafts nothing on its own (Draft a reply still works); "auto": ["scheduling"] drafts scheduling only
@@ -615,8 +671,8 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       const S2 = world({ mode: 'on', auto: ['scheduling'] }), g2 = [], m2 = []
       S2.hub_mail_messages = three()
       await support.runSupportDrafts({ db: memDb(S2, []), orgId: ORG, now: NOW, model: fakeModel(m2), mailbox: fakeGmail(g2, new Map()) })
-      const drafted = S2.hub_drafts.filter((x) => x.status === 'drafted').map((x) => x.source_id)
-      check('D_AUTO_SETTING', emptyCron === 0 && od.status === 200 && od.body.status === 'drafted' && drafted.length === 1 && drafted[0] === U(33),
+      const drafted = S2.hub_drafts.filter((x) => x.status === 'pending').map((x) => x.source_id)
+      check('D_AUTO_SETTING', emptyCron === 0 && od.status === 200 && od.body.status === 'pending' && drafted.length === 1 && drafted[0] === U(33),
         { emptyCron, onDemand: od.body, drafted })
     }
 
@@ -631,7 +687,6 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       const first = await support.draftOnDemand(ctx, U(1), deps)
       const again = await support.draftOnDemand(ctx, U(1), deps)
       const rowsU1 = W.hub_drafts.filter((x) => x.source_id === U(1))
-      const posts = g.filter((c) => c.method === 'POST').length
       const modelBefore = m.length
       const stop = await support.draftOnDemand(ctx, U(2), deps)
       const rowU2 = W.hub_drafts.find((x) => x.source_id === U(2))
@@ -642,11 +697,11 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       const OFF = world('off'), offWrites = [], og = [], om = []
       OFF.hub_mail_messages = [cat(msgRow(U(3), SHARED, 'ac03', 'gu', 3), null)]
       const off = await support.draftOnDemand({ db: memDb(OFF, offWrites), userId: OWNER, isSuperadmin: true, orgIds: [ORG] }, U(3), { model: fakeModel(om), mailbox: fakeGmail(og, new Map()), now: NOW })
-      check('D_ON_DEMAND', first.status === 200 && first.body.status === 'drafted' && again.status === 409 && rowsU1.length === 1 && rowsU1[0].status === 'drafted' && rowsU1[0].kind === 'support' && posts === 1
-        && stop.status === 200 && stop.body.status === 'drafted' && rowU2?.status === 'drafted' && rowU2?.gmail_draft_id && m.length > modelBefore
-        && prior.status === 200 && prior.body.status === 'drafted' && rowsU4.length === 1 && rowsU4[0].id === 'old4' && rowsU4[0].status === 'drafted' && rowsU4[0].gmail_draft_id && news.status === 200 && news.body.status === 'drafted'
+      check('D_ON_DEMAND', first.status === 200 && first.body.status === 'pending' && again.status === 409 && rowsU1.length === 1 && rowsU1[0].status === 'pending' && rowsU1[0].kind === 'support'
+        && stop.status === 200 && stop.body.status === 'pending' && rowU2?.status === 'pending' && rowU2?.body && m.length > modelBefore
+        && prior.status === 200 && prior.body.status === 'pending' && rowsU4.length === 1 && rowsU4[0].id === 'old4' && rowsU4[0].status === 'pending' && rowsU4[0].body && news.status === 200 && news.body.status === 'pending'
         && off.status === 409 && offWrites.length === 0 && og.length === 0 && om.length === 0,
-      { first: first.status, again: again.status, rows: rowsU1.length, posts, stop: stop.body, prior: prior.body, u4: rowsU4.map((r) => [r.id, r.status, r.reason]), off: off.status, offWrites: offWrites.length })
+      { first: first.status, again: again.status, rows: rowsU1.length, stop: stop.body, prior: prior.body, u4: rowsU4.map((r) => [r.id, r.status, r.reason]), off: off.status, offWrites: offWrites.length })
     }
 
     // D_SCHED_MAX3: four times refused, three kept; the prompt carries the owner's Rules page windows and the limit
@@ -677,9 +732,8 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       W.team_profiles = [{ org_id: ORG, user_id: SHANE, display_name: 'Shane Granau', role: 'super_admin', status: 'active' }, { org_id: ORG, user_id: OWNER, display_name: 'Cameron Allen', role: 'super_admin', status: 'active' }]
       W.hub_mail_messages = [msgRow('s1', SHANEBOX, 'ad01', 'gh', 3), msgRow('s2', OPSBOX, 'ad02', 'gu', 3)]
       await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel(m), mailbox: fakeGmail(g, new Map()) })
-      const bodyFor = (box) => { const c = g.find((x) => x.method === 'POST' && x.connectionId === box); const t = c ? raw(c.body) : ''; const i = t.indexOf('\r\n\r\n'); return i < 0 ? '' : t.slice(i + 4) }
-      const dec = (t) => { try { return Buffer.from(t.replace(/\s+/g, ''), 'base64').toString('utf8') } catch { return t } }
-      const shaneText = dec(bodyFor(SHANEBOX)), opsText = dec(bodyFor(OPSBOX))
+      const bodyFor = (box) => String(W.hub_drafts.find((x) => x.connection_id === box)?.body ?? '')
+      const shaneText = bodyFor(SHANEBOX), opsText = bodyFor(OPSBOX)
       check('D_SIGNOFF_OWNER', /Warmly,\r?\nShane\s*$/.test(shaneText) && !/Cameron/.test(shaneText.split(/\r?\n/).slice(-3).join(' ')) && /Warmly,\r?\nCameron\s*$/.test(opsText),
         { shane: shaneText.slice(-30), ops: opsText.slice(-30) })
     }
@@ -699,6 +753,122 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
       const tShared = priv.inboundEmail({ userId: OTHER, isSuperadmin: true }, boxes[1], { id: U(12), subject: 'x', category: 'lead', received_at: ago(4) })
       check('D_CARD_LINK', hiddenO && hiddenO.href === null && sharedO?.href === `/mail?message=${U(12)}` && sentO && sentO.href === null && privOwner?.href === `/mail?message=${U(11)}`
         && priv.touchHref(tPriv) === null && priv.touchHref(tShared) === `/mail?message=${U(12)}`, { other: other.map((l) => [l.label, l.href]), owner: privOwner?.href })
+    }
+  }
+
+  // ── reply-all and hold until Approve (rulings 14 and 15) ──
+  {
+    const rc = load(RC)
+    const viewer = { userId: OWNER, isSuperadmin: true }
+    const OURS = ['owner@neuroprogeny.com', 'admin@neuroprogeny.com']
+    const read = (gid) => fakeGmail([], new Map())(SHARED).then((mb) => mb.read(gid))
+    const hRow = (id, msg, extra = {}) => dRow(id, SHARED, msg, 'pending', { gmail_thread_id: 'aa01', subject: 'Re: Tuesday call', body: 'Hi Jo,\n\nHELDTEXT the link is in your welcome email.\n\nWarmly,\nCameron',
+      to_header: 'Jo Doe <jo@example.com>', cc_header: 'Ana Ruiz <ana@example.com>', ...extra })
+
+    // D_REPLY_ALL
+    {
+      const a = rc.replyAllRecipients(await read('g9'), OURS), b = rc.replyAllRecipients(await read('gy'), OURS)
+      const W = world('on'), g = [], ag = []
+      W.hub_mail_messages = [msgRow('ra', SHARED, 'ag01', 'g9', 3)]
+      await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel([]), mailbox: fakeGmail(g, new Map()) })
+      const row = W.hub_drafts.find((x) => x.source_id === 'ra')
+      const okA = await review.act(memDb(W, []), viewer, [ORG], row?.id, 'approve', fakeGmail(ag, new Map()), new Date(NOW))
+      const mime = raw(ag.find((c) => c.method === 'POST')?.body)
+      check('D_REPLY_ALL', a.toHeader === 'Mitchell Ames <mitch@example.com>' && a.ccHeader === 'Ana Ruiz <ana@example.com>, bo@example.com, Cy Lee <cy@example.com>'
+        && b.toHeader === 'Help Desk <help@example.org>' && b.ccHeader === 'Ana Ruiz <ana@example.com>, bo@example.com, mitch@example.com, Cy Lee <cy@example.com>'
+        && row?.to_header === a.toHeader && row?.cc_header === a.ccHeader && okA.status === 200
+        && /^To: "Mitchell Ames" <mitch@example\.com>$/m.test(mime) && /^Cc: "Ana Ruiz" <ana@example\.com>, bo@example\.com, "Cy Lee" <cy@example\.com>$/m.test(mime) && !/^Bcc:/mi.test(mime),
+      { a, b, row: [row?.to_header, row?.cc_header], mime: mime.split('\r\n').slice(0, 4) })
+    }
+
+    // D_NO_SELF_CC
+    {
+      const r = rc.replyAllRecipients(await read('gz'), OURS)
+      const W = world('on')
+      W.hub_mail_messages = [msgRow('rz', SHARED, 'ag02', 'gz', 3)]
+      await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel([]), mailbox: fakeGmail([], new Map()) })
+      const row = W.hub_drafts.find((x) => x.source_id === 'rz')
+      const ours = /neuroprogeny\.com/i
+      check('D_NO_SELF_CC', !ours.test(r.ccHeader) && /ana@example\.com/.test(r.ccHeader) && /bo@example\.com/.test(r.ccHeader) && row && !ours.test(row.cc_header ?? '') && /ana@example\.com/.test(row.cc_header ?? ''),
+        { cc: r.ccHeader, row: row?.cc_header })
+    }
+
+    // D_EDIT_KEEPS_CC
+    {
+      const W = world('on'), log = [], dr = new Map([['gk1', {}]])
+      W.hub_drafts.push(dRow('ek1', SHARED, 'm1', 'drafted', { gmail_draft_id: 'gk1', gmail_draft_message_id: 'dk1' }), hRow('ek2', 'm8'))
+      const r1 = await review.act(memDb(W, []), viewer, [ORG], 'ek1', 'edit', fakeGmail(log, dr), new Date(NOW), { text: 'Hi Jo,\n\nMY VERSION of the reply.\n\nWarmly,\nCameron' })
+      const mime = raw(log.find((c) => c.body?.message?.raw)?.body)   // whatever Gmail call carried the new version (PUT is D_EDIT_UPDATES's)
+      const r2 = await review.act(memDb(W, []), viewer, [ORG], 'ek2', 'edit', fakeGmail([], new Map()), new Date(NOW), { text: 'Hi Jo,\n\nNEWHELD text for the reply.\n\nWarmly,\nCameron' })
+      const h = W.hub_drafts.find((x) => x.id === 'ek2')
+      check('D_EDIT_KEEPS_CC', r1.status === 200 && /^Cc: "Ana Ruiz" <ana@example\.com>$/m.test(mime) && r2.status === 200 && h.status === 'pending' && /NEWHELD/.test(h.body)
+        && h.cc_header === 'Ana Ruiz <ana@example.com>' && h.to_header === 'Jo Doe <jo@example.com>', { r1: r1.status, mime: mime.split('\r\n').slice(0, 4), held: [h.status, h.cc_header] })
+    }
+
+    // D_GROUP_GREETING
+    {
+      const voice = { campaignCopy: [], lessons: [] }
+      const base = { fromName: 'Mitchell Ames', fromAddress: 'mitch@example.com', subject: 'Group plan', body: 'Can we all join the next cohort together?', firstName: 'Mitchell', category: 'participant_support', signer: 'Cameron', extra: null }
+      const mg = [], mo = [], mk = []
+      FAKE_BODY.greet = 'Hi Mitchell,'
+      const group = await compose.compose(fakeModel(mg), 'support', { ...base, recipients: ['Mitchell', 'Ana', 'bo'] }, voice)
+      FAKE_BODY.greet = 'Hi Mitchell and all,'
+      const kept = await compose.compose(fakeModel(mk), 'support', { ...base, recipients: ['Mitchell', 'Ana'] }, voice)
+      FAKE_BODY.greet = null
+      const one = await compose.compose(fakeModel(mo), 'support', { ...base, firstName: 'Jo', recipients: ['Jo'] }, voice)
+      check('D_GROUP_GREETING', group.ok && group.draft.body.startsWith('Hi all,\n') && /Greet the group/.test(mg[0]?.system ?? '') && /Hi Mitchell and all,/.test(mg[0]?.system ?? '')
+        && kept.ok && kept.draft.body.startsWith('Hi Mitchell and all,\n') && one.ok && one.draft.body.startsWith('Hi Jo,\n') && !/Greet the group/.test(mo[0]?.system ?? ''),
+      { group: group.ok && group.draft.body.split('\n')[0], kept: kept.ok && kept.draft.body.split('\n')[0], one: one.ok && one.draft.body.split('\n')[0] })
+    }
+
+    // D_HOLD_NO_GMAIL
+    {
+      const U3 = '00000000-0000-4000-8000-000000000301'
+      const W = world('on'), g = [], og = []
+      W.hub_mail_messages = [msgRow('h1', SHARED, 'ah01', 'gh', 3), msgRow('h2', PRIV, 'ah02', 'g8', 3), { ...msgRow(U3, SHARED, 'ah03', 'gu', 3), category: 'newsletter' }]
+      const out = await support.runSupportDrafts({ db: memDb(W, []), orgId: ORG, now: NOW, model: fakeModel([]), mailbox: fakeGmail(g, new Map()) })
+      const od = await support.draftOnDemand({ db: memDb(W, []), userId: OWNER, isSuperadmin: true, orgIds: [ORG] }, U3, { model: fakeModel([]), mailbox: fakeGmail(og, new Map()), now: NOW })
+      const rowsH = ['h1', 'h2', U3].map((id) => W.hub_drafts.find((x) => x.source_id === id))
+      check('D_HOLD_NO_GMAIL', out.drafted === 2 && g.length === 0 && og.length === 0 && rowsH.every((r) => r && r.status === 'pending' && !r.gmail_draft_id && /DRAFTTEXT/.test(r.body ?? '') && r.to_header && /^Re: /.test(r.subject ?? '')),
+        { out: out.drafted, gmail: g.map((c) => `${c.method} ${c.path}`), onDemand: [od.status, og.length], rows: rowsH.map((r) => r?.status) })
+    }
+
+    // D_APPROVE_CREATES
+    {
+      const W = world('on'), log = [], dr = new Map()
+      W.hub_drafts.push(hRow('ap1', 'm1'))
+      const edit = await review.act(memDb(W, []), viewer, [ORG], 'ap1', 'edit', fakeGmail(log, dr), new Date(NOW), { text: 'Hi Jo,\n\nEDITEDHELD the link is in your welcome email.\n\nWarmly,\nCameron' })
+      const afterEdit = log.length
+      const redraft = await review.act(memDb(W, []), viewer, [ORG], 'ap1', 'redraft', fakeGmail(log, dr), new Date(NOW), { note: 'Keep it short please.', model: fakeModel([]) })
+      const afterRedraft = log.length
+      const r1 = W.hub_drafts.find((x) => x.id === 'ap1')
+      const redrafted = /DRAFTTEXT/.test(r1.body) && r1.status === 'pending'
+      // Gmail fails: the draft stays held, with its text
+      const failLog = []
+      const failing = (id) => fakeGmail(failLog, dr)(id).then((mb) => ({ ...mb, gmail: async (method, path, body) => { failLog.push({ method, path }); return { status: 500, data: {} } } }))
+      const bad = await review.act(memDb(W, []), viewer, [ORG], 'ap1', 'approve', failing, new Date(NOW))
+      const kept = r1.status === 'pending' && /DRAFTTEXT/.test(r1.body) && !r1.gmail_draft_id
+      const ok = await review.act(memDb(W, []), viewer, [ORG], 'ap1', 'approve', fakeGmail(log, dr), new Date(NOW))
+      const posts = log.filter((c) => c.method === 'POST')
+      const mime = raw(posts[0]?.body)
+      const text = Buffer.from(mime.split('\r\n\r\n').slice(1).join('').replace(/\s+/g, ''), 'base64').toString('utf8')
+      check('D_APPROVE_CREATES', edit.status === 200 && afterEdit === 0 && redraft.status === 200 && afterRedraft === 0 && redrafted && bad.status === 502 && kept
+        && ok.status === 200 && posts.length === 1 && log.length === 1 && /DRAFTTEXT/.test(text)
+        && /^Cc: "Ana Ruiz" <ana@example\.com>$/m.test(mime) && /^In-Reply-To: <orig-1@mail\.example>$/m.test(mime)
+        && r1.status === 'approved' && r1.gmail_draft_id && r1.reviewed_by === OWNER,
+      { edit: [edit.status, afterEdit], redraft: [redraft.status, afterRedraft], bad: bad.status, kept, ok: ok.status, calls: log.map((c) => `${c.method} ${c.path}`), row: r1.status })
+    }
+
+    // D_REJECT_PENDING
+    {
+      const W = world('on'), log = []
+      W.hub_drafts.push(hRow('rj2', 'm8'), hRow('hd1', 'm2'), hRow('hd2', 'm3'), dRow('hd3', SHARED, 'm4', 'drafted', { gmail_draft_id: 'gh3' }))
+      const rj = await review.act(memDb(W, []), viewer, [ORG], 'rj2', 'reject', fakeGmail(log, new Map()), new Date(NOW), { chip: 'wrong_tone' })
+      const n = await inbox.closeHeldDrafts(memDb(W, []), ['m2', 'm3', 'm4'], OWNER, new Date(NOW))
+      const st = (id) => W.hub_drafts.find((x) => x.id === id)
+      check('D_REJECT_PENDING', rj.status === 200 && st('rj2').status === 'rejected' && st('rj2').lesson === 'Rejected, wrong tone.' && log.length === 0
+        && n === 2 && st('hd1').status === 'rejected' && !st('hd1').lesson && st('hd2').status === 'rejected' && !st('hd2').lesson && st('hd3').status === 'drafted',
+      { rj: rj.status, gmail: log.map((c) => `${c.method} ${c.path}`), closed: n, rows: ['hd1', 'hd2', 'hd3'].map((id) => st(id).status) })
     }
   }
 

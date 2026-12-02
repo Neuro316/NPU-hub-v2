@@ -40,7 +40,7 @@ interface Message {
   draft_badge: string | null
   priority_set_by: 'you' | 'teammate' | null
 }
-const REVIEW = ['drafted', 'needs_person']
+const REVIEW = ['pending', 'drafted', 'needs_person']
 
 const label = (s: string) => s.replace(/_/g, ' ')
 
@@ -282,5 +282,5 @@ export default function MailInboxPage() {
 }
 
 const BADGE_OF: Record<string, string> = {
-  drafted: 'Draft ready', approved: 'In Gmail as a draft', edited: 'In Gmail as a draft', rejected: 'Rejected', needs_person: 'Needs a person',
+  pending: 'Draft ready', drafted: 'Draft ready', approved: 'In Gmail as a draft', edited: 'In Gmail as a draft', rejected: 'Rejected', needs_person: 'Needs a person',
 }
