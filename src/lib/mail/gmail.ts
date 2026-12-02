@@ -77,6 +77,10 @@ export interface MessageForTriage {
   /** the RFC 822 Message-ID and References headers, for a reply drafted in the same thread (q10 drafts); never stored */
   rfcMessageId?: string | null
   references?: string | null
+  /** the raw Reply-To, To and Cc headers, for a reply-all draft (inbox learning ruling 14); in memory only, never stored */
+  replyTo?: string | null
+  to?: string | null
+  cc?: string | null
 }
 
 function decodePart(data: string | undefined): string {
@@ -129,6 +133,9 @@ export async function getMessageForTriage(accessToken: string, id: string): Prom
     body: plain.replace(/[ \t\f\v\r]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim().slice(0, BODY_CHARS),
     rfcMessageId: (header('message-id') ?? '').trim().slice(0, 500) || null,
     references: (header('references') ?? '').trim().slice(0, 2000) || null,
+    replyTo: (header('reply-to') ?? '').trim().slice(0, 4000) || null,
+    to: (header('to') ?? '').trim().slice(0, 8000) || null,
+    cc: (header('cc') ?? '').trim().slice(0, 8000) || null,
   }
 }
 

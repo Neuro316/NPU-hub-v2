@@ -9,10 +9,10 @@
 //   - nobody has replied in that thread from that mailbox since it arrived (hub_mail_sent)
 //   - triage did not mark it priority low ("no action needed")
 //   - read from Gmail now, in memory only: not a thank-you with nothing to answer
-// it composes a reply and saves it as a Gmail draft (drafts.create) IN THE ORIGINAL THREAD, IN THE MAILBOX THE EMAIL
-// ARRIVED IN, with In-Reply-To and References, signed with the first name of that mailbox's owner. The Hub stores a
-// pointer (draft id, draft message id, thread id) and a shape of counts, never a subject, a body or the draft text. The
-// Hub never sends.
+// it composes a reply-all (ruling 14: To the Reply-To or the sender, Cc everyone else on the email except our own
+// mailboxes), signed with the first name of the owner of the mailbox the email arrived in, and HOLDS IT IN THE HUB
+// (ruling 15, hub_252): a hub_drafts row with status 'pending' and the draft's subject, body, To and Cc. No Gmail call is
+// made here. Approve in the review pane (review.ts) saves it as a Gmail draft in the original thread. The Hub never sends.
 // Ruling 13 (inbox learning, Cameron 2026-12-01): no topic rules. Any email from a real person that might need a reply is
 // drafted, whatever it is about; the prompt carries one care line (rules.CAREFUL_LINE).
 //
@@ -25,7 +25,8 @@ import type { MessageForTriage } from '@/lib/mail/gmail'
 import { loadVisible } from '@/lib/mail/google'
 import type { StaffContext } from '@/lib/api-guard'
 import { compose, loadVoice, type Voice } from './compose'
-import { buildReplyMime, createDraft, deleteDraft, type GmailCall } from './gmail-drafts'
+import type { GmailCall } from './gmail-drafts'
+import { replyAllRecipients, replyNames } from './recipients'
 import { DEFAULT_SIGNER, autoCategories, draftsOn, replySubject, senderSkip, shapeOf, type SkipReason } from './rules'
 
 export const LOOKBACK_HOURS = 72
@@ -122,11 +123,12 @@ export async function screen(db: SupabaseClient, m: any, env: Env): Promise<Skip
   return replied?.length ? 'already_replied' : null
 }
 
-export interface OneOut { status: 'drafted' | 'needs_person' | 'skipped'; reason: string | null }
+export interface OneOut { status: 'pending' | 'skipped'; reason: string | null }
 
-/** The pipeline for ONE message (cron and Draft a reply alike). The hard stop and the thanks-only skip run in compose,
- *  before any model call. Throws a short code on a Gmail or model failure. pre.existing: the id of this message's
- *  needs_person row (Draft a reply on an email flagged by the old topic rules): it is updated in place, not inserted. */
+/** The pipeline for ONE message (cron and Draft a reply alike). The thanks-only skip runs in compose, before any model
+ *  call. The draft is held in the Hub (status 'pending'): Gmail is read (the email) but never written here. Throws a
+ *  short code on a Gmail read or model failure. pre.existing: the id of this message's needs_person row (Draft a reply on
+ *  an email flagged by the old topic rules): it is updated in place, not inserted. */
 export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: Mailbox; msg: MessageForTriage; existing?: string | null } | null = null): Promise<OneOut> {
   const { db } = d
   const box = env.boxes.get(m.connection_id)!
@@ -141,31 +143,31 @@ export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: 
   const signer = env.signers.get(ownerKey)!
   const category = m.category ?? null
   const extra = await composeExtras(db, env.orgId, category, box.owner_user_id)
+  const rcpt = replyAllRecipients({ ...msg, fromAddress: msg.fromAddress ?? m.from_address }, env.ours)
   const r = await compose(d.model, 'support', { fromName: msg.fromName, fromAddress: msg.fromAddress, subject: msg.subject, body: msg.body, firstName: contact?.first_name ?? null,
-    category, signer, extra }, env.voice)
+    category, signer, extra, recipients: replyNames(rcpt.to, rcpt.cc) }, env.voice)
   const existing = pre?.existing ?? null
   if (!r.ok) {
     if (existing) return { status: 'skipped', reason: r.skip }   // the old needs_person row stays as it is
     await record(db, { ...base, contact_id: contact?.id ?? null, status: 'skipped', reason: r.skip })
     return { status: 'skipped', reason: r.skip }
   }
-  const raw = buildReplyMime({ from: box.email_address, to: msg.fromAddress ?? m.from_address, subject: replySubject(msg.subject), text: r.draft.body,
-    inReplyTo: msg.rfcMessageId ?? null, references: msg.references ?? null })
-  const made = await createDraft(mb.gmail, raw, m.gmail_thread_id)
-  const drafted = { status: 'drafted', gmail_draft_id: made.draftId, gmail_draft_message_id: made.messageId, reason: null,
+  // held in the Hub until Approve (ruling 15): no Gmail draft yet
+  const held = { status: 'pending', gmail_draft_id: null, gmail_draft_message_id: null, reason: null,
+    subject: replySubject(msg.subject).slice(0, 998), body: r.draft.body, to_header: rcpt.toHeader, cc_header: rcpt.ccHeader || null,
     draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) }
   let ok: boolean
   if (existing) {
-    // only while it is still needs_person: a concurrent action wins, and the new Gmail draft is removed
-    const { data: upd, error } = await db.from('hub_drafts').update({ ...drafted, contact_id: contact?.id ?? null, updated_at: new Date(d.now).toISOString() })
+    // only while it is still needs_person: a concurrent action wins
+    const { data: upd, error } = await db.from('hub_drafts').update({ ...held, contact_id: contact?.id ?? null, updated_at: new Date(d.now).toISOString() })
       .eq('id', existing).eq('status', 'needs_person').select('id')
-    if (error) { await deleteDraft(mb.gmail, made.draftId); throw fail('hub_drafts write', error) }
+    if (error) throw fail('hub_drafts write', error)
     ok = ((upd ?? []) as any[]).length > 0
   } else {
-    ok = await record(db, { ...base, contact_id: contact?.id ?? null, ...drafted })
+    ok = await record(db, { ...base, contact_id: contact?.id ?? null, ...held })
   }
-  if (!ok) { await deleteDraft(mb.gmail, made.draftId); return { status: 'skipped', reason: 'already_drafted' } }
-  return { status: 'drafted', reason: null }
+  if (!ok) return { status: 'skipped', reason: 'already_drafted' }
+  return { status: 'pending', reason: null }
 }
 
 export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
@@ -199,8 +201,7 @@ export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
     worked++
     try {
       const r = await draftMessage(d, m, env)
-      if (r.status === 'drafted') out.drafted++
-      else if (r.status === 'needs_person') out.needs_person++
+      if (r.status === 'pending') out.drafted++
       else skip(r.reason ?? 'skipped')
     } catch (e: any) {
       out.failed++
@@ -246,6 +247,6 @@ export async function draftOnDemand(ctx: Pick<StaffContext, 'db' | 'userId' | 'i
   const mb = await deps.mailbox((m as any).connection_id)
   const msg = await mb.read((m as any).gmail_message_id)   // body in memory only
   const r = await draftMessage({ db, orgId: box.org_id, now: deps.now, model: deps.model, mailbox: deps.mailbox }, m, env, { mb, msg, existing: prior?.id ?? null })
-  if (r.status === 'drafted') return { status: 200, body: { status: 'drafted' } }
+  if (r.status === 'pending') return { status: 200, body: { status: 'pending' } }
   return { status: 200, body: { status: null, message: SKIP_TEXT[r.reason ?? ''] ?? 'No draft was written.' } }
 }

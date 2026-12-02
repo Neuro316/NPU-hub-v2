@@ -261,6 +261,38 @@ Builds on `docs/plans/hub-mail-triage-rulings.md` (phase 2 triage). Every hard r
       `D_CAREFUL_LINE` (`nocare`) and `D_REAL_PERSON` (`lowdrafted`). `D_REDRAFT` and `D_ON_DEMAND` are
       restated.
 
+14. **Reply-all (Cameron, 2026-12-02; branch `fix/inbox-drafts-reply-all`).**
+    - **To:** the email's Reply-To when it has one, else its sender.
+    - **Cc:** everyone else in the original To and Cc, minus the To and minus every connected mailbox of
+      the org. Addresses are deduplicated without regard to case, and display names are kept. There is never a Bcc.
+    - **Greeting:** with two or more people besides us on the reply, the draft greets the group ("Hi all," or
+      "Hi Mitchell and all,"). A greeting that names one person is changed to "Hi all,".
+    - The review pane shows To and Cc on every draft. Approve my version on a Gmail draft keeps its Cc.
+    - Checks: `D_REPLY_ALL` (`noreplyall`), `D_NO_SELF_CC` (`selfcc`), `D_EDIT_KEEPS_CC` (`editdropcc`) and
+      `D_GROUP_GREETING` (`onegreet`).
+
+15. **Hold drafts in the Hub until Approve (Cameron, 2026-12-02; migration `hub_252_drafts_hold_until_approve`,
+    PROPOSED, not applied).**
+    - The cron and Draft a reply make a `pending` row. The draft's subject, body, To and Cc are on the row,
+      and no Gmail call is made.
+    - **This reverses the 2026-11-18 rule** that hub_drafts never holds draft text. Only the service role
+      reads the four new columns: authenticated staff keep SELECT on every other column.
+    - **On a pending draft:**
+      - Edit saves the text (and To and Cc when changed) in the Hub only.
+      - Redraft replaces the stored text only.
+      - Reject records its lesson and calls nothing in Gmail.
+      - **Approve** is the only path to Gmail. It saves the reply-all as a Gmail draft in the thread, and the row
+        becomes `approved`. If Gmail fails, the draft stays `pending` with its text.
+    - **Handled:** a pending draft on the emails it closes becomes `rejected`, with no lesson.
+    - Drafts already in Gmail (`drafted`, `approved`, `edited`) work as before. Pending counts in Needs review.
+    - **Pane hints:** "Held in the Hub. Approve to save it as a Gmail draft." Once approved: "Saved as a Gmail draft
+      in this thread."
+    - Until hub_252 is applied, the cron cannot write a pending row (the columns are missing). So hub_252 goes on
+      both databases before this merges.
+    - Checks: `D_HOLD_NO_GMAIL` (`holdoff`), `D_APPROVE_CREATES` (`editcreates`) and `D_REJECT_PENDING`
+      (`rejectgmail`). Restated: `D_THREAD`, `D_NOTEXT`, `D_SKIP`, `D_TOPICS_DRAFTED`, `D_REAL_PERSON`,
+      `D_ALL_CATEGORIES`, `D_AUTO_SETTING`, `D_ON_DEMAND`, `D_PRIVATE`, `D_NEEDS_REVIEW` and `D_SIGNOFF_OWNER`.
+
 ## 3. Files
 
 | File | Change |

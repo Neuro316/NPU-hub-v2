@@ -3,12 +3,13 @@
 // Everything here follows the Inbox's mailbox rule (canSee in src/lib/mail/google.ts: a private mailbox to its owner,
 // a shared one to superadmins of its org). A private mailbox's message, draft and lesson are never returned to anyone
 // else, and its Gmail is never called for them.
-//   reviewQueue   the messages that need review: a hub_drafts row in REVIEW_STATUSES (drafted, needs_person), and
+//   reviewQueue   the messages that need review: a hub_drafts row in REVIEW_STATUSES (pending, drafted, needs_person), and
 //                 the message not marked done (Handled, ruling 10 of hub-inbox-learning-rulings.md)
 //   draftBadges   the draft badge of each listed message
 //   reviewPane    one message: the email (metadata and the AI summary), what the drafter looked at (metadata only,
-//                 nothing quoted from mail), the draft read live from Gmail (in memory, never stored), why it was
-//                 written that way (from its shape), the lesson
+//                 nothing quoted from mail), the draft (a held draft from hub_drafts, ruling 15; a Gmail draft read live
+//                 from Gmail, in memory only), its To and Cc, why it was written that way (from its shape), the lesson
+//   closeHeldDrafts  Handled: a held draft on the emails it closes becomes 'rejected', with no lesson and no Gmail call
 //   learning      the Learning tab: a 30-day scorecard per mailbox, the lessons, the priority corrections
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { listVisible, loadVisible, type MailConnectionRow } from '@/lib/mail/google'
@@ -39,6 +40,20 @@ export async function reviewQueue(v: InboxViewer, connectionIds?: string[]): Pro
   if (oErr) throw new Error(`hub_mail_messages read: ${oErr.code ?? 'unknown'}`)
   const messageIds = ((open ?? []) as any[]).map((r) => r.id as string)
   return { count: messageIds.length, messageIds }
+}
+
+/** Handled (ruling 15): every held ('pending') draft of these messages becomes 'rejected', quietly: no lesson, and no
+ *  Gmail call (a held draft was never in Gmail). Drafts in any other status are left as they are (rulings 10 and 11). */
+export async function closeHeldDrafts(db: SupabaseClient, messageIds: string[], userId: string, now: Date): Promise<number> {
+  if (!messageIds.length) return 0
+  const { data: held, error: hErr } = await db.from('hub_drafts').select('id').eq('source_table', 'hub_mail_messages').in('source_id', messageIds).eq('status', 'pending')
+  const ids = ((held ?? []) as any[]).map((r) => r.id as string)
+  if (hErr || !ids.length) return 0   // nothing held: nothing is written
+  const iso = now.toISOString()
+  const { data, error } = await db.from('hub_drafts').update({ status: 'rejected', reviewed_at: iso, reviewed_by: userId, updated_at: iso })
+    .in('id', ids).eq('status', 'pending').select('id')
+  if (error) return 0
+  return ((data ?? []) as any[]).length
 }
 
 /** message id -> its draft's status and badge (for messages in mailboxes the caller already checked). */
@@ -73,8 +88,11 @@ export interface Pane {
   }
   draft: null | {
     id: string; status: string; badge: Badge; reason: string | null; url: string | null
-    live: { from: string; to: string; text: string } | null
+    /** a held draft (status pending): its stored text, To and Cc; a Gmail draft: read live from Gmail */
+    live: { from: string; to: string; cc: string; subject: string; text: string } | null
     live_error: string | null
+    /** held in the Hub (pending): nothing is in Gmail until Approve */
+    held: boolean
     why: string | null
     lesson: string | null
     lesson_pending: boolean
@@ -112,8 +130,10 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
   // ── what the drafter looked at: metadata only ──
   const addr = String(msg.from_address ?? '').trim().toLowerCase()
   const looked: Pane['looked_at'] = { contact: null, pipelines: [], university: null, calendar: null, recent_threads: 0 }
-  const { data: d } = await db.from('hub_drafts').select('id, contact_id, status, reason, gmail_draft_id, gmail_draft_message_id, gmail_thread_id, draft_shape, lesson, reviewed_at')
+  const DRAFT_COLS = 'id, contact_id, status, reason, gmail_draft_id, gmail_draft_message_id, gmail_thread_id, draft_shape, lesson, reviewed_at'
+  let { data: d, error: dErr } = await db.from('hub_drafts').select(`${DRAFT_COLS}, subject, body, to_header, cc_header`)
     .eq('source_table', 'hub_mail_messages').eq('source_id', msg.id).maybeSingle()
+  if (missing(dErr)) ({ data: d } = await db.from('hub_drafts').select(DRAFT_COLS).eq('source_table', 'hub_mail_messages').eq('source_id', msg.id).maybeSingle())
   const draftRow = d as any
   let contactId: string | null = draftRow?.contact_id ?? null
   if (!contactId && addr.includes('@')) {
@@ -158,11 +178,15 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
   let draft: Pane['draft'] = null
   if (draftRow && draftRow.status !== 'skipped') {
     const open = ['drafted', 'approved', 'edited'].includes(draftRow.status)
-    let live: { from: string; to: string; text: string } | null = null, liveError: string | null = null
-    if (open && draftRow.gmail_draft_id) {
+    const held = draftRow.status === 'pending'
+    let live: NonNullable<Pane['draft']>['live'] = null, liveError: string | null = null
+    if (held) {
+      // held in the Hub: shown from hub_drafts, Gmail is not called
+      live = { from: box.email_address, to: draftRow.to_header ?? '', cc: draftRow.cc_header ?? '', subject: draftRow.subject ?? '', text: draftRow.body ?? '' }
+    } else if (open && draftRow.gmail_draft_id) {
       try {
         const g = await getDraft((await mailbox(msg.connection_id)).gmail, draftRow.gmail_draft_id)
-        if (g) live = { from: g.from, to: g.to, text: g.text }
+        if (g) live = { from: g.from, to: g.to, cc: g.cc, subject: g.subject, text: g.text }
         else liveError = 'This draft is no longer in Gmail. It was sent or deleted there.'
       } catch {
         liveError = 'Gmail could not be reached. Try again.'
@@ -172,7 +196,7 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
       id: draftRow.id, status: draftRow.status, badge: badgeOf(draftRow.status),
       reason: draftRow.status === 'needs_person' ? STOP_TEXT[draftRow.reason as StopClass] ?? 'flagged' : null,
       url: open ? draftUrl(box.email_address, draftRow.gmail_draft_message_id ?? null, draftRow.gmail_thread_id) : null,
-      live, live_error: liveError, why: whyLine(draftRow.draft_shape),
+      live, live_error: liveError, held, why: whyLine(draftRow.draft_shape),
       lesson: draftRow.lesson ?? null, lesson_pending: !draftRow.lesson && ['approved', 'edited'].includes(draftRow.status),
     }
   }

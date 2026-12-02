@@ -15,7 +15,7 @@ import { withStaff, forbidden, bad, type StaffContext } from '@/lib/api-guard'
 import { listVisible, loadVisible } from '@/lib/mail/google'
 import { CATEGORIES } from '@/lib/mail/triage'
 import { parseCorrection, senderParts } from '@/lib/mail/priority'
-import { draftBadges, prioritySetters, reviewQueue } from '@/lib/drafts/inbox'
+import { closeHeldDrafts, draftBadges, prioritySetters, reviewQueue } from '@/lib/drafts/inbox'
 
 export const dynamic = 'force-dynamic'
 
@@ -102,15 +102,19 @@ export const PATCH = withStaff(async (req, ctx) => {
   const body = await req.json().catch(() => ({}))
   if (typeof body.id !== 'string' || !UUID.test(body.id)) return notFound()
   if (['priority', 'category', 'reason'].some((k) => body[k] !== undefined)) return setPriority(ctx, body)
-  // status only: new, seen or done (Handled). It writes hub_mail_messages.status and nothing else: no feedback row, no
-  // lesson, nothing in Gmail, and draft rows are left as they are (rulings 10 and 11)
+  // status only: new, seen or done (Handled). It writes hub_mail_messages.status: no feedback row, no lesson, nothing in
+  // Gmail, and draft rows are left as they are (rulings 10 and 11), except that a draft still held in the Hub on an email
+  // Handled closes becomes 'rejected', quietly (ruling 15: closeHeldDrafts)
   if (!STATUSES.includes(body.status)) return bad('Status must be new, seen or done.')
   const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, received_at, created_at').eq('id', body.id).maybeSingle()
   if (!msg || !(await loadVisible(ctx, msg.connection_id))) return notFound()
   const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)
   if (error) return NextResponse.json({ error: 'The status could not be saved.' }, { status: 500 })
   const closed = [msg.id as string]
-  if (body.status === 'done') closed.push(...(await closeEarlierInThread(ctx, msg)))
+  if (body.status === 'done') {
+    closed.push(...(await closeEarlierInThread(ctx, msg)))
+    await closeHeldDrafts(ctx.db, closed, ctx.userId, new Date())
+  }
   let needs_review: number | null = null
   try { needs_review = (await reviewQueue(ctx)).count } catch { needs_review = null }
   return NextResponse.json({ id: msg.id, status: body.status, closed, needs_review })

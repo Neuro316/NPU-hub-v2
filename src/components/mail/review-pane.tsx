@@ -1,8 +1,9 @@
 'use client'
 
 // The Inbox review pane (feat/drafts-inbox-review): beside the list on desktop, full screen on a phone.
-// Top to bottom: the email, what the drafter looked at (metadata only), the draft read live from Gmail, why it was
-// written that way, then Approve, Edit, Redraft and Reject. The Hub never sends: an approved draft waits in Gmail.
+// Top to bottom: the email, what the drafter looked at (metadata only), the draft with its To and Cc, why it was
+// written that way, then Approve, Edit, Redraft and Reject. A new draft is held in the Hub (ruling 15): nothing is in
+// Gmail until Approve saves it there as a draft. The Hub never sends: an approved draft waits in Gmail.
 // Every pane ends with Handled (inbox learning rulings 10 and 11): the same status change as the row button, never a
 // rejection and never a lesson. It closes the pane; on an email already done the pane shows Reopen instead.
 import { useCallback, useEffect, useState } from 'react'
@@ -16,8 +17,9 @@ interface Pane {
     priority: Priority | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
     agent_priority: string | null; agent_category: string | null; status: 'new' | 'seen' | 'done' }
   looked_at: { contact: { id: string; name: string } | null; pipelines: Array<{ pipeline: string; stage: string }>; university: string | null; calendar: string | null; recent_threads: number }
-  draft: null | { id: string; status: string; badge: string | null; reason: string | null; url: string | null; live: { from: string; to: string; text: string } | null
-    live_error: string | null; why: string | null; lesson: string | null; lesson_pending: boolean }
+  draft: null | { id: string; status: string; badge: string | null; reason: string | null; url: string | null
+    live: { from: string; to: string; cc: string; subject: string; text: string } | null
+    live_error: string | null; held: boolean; why: string | null; lesson: string | null; lesson_pending: boolean }
   /** drafting mode is on for this mailbox's org (the Draft a reply button shows only then) */
   drafting: boolean
   /** decided by the server: drafting on, no draft row for this message, and a category that may be drafted */
@@ -45,6 +47,8 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   const [busy, setBusy] = useState<string | null>(null)
   const [mode, setMode] = useState<'view' | 'edit' | 'redraft' | 'reject'>('view')
   const [text, setText] = useState('')
+  const [to, setTo] = useState('')
+  const [cc, setCc] = useState('')
   const [note, setNote] = useState('')
   const [chip, setChip] = useState<string | null>(null)
   const [line, setLine] = useState('')
@@ -69,7 +73,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
       const data = await res.json().catch(() => ({}))
       if (!res.ok) { setError(data.error || 'The draft could not be updated.'); return }
       onChanged({ draft_status: data.status })
-      if (action === 'edit') setLearned(true)
+      if (action === 'edit' && !pane.draft.held) setLearned(true)
       setMode('view')
       await load()
     } finally {
@@ -124,7 +128,8 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   const section = 'rounded-xl border border-gray-100 bg-white p-4'
   const heading = 'text-[10px] font-semibold uppercase tracking-wider text-gray-400 mb-2'
   const d = pane?.draft
-  const open = !!d && ['drafted', 'approved', 'edited'].includes(d.status)
+  const open = !!d && ['pending', 'drafted', 'approved', 'edited'].includes(d.status)
+  const held = !!d?.held
   const problem = lineProblem(mode === 'reject' ? line : note)
 
   return (
@@ -185,7 +190,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
             {pane.can_draft && (!d || d.status === 'needs_person') && (
               <div className="flex flex-wrap items-center gap-1.5 mt-3">
                 <button onClick={draftNow} disabled={!!busy} className={primary}>{busy === 'draft' ? <Loader2 size={11} className="animate-spin" /> : <PenLine size={11} />} Draft a reply</button>
-                <p className="w-full text-[10px] text-gray-400">Saved as a Gmail draft in this thread.</p>
+                <p className="w-full text-[10px] text-gray-400">Held in the Hub. Approve to save it as a Gmail draft.</p>
               </div>
             )}
             {d?.status === 'needs_person' && (
@@ -194,20 +199,29 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
                 <p className="mt-0.5 text-red-600">Press Draft a reply to draft it, or answer it yourself in Gmail, then mark it Handled here.</p>
               </div>
             )}
-            {d && !open && d.status !== 'needs_person' && <p className="text-xs text-gray-500">{d.status === 'sent' ? 'Sent from Gmail.' : d.status === 'rejected' ? 'Rejected. The Gmail draft was deleted.' : ''}</p>}
+            {d && !open && d.status !== 'needs_person' && <p className="text-xs text-gray-500">{d.status === 'sent' ? 'Sent from Gmail.' : d.status === 'rejected' ? 'Rejected. Nothing is waiting in Gmail.' : ''}</p>}
             {open && d.live_error && <p className="text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-2">{d.live_error}</p>}
             {open && d.live && mode !== 'edit' && (
               <div className="rounded-lg border border-gray-100 bg-np-light">
                 <div className="px-3 py-2 border-b border-gray-100 text-[10px] text-gray-500 space-y-0.5">
                   <p><span className="text-gray-400">From</span> {d.live.from}</p>
-                  <p><span className="text-gray-400">To</span> {d.live.to}</p>
+                  <p><span className="text-gray-400">To</span> {d.live.to || 'nobody'}</p>
+                  <p><span className="text-gray-400">Cc</span> {d.live.cc || 'nobody'}</p>
                 </div>
                 <p className="px-3 py-3 text-xs text-np-dark whitespace-pre-wrap">{d.live.text}</p>
               </div>
             )}
             {open && d.live && mode === 'edit' && (
-              <textarea value={text} onChange={e => setText(e.target.value)} rows={12}
-                className="w-full rounded-lg border border-np-blue/30 bg-white px-3 py-2 text-xs text-np-dark focus:outline-none focus:ring-2 focus:ring-np-blue/20" />
+              <div className="space-y-1.5">
+                {held && <>
+                  <label className="flex items-center gap-2 text-[10px] text-gray-400">To
+                    <input value={to} onChange={e => setTo(e.target.value)} className="flex-1 rounded-lg border border-gray-100 bg-white px-2 py-1 text-xs text-np-dark focus:outline-none focus:ring-2 focus:ring-np-blue/20" /></label>
+                  <label className="flex items-center gap-2 text-[10px] text-gray-400">Cc
+                    <input value={cc} onChange={e => setCc(e.target.value)} placeholder="Nobody" className="flex-1 rounded-lg border border-gray-100 bg-white px-2 py-1 text-xs text-np-dark focus:outline-none focus:ring-2 focus:ring-np-blue/20" /></label>
+                </>}
+                <textarea value={text} onChange={e => setText(e.target.value)} rows={12}
+                  className="w-full rounded-lg border border-np-blue/30 bg-white px-3 py-2 text-xs text-np-dark focus:outline-none focus:ring-2 focus:ring-np-blue/20" />
+              </div>
             )}
             {d?.why && open && <p className="text-[11px] text-gray-500 mt-2"><span className="font-medium text-gray-600">Why I wrote it this way:</span> {d.why}</p>}
 
@@ -220,18 +234,24 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
 
             {/* actions */}
             {open && mode === 'view' && (
-              <div className="flex flex-wrap gap-1.5 mt-3">
-                <button onClick={() => act('approve')} disabled={!!busy || !d.live} className={primary} title="Mark approved and open it in Gmail, where you send it"><Check size={11} /> Approve</button>
-                <button onClick={() => { setText(d.live?.text ?? ''); setMode('edit') }} disabled={!!busy || !d.live} className={btn}><Pencil size={11} /> Edit</button>
+              <div className="flex flex-wrap items-center gap-1.5 mt-3">
+                <button onClick={() => act('approve')} disabled={!!busy || !d.live} className={primary}
+                  title={held ? 'Save it as a Gmail draft in this thread, where you send it' : 'Mark approved and open it in Gmail, where you send it'}>
+                  {busy === 'approve' ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />} Approve</button>
+                <button onClick={() => { setText(d.live?.text ?? ''); setTo(d.live?.to ?? ''); setCc(d.live?.cc ?? ''); setMode('edit') }} disabled={!!busy || !d.live} className={btn}><Pencil size={11} /> Edit</button>
                 <button onClick={() => setMode('redraft')} disabled={!!busy} className={btn}><RefreshCw size={11} /> Redraft</button>
                 <button onClick={() => setMode('reject')} disabled={!!busy} className={btn}><X size={11} /> Reject</button>
+                {!held && d.url && <a href={d.url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-[11px] text-np-blue hover:underline"><ExternalLink size={11} /> Open the draft in Gmail</a>}
+                <p className="w-full text-[10px] text-gray-400">{held ? 'Held in the Hub. Approve to save it as a Gmail draft.' : 'Saved as a Gmail draft in this thread.'}</p>
               </div>
             )}
             {open && mode === 'edit' && (
               <div className="flex flex-wrap gap-1.5 mt-2">
-                <button onClick={() => act('edit', { text })} disabled={!!busy || !text.trim()} className={primary}>{busy === 'edit' ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />} Approve my version</button>
+                {held
+                  ? <button onClick={() => act('edit', { text, to, cc })} disabled={!!busy || !text.trim() || !to.trim()} className={primary}>{busy === 'edit' ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />} Save</button>
+                  : <button onClick={() => act('edit', { text })} disabled={!!busy || !text.trim()} className={primary}>{busy === 'edit' ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />} Approve my version</button>}
                 <button onClick={() => setMode('view')} disabled={!!busy} className={btn}>Cancel</button>
-                <p className="w-full text-[10px] text-gray-400">Your version replaces the draft in Gmail. Nothing is sent: send it from Gmail.</p>
+                <p className="w-full text-[10px] text-gray-400">{held ? 'Saved in the Hub. Nothing goes to Gmail until you press Approve.' : 'Your version replaces the draft in Gmail. Nothing is sent: send it from Gmail.'}</p>
               </div>
             )}
             {open && mode === 'redraft' && (
@@ -243,7 +263,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
                   <button onClick={() => act('redraft', { note: note.trim() || null })} disabled={!!busy || (!!note && !!problem)} className={primary}>{busy === 'redraft' ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />} Redraft</button>
                   <button onClick={() => setMode('view')} disabled={!!busy} className={btn}>Cancel</button>
                 </div>
-                <p className="text-[10px] text-gray-400">The current Gmail draft is replaced by a new one.</p>
+                <p className="text-[10px] text-gray-400">{held ? 'The new text replaces the held draft. Nothing goes to Gmail.' : 'The current Gmail draft is replaced by a new one.'}</p>
               </div>
             )}
             {d && (open || d.status === 'needs_person') && mode === 'reject' && (
@@ -259,7 +279,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
                   <button onClick={() => act('reject', { chip, line: line.trim() || null })} disabled={!!busy || !chip || (!!line && !!problem)} className={primary}>{busy === 'reject' ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />} Reject</button>
                   <button onClick={() => setMode('view')} disabled={!!busy} className={btn}>Cancel</button>
                 </div>
-                <p className="text-[10px] text-gray-400">The Gmail draft is deleted. Your reason becomes a lesson the next drafts read.</p>
+                <p className="text-[10px] text-gray-400">{held ? 'Nothing goes to Gmail.' : 'The Gmail draft is deleted.'} Your reason becomes a lesson the next drafts read.</p>
               </div>
             )}
           </div>

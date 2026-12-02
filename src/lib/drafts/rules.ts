@@ -3,13 +3,14 @@
 // so the harness (scripts/drafts/drafts-tamper.cjs) runs it directly.
 //
 // Cameron's rules (2026-11-18): drafts are Gmail drafts and the Hub never sends; the Hub stores only a pointer to the
-// draft, never its text; after a draft is sent the Hub stores one lesson sentence, never email text; private
+// draft, never its text (changed 2026-12-02, ruling 15: a draft is held in the Hub, with its text, until Approve); after a draft is sent the Hub stores one lesson sentence, never email text; private
 // mailboxes stay owner-only. The hard stop (docs/plans/support-drafts.md B3): clinical, legal and financial
 // questions are never drafted.
 
 export type DraftKind = 'support' | 'followup'
-export type DraftStatus = 'drafted' | 'approved' | 'edited' | 'rejected' | 'sent' | 'needs_person'
-export const STATUSES: DraftStatus[] = ['drafted', 'approved', 'edited', 'rejected', 'sent', 'needs_person']
+// 'pending' (ruling 15, hub_252): a draft held in the Hub, its text in hub_drafts, with no Gmail draft until Approve.
+export type DraftStatus = 'pending' | 'drafted' | 'approved' | 'edited' | 'rejected' | 'sent' | 'needs_person'
+export const STATUSES: DraftStatus[] = ['pending', 'drafted', 'approved', 'edited', 'rejected', 'sent', 'needs_person']
 
 /** org_settings 'hub_drafts_mode': only the exact value 'on' (or { mode: 'on' }) turns drafting on. Anything else is off. */
 export function draftsOn(raw: unknown): boolean {
@@ -153,6 +154,16 @@ export function validateCompose(raw: unknown, fallbackSubject: string, signer: s
   return { ok: true, draft: { subject, body: signed ? text : `${text}\n\n${signOff(signer)}` } }
 }
 
+/** A reply to two or more people (ruling 14) greets the group: a greeting line that names no group becomes "Hi all,". */
+const GROUP_WORD = /\b(all|everyone|everybody|both|team|folks)\b/i
+export function groupGreeting(body: string): string {
+  const lines = String(body ?? '').split('\n')
+  const i = lines.findIndex((l) => l.trim())
+  if (i < 0 || !/^(hi|hello|hey|dear)\b/i.test(lines[i].trim()) || GROUP_WORD.test(lines[i])) return body
+  lines[i] = 'Hi all,'
+  return lines.join('\n')
+}
+
 export const replySubject = (s: string | null | undefined) => {
   const t = String(s ?? '').replace(/[\r\n]+/g, ' ').trim()
   return /^re:/i.test(t) ? t : `Re: ${t || 'your message'}`
@@ -208,11 +219,11 @@ export const draftUrl = (mailbox: string, draftMessageId: string | null, threadI
 
 // ── the Inbox review (feat/drafts-inbox-review) ─────────────────────────────────────────────────────────────
 /** A message needs review while its draft row is in one of these, and only these. */
-export const REVIEW_STATUSES: DraftStatus[] = ['drafted', 'needs_person']
+export const REVIEW_STATUSES: DraftStatus[] = ['pending', 'drafted', 'needs_person']
 
 export type Badge = 'Draft ready' | 'In Gmail as a draft' | 'Rejected' | 'Needs a person' | null
 export function badgeOf(status: string | null | undefined): Badge {
-  if (status === 'drafted') return 'Draft ready'
+  if (status === 'pending' || status === 'drafted') return 'Draft ready'
   if (status === 'approved' || status === 'edited') return 'In Gmail as a draft'
   if (status === 'rejected') return 'Rejected'
   if (status === 'needs_person') return 'Needs a person'

@@ -1,11 +1,11 @@
 // POST /api/mail/drafts/[id]
-//   { action: 'approve' }                         mark approved; the person sends it from Gmail
-//   { action: 'edit', text }                      "Approve my version": drafts.update with the text, mark edited
+//   { action: 'approve' }                         a held draft: saved to Gmail as a draft (ruling 15); a Gmail draft: mark approved
+//   { action: 'edit', text, to?, cc? }            a held draft: saved in the Hub; a Gmail draft: drafts.update, mark edited
 //   { action: 'reject', chip, line? }             the chip and line become the lesson; the Gmail draft is deleted
-//   { action: 'redraft', note? }                  compose again with the note; hard stops still apply
+//   { action: 'redraft', note? }                  compose again with the note
 //   { action: 'pin' | 'unpin' | 'retire' | 'restore' }   the Learning tab's controls on a lesson
 // The Hub never sends. Only for a mailbox the caller may read in full (mailView); anything else is 404.
-// The draft text and the note are passed to Gmail and the model only: never logged or stored.
+// The note is passed to the model only. A held draft's text is stored in hub_drafts (ruling 15); nothing is logged.
 import { NextRequest, NextResponse } from 'next/server'
 import { withStaff } from '@/lib/api-guard'
 import { ACTIONS, act } from '@/lib/drafts/review'
@@ -25,7 +25,7 @@ export const POST = withStaff<{ id: string }>(async (req: NextRequest, ctx, para
   if (!action) return NextResponse.json({ error: 'Unknown action.' }, { status: 400 })
   try {
     const r = await act(ctx.db, { userId: ctx.userId, isSuperadmin: ctx.isSuperadmin }, ctx.orgIds, id, action, liveMailboxes(ctx.db), new Date(), {
-      text: body?.text, chip: body?.chip, line: body?.line, note: body?.note, model: action === 'redraft' ? liveClient() : undefined,
+      text: body?.text, to: body?.to, cc: body?.cc, chip: body?.chip, line: body?.line, note: body?.note, model: action === 'redraft' ? liveClient() : undefined,
     })
     return NextResponse.json(r.body, { status: r.status })
   } catch (e: any) {
