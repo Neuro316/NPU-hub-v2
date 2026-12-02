@@ -9,17 +9,25 @@
 // RULES (every writer follows these):
 //   DEDUPE     A lead is matched to an existing contact on email first, then on phone (last 10 digits), using the
 //              same-person rule in src/lib/contacts/same-person.ts (email, any alt_emails address, or the last 10
-//              digits of a phone make one person). A lead that matches is a duplicate: it adds the campaign tag (and
-//              any hook, warm and qualifier tags) to the existing contact and never creates a second contact.
-//   FIRST TOUCH  Attribution is first touch with a 30 day window (ATTRIBUTION). A duplicate never overwrites the
-//              contact_attribution row that already exists; the first touch is kept.
+//              digits of a phone make one person). A match never creates a second contact. The campaign tag
+//              (TAGS.campaign) is always added. The hook, warm and qualifier tags describe the first touch, so they are
+//              written ONLY together with the contact_attribution row (firstTouchTags), and never added to a contact
+//              that already has one. A contact that existed before (for example from the Sensorium import) and has no
+//              attribution row yet gets the row and all of those tags on this first touch.
+//   FIRST TOUCH  Attribution is first touch with a 30 day window (ATTRIBUTION). The contact_attribution row is written
+//              only when the contact has none, and an existing row is never updated; the first touch is kept.
 //   CONSENT    Consent is never downgraded: a lead without a tick never revokes a consent already given. And it is never
 //              overwritten from a no to a yes: a person who opted out (a revoked consent) stays opted out even when a
 //              later form arrives ticked. A tick records a grant only where the person has no opt-out on that channel.
 //   ATTENDED   A registrant attended when their joins sum to 10 minutes or more (ATTENDED_MIN_MINUTES). Rejoins sum:
 //              the participant import has one row per join.
-//   STAYED TO END  A participant stayed to the end when any of their joins is present at or after drawing_time
-//              (hub_cyy.drawing_time): joined at or before drawing_time and left at or after it (or never left).
+//   STAYED TO END  Present at or after drawing_time (hub_cyy.drawing_time): any join with no leave_time, or with a
+//              leave_time at or after drawing_time. (A join that starts after drawing_time also counts; the late
+//              joiner question is with the coordinator for Cameron, and no rule of our own is added.)
+//   GIVEAWAY   One prize only, giveaway_winner:phase1 (Cameron, Dec 2 2026). giveaway_eligible = attended AND
+//              stayed_to_end (giveawayEligible). BUILT TO THE RECOMMENDATION, PENDING CAMERON.
+//   NO SENDS   For Dec 15 Klaviyo captures the sign-ups and sends every email (Cameron, Dec 2 2026, "Klaviyo for
+//              everything"). The Hub never emails or texts these contacts for this event; an import never enrolls.
 //
 // PRIVACY: q1, q2, the qualifiers object and the q1:* and q2:* tags NEVER leave the Hub toward Meta. They are not used
 // for a custom audience and never sent as a Conversions API parameter. Source, coordinator-inbox 007: "audiences are
@@ -27,7 +35,7 @@
 
 // ─── Events ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Exactly the values ad_events.event accepts (hub_252 check constraint). */
+/** Exactly the values ad_events.event accepts (hub_255 check constraint). */
 export const AD_EVENTS = ['lead', 'contacted', 'attended', 'booked', 'held', 'enrolled', 'not_now'] as const
 export type AdEvent = (typeof AD_EVENTS)[number]
 export const isAdEvent = (v: unknown): v is AdEvent => typeof v === 'string' && (AD_EVENTS as readonly string[]).includes(v)
@@ -48,7 +56,7 @@ export const BOOKING_LINK_CID_KEY = 'cid'
 export const ATTRIBUTION = { model: 'first_touch', windowDays: 30 } as const
 
 /** contact_attribution.source: where the lead came from. */
-export const LEAD_SOURCES = ['meta_lead_form', 'zoom_direct', 'live_page', 'university', 'participant_import'] as const
+export const LEAD_SOURCES = ['meta_lead_form', 'zoom_direct', 'live_page', 'university', 'participant_import', 'klaviyo_cyy'] as const
 export type LeadSource = (typeof LEAD_SOURCES)[number]
 
 /** Meta's platform value; contact_attribution.platform is this for a Meta lead and null otherwise. */
@@ -74,6 +82,8 @@ export interface HubCyySettings {
   giveaway_copy_enabled: boolean
   /** Dry run only: minutes the schedule is compressed into. null on production. */
   time_compression_minutes: number | null
+  /** The staff member who gets the call tasks, by email; resolved at run time to their team_members row. Empty until set. */
+  call_assignee_email: string
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -96,7 +106,8 @@ export type PipelineStageName = (typeof PIPELINE_STAGES)[number]['name']
 
 // ─── Tags (free text on contacts.tags; no registry, nothing has to exist before it is assigned) ──────────────────
 
-export const HOOKS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'] as const
+/** H0 to H6 are hooks; W1 is both a hook row and an audience (it gives hook:W1 and warm:W1). */
+export const HOOKS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const
 export type Hook = (typeof HOOKS)[number]
 export type HookTag = `hook:${Hook}` | 'hook:organic'
 
@@ -107,25 +118,39 @@ export const TAGS = {
   noShow: 'no_show',
   giveawayEligible: 'giveaway_eligible',
   giveawayWinnerPhase1: 'giveaway_winner:phase1',
-  giveawayWinner1000Off: 'giveaway_winner:1000off',
   existingClient: 'existing_client',
   doNotCall: 'do_not_call',
 } as const
 export const HOOK_TAGS: readonly HookTag[] = [...HOOKS.map((h) => `hook:${h}` as HookTag), 'hook:organic']
 
 /** Flags are tags on the contact, never columns. */
-export const FLAG_TAGS = [TAGS.noShow, TAGS.giveawayEligible, TAGS.giveawayWinnerPhase1, TAGS.giveawayWinner1000Off,
+export const FLAG_TAGS = [TAGS.noShow, TAGS.giveawayEligible, TAGS.giveawayWinnerPhase1,
   TAGS.existingClient, TAGS.doNotCall] as const
 
-const AD_NAME_HOOK = /^NP_Live_H([0-6])(?:_|$)/i
+const AD_NAME_HOOK = /^NP_Live_(H[0-6]|W1)(?:_|$)/i
 
 /**
- * Ad names follow NP_Live_H#_<audience>_<format>; the hook is parsed from ad_name (there is no hook field).
- * hook:H0 to hook:H6, or hook:organic when there is no ad or the name does not match.
+ * Ad names follow NP_Live_H#_<audience>_<format>, or NP_Live_W1_... for the W1 row; the hook is parsed from ad_name
+ * (there is no hook field). hook:H0 to hook:H6, hook:W1, or hook:organic when there is no ad or the name does not match.
  */
 export function hookFromAdName(adName: string | null | undefined): HookTag {
   const m = AD_NAME_HOOK.exec(String(adName ?? '').trim())
-  return m ? (`hook:H${m[1]}` as HookTag) : 'hook:organic'
+  return m ? (`hook:${m[1].toUpperCase()}` as HookTag) : 'hook:organic'
+}
+
+/**
+ * The hook from a Klaviyo row's cyy_utm_content: the first token (split on anything not a letter or digit) that is
+ * H0 to H6 or W1, else 'organic'. Reads an ad name (NP_Live_H3_...) or a bare value (h3, W1) alike.
+ */
+export function hookFromUtm(utmContent: string | null | undefined): Hook | 'organic' {
+  const tokens = String(utmContent ?? '').split(/[^A-Za-z0-9]+/).map((t) => t.toUpperCase())
+  const hit = tokens.find((t) => (HOOKS as readonly string[]).includes(t))
+  return (hit as Hook | undefined) ?? 'organic'
+}
+
+/** The tags for a hook: hook:<hook>, plus warm:W1 when the hook is W1. */
+export function hookTags(hook: Hook | 'organic'): string[] {
+  return hook === 'organic' ? [TAGS.hookOrganic] : [`hook:${hook}`, ...(hook === 'W1' ? [TAGS.warmW1] : [])]
 }
 
 /** True when the ad set is W1: a W1 token in adset_name (split on anything that is not a letter or digit). */
@@ -133,9 +158,22 @@ export function isW1AdSet(adsetName: string | null | undefined): boolean {
   return String(adsetName ?? '').split(/[^A-Za-z0-9]+/).some((t) => t.toUpperCase() === 'W1')
 }
 
-/** The ad tags for a lead: its hook tag, plus warm:W1 when the ad set is W1. */
-export function adTags(lead: { ad_name?: string | null; adset_name?: string | null }): string[] {
-  return [hookFromAdName(lead.ad_name), ...(isW1AdSet(lead.adset_name) ? [TAGS.warmW1] : [])]
+/**
+ * The ad tags for a Meta lead: its hook tag, plus warm:W1 when the ad set or the ad name is W1. hook:organic when the
+ * lead is organic. FIRST TOUCH ONLY: use through firstTouchTags, never on a contact that already has attribution.
+ */
+export function adTags(lead: { ad_name?: string | null; adset_name?: string | null; is_organic?: boolean | null }): string[] {
+  const hook = lead.is_organic ? 'hook:organic' : hookFromAdName(lead.ad_name)
+  const warm = hook === 'hook:W1' || isW1AdSet(lead.adset_name)
+  return [hook, ...(warm ? [TAGS.warmW1] : [])]
+}
+
+/**
+ * The first-touch tags (hook, warm, qualifiers), written only together with the contact_attribution row. The caller
+ * adds TAGS.campaign separately, always.
+ */
+export function firstTouchTags(hookAndWarm: string[], q: Qualifiers): string[] {
+  return Array.from(new Set([...hookAndWarm, ...qualifierTags(q)]))
 }
 
 // ─── Qualifiers (q1, q2) ─────────────────────────────────────────────────────────────────────────────────────────
@@ -147,12 +185,30 @@ export type QualifierKey = (typeof QUALIFIER_KEYS)[number]
 export type Qualifiers = Partial<Record<QualifierKey, string>>
 
 /**
- * PROVISIONAL. The exact option strings come from the Ads worker when the instant form is final (due Wed Dec 2).
- * Replace this one constant then; nothing else holds the strings.
+ * FINAL (coordinator-inbox 015 section 2, Dec 2 2026). label is what the person saw; slug is Klaviyo's value where
+ * Klaviyo names one. Q2 is in READINESS ORDER (most ready first); the call queue sorts on this order, keep it.
  */
-export const QUALIFIER_OPTIONS_PROVISIONAL: Record<QualifierKey, readonly string[]> = {
-  q1: ['Trusting my own decisions'],
-  q2: [],
+export const QUALIFIER_OPTIONS = {
+  q1: [
+    { label: 'Trusting my own decisions' },
+    { label: 'Feeling less overwhelmed' },
+    { label: 'Better sleep and energy' },
+    { label: 'Focus and follow-through' },
+    { label: 'My relationships' },
+    { label: 'Something else' },
+  ],
+  q2: [
+    { label: 'Ready now', slug: 'ready_now' },
+    { label: 'In the next few months', slug: 'in_the_next_few_months' },
+    { label: 'Just exploring', slug: 'just_exploring' },
+  ],
+} as const
+
+/** Q2 readiness rank: 0 is most ready; unknown or blank answers sort last. Accepts a label or a Klaviyo slug. */
+export function q2Rank(answer: string | null | undefined): number {
+  const k = slugPart(String(answer ?? ''))
+  const i = QUALIFIER_OPTIONS.q2.findIndex((o) => slugPart(o.label) === k || slugPart(o.slug) === k)
+  return i === -1 ? QUALIFIER_OPTIONS.q2.length : i
 }
 
 /** The Hub's slug rule (slugPart in src/lib/marketing/ui-logic.ts, public.hub_slug in SQL), repeated so this file imports nothing. */
@@ -161,8 +217,9 @@ export function slugPart(s: string): string {
 }
 
 /**
- * PROVISIONAL (the ruling on qualifier tags is with Shane and Cameron). The tags for the answers: q1:<slug> and
- * q2:<slug>, in the Hub's prefix:<slug> form (as device:<slug>). A blank answer gives no tag.
+ * The tags for the answers (ruled Dec 1 2026: tags as well as the qualifiers field): q1:<slug> and q2:<slug>, with
+ * slugPart of the slug or the label, so q2:ready-now from "ready_now" or "Ready now", and q1:trusting-my-own-decisions.
+ * A blank answer gives no tag. FIRST TOUCH ONLY (through firstTouchTags).
  */
 export function qualifierTags(q: Qualifiers): string[] {
   return QUALIFIER_KEYS.flatMap((k) => {
@@ -202,6 +259,8 @@ export interface MetaLead {
   /** ISO 8601. */
   created_time: string
   platform: MetaPlatform
+  /** Meta's is_organic: true when the lead did not come from an ad (gives hook:organic). */
+  is_organic?: boolean | null
 }
 
 // ─── Payload 2: Zoom registrant (API add, and the daily registrant pull) ─────────────────────────────────────────
@@ -274,7 +333,10 @@ export interface ParticipantRow {
   leave_time?: string | null
 }
 
-/** Pure: total minutes, attended and stayed_to_end for one person's rows (see ATTENDED and STAYED TO END above). */
+/**
+ * Pure: total minutes, attended and stayed_to_end for one person's rows (see ATTENDED and STAYED TO END above).
+ * A row without leave_time counts until reportTakenAt and always counts as present at the end.
+ */
 export function attendance(rows: ParticipantRow[], drawingTime: string, reportTakenAt: string): {
   minutes: number; attended: boolean; stayed_to_end: boolean
 } {
@@ -287,13 +349,67 @@ export function attendance(rows: ParticipantRow[], drawingTime: string, reportTa
     const b = r.leave_time ? Date.parse(r.leave_time) : end
     if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) continue
     ms += b - a
-    if (a <= draw && b >= draw) stayed = true
+    if (!r.leave_time || b >= draw) stayed = true
   }
   const minutes = ms / 60000
   return { minutes, attended: minutes >= ATTENDED_MIN_MINUTES, stayed_to_end: stayed }
 }
 
-// ─── Rows (hub_252) ──────────────────────────────────────────────────────────────────────────────────────────────
+/**
+ * giveaway_eligible: attended (10 minutes or more in total) AND stayed_to_end (present at or after drawing_time).
+ * BUILT TO THE RECOMMENDATION, PENDING CAMERON (the coordinator sent it to him as a question).
+ */
+export function giveawayEligible(a: { attended: boolean; stayed_to_end: boolean }): boolean {
+  return a.attended && a.stayed_to_end
+}
+
+// ─── Payload 5: Klaviyo profile row (CSV export of list "Choose Your Year Dec 15 Webinar", id Ry8nWX) ─────────────
+// Klaviyo captures the Dec 15 sign-ups on chooseyouryear.neuroprogeny.com; the Hub imports the list after the event.
+// Field names are the Klaviyo profile properties. Header matching is tolerant (src/lib/ads/klaviyo-import.ts).
+
+export const KLAVIYO_LIST_ID = 'Ry8nWX'
+
+/** Email subscription state for the list, when the export carries one. */
+export type KlaviyoEmailState = 'subscribed' | 'unsubscribed' | 'suppressed' | 'never_subscribed'
+
+export interface KlaviyoProfileRow {
+  email: string
+  first_name?: string | null
+  last_name?: string | null
+  /** Q1 label as shown. */
+  cyy_q1?: string | null
+  cyy_q1_slug?: string | null
+  /** Q2 label as shown. */
+  cyy_q2?: string | null
+  /** ready_now, in_the_next_few_months or just_exploring. */
+  cyy_q2_slug?: string | null
+  cyy_mobile_phone?: string | null
+  /** The reminders box: true records an SMS grant of kind service (not marketing); false or absent records nothing. */
+  cyy_sms_reminders_opt_in?: boolean | null
+  cyy_utm_source?: string | null
+  cyy_utm_medium?: string | null
+  cyy_utm_campaign?: string | null
+  /** Carries the hook (hookFromUtm). */
+  cyy_utm_content?: string | null
+  cyy_utm_term?: string | null
+  cyy_referrer?: string | null
+  /** ISO 8601: first_touch_at and the lead event's at. */
+  cyy_registered_at?: string | null
+  /** contact_attribution.landed_via. */
+  cyy_signup_page?: string | null
+  /** Klaviyo profile id, when the export has one: the lead event's external_id is klaviyo:<id>. */
+  profile_id?: string | null
+  /** When the export has no subscription column this is null, and a row on this list is treated as subscribed. */
+  email_state?: KlaviyoEmailState | null
+}
+
+/** ad_events.external_id for a Klaviyo lead: klaviyo:<profile id>, or klaviyo:<lowercased email> without one. */
+export function klaviyoExternalId(row: Pick<KlaviyoProfileRow, 'profile_id' | 'email'>): string {
+  const id = String(row.profile_id ?? '').trim()
+  return `klaviyo:${id || String(row.email ?? '').trim().toLowerCase()}`
+}
+
+// ─── Rows (hub_255) ──────────────────────────────────────────────────────────────────────────────────────────────
 
 /** public.contact_attribution: one row per contact, written once at first touch. */
 export interface ContactAttributionRow {
