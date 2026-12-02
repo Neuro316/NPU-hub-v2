@@ -1,25 +1,39 @@
 // src/lib/drafts/gmail-drafts.ts
 // The Gmail calls drafting makes, and ONLY these (q10 drafts, docs/plans/support-drafts.md A3):
-//   POST   /users/me/drafts            drafts.create: a reply saved as a draft in the original thread
+//   POST   /users/me/drafts            drafts.create: a reply saved as a draft in the original thread (Approve, or a redraft
+//                                       of a draft already in Gmail; a new draft is held in the Hub first, ruling 15)
 //   GET    /users/me/drafts/{id}       drafts.get: does the draft still exist, and (in memory only) its text
 //   PUT    /users/me/drafts/{id}       drafts.update: "Approve my version" replaces the draft's text (Inbox review)
 //   DELETE /users/me/drafts/{id}       drafts.delete: a rejected or redrafted draft is removed from Gmail
 // Never messages.send and never drafts.send: the Hub does not send. Failures become MailError with a fixed message;
 // no token, header value or text is logged.
 import { MailError } from '@/lib/mail/google'
+import { parseMailboxList } from './recipients'
 
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me'
 
 const noCrlf = (s: string) => String(s ?? '').replace(/[\r\n]+/g, ' ').trim()
 const encodeWord = (s: string) => (/^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`)
 const wrap76 = (b64: string) => b64.replace(/.{1,76}/g, (m) => `${m}\r\n`).trimEnd()
+/** An address header for the MIME: each display name quoted or encoded as needed, CR and LF removed. */
+const addressHeader = (raw: string) => {
+  const list = parseMailboxList(noCrlf(raw))
+  if (!list.length) return noCrlf(raw)
+  return list.map((m) => {
+    if (!m.name) return m.address
+    const name = /^[\x20-\x7e]*$/.test(m.name) ? `"${m.name.replace(/(["\\])/g, '\\$1')}"` : encodeWord(m.name)
+    return `${name} <${m.address}>`
+  }).join(', ')
+}
 
-/** A plain-text reply. In-Reply-To and References name the original, so Gmail files it in the same thread. */
-export function buildReplyMime(o: { from: string; to: string; subject: string; text: string; inReplyTo: string | null; references: string | null }): string {
+/** A plain-text reply. In-Reply-To and References name the original, so Gmail files it in the same thread. A non-empty
+ *  cc is written as a Cc header (reply-all, ruling 14); there is never a Bcc. */
+export function buildReplyMime(o: { from: string; to: string; cc?: string | null; subject: string; text: string; inReplyTo: string | null; references: string | null }): string {
   const refs = [o.references, o.inReplyTo].filter(Boolean).join(' ').trim()
   const head = [
     `From: ${noCrlf(o.from)}`,
-    `To: ${noCrlf(o.to)}`,
+    `To: ${addressHeader(o.to)}`,
+    ...(noCrlf(o.cc ?? '') ? [`Cc: ${addressHeader(o.cc ?? '')}`] : []),
     `Subject: ${encodeWord(noCrlf(o.subject))}`,
     ...(o.inReplyTo ? [`In-Reply-To: ${noCrlf(o.inReplyTo)}`] : []),
     ...(refs ? [`References: ${noCrlf(refs)}`] : []),
@@ -65,7 +79,7 @@ export async function deleteDraft(gmail: GmailCall, draftId: string): Promise<vo
   if (status !== 204 && status !== 200 && status !== 404) throw new MailError(`Gmail refused to delete the draft (HTTP ${status}).`, 'gmail_error')
 }
 
-export interface LiveDraft { from: string; to: string; subject: string; inReplyTo: string | null; references: string | null; threadId: string | null; text: string }
+export interface LiveDraft { from: string; to: string; cc: string; subject: string; inReplyTo: string | null; references: string | null; threadId: string | null; text: string }
 
 /** drafts.get: null when the draft no longer exists (sent or deleted). Headers and text are returned in memory only. */
 export async function getDraft(gmail: GmailCall, draftId: string): Promise<LiveDraft | null> {
@@ -81,7 +95,7 @@ export async function getDraft(gmail: GmailCall, draftId: string): Promise<LiveD
   const headers = (data?.message?.payload?.headers ?? []) as Array<{ name?: string; value?: string }>
   const h = (n: string) => headers.find((x) => String(x?.name ?? '').toLowerCase() === n)?.value ?? null
   return {
-    from: h('from') ?? '', to: h('to') ?? '', subject: h('subject') ?? '', inReplyTo: h('in-reply-to'), references: h('references'),
+    from: h('from') ?? '', to: h('to') ?? '', cc: h('cc') ?? '', subject: h('subject') ?? '', inReplyTo: h('in-reply-to'), references: h('references'),
     threadId: typeof data?.message?.threadId === 'string' ? data.message.threadId : null,
     text: find(data?.message?.payload).slice(0, 8000),
   }
