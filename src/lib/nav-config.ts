@@ -51,6 +51,7 @@ export const navCategories: NavCategory[] = [
       { label: 'Media & Affiliates', href: '/media-affiliates', icon: Radio, moduleKey: 'media_affiliates' },
       { label: 'ICP Profiles', href: '/icps', icon: Users, moduleKey: 'icps' },
       { label: 'Analytics', href: '/analytics', icon: BarChart3, moduleKey: 'analytics', superadminOnly: true },
+      { label: 'Ads', href: '/analytics/ads', icon: Megaphone, moduleKey: 'analytics', superadminOnly: true },
     ],
   },
   {
