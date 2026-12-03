@@ -24,6 +24,7 @@
     { "path": "/api/cron/hub-health", "schedule": "*/30 * * * *" },
     { "path": "/api/cron/touchpoints", "schedule": "10,40 * * * *" },
     { "path": "/api/cron/drafts", "schedule": "3-59/10 * * * *" },
-    { "path": "/api/cron/drafts-learn", "schedule": "20,50 * * * *" }
+    { "path": "/api/cron/drafts-learn", "schedule": "20,50 * * * *" },
+    { "path": "/api/cron/ads-spend", "schedule": "5 10,11 * * *" }
   ]
 }

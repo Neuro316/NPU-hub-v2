@@ -1,7 +1,7 @@
 -- hub_255_ads_ingest.sql
 --
 -- STATUS: APPLIED ON NONPROD (cpasntagxhxitavivwlb) Dec 3 2026 8:28 AM CST by the coordinator on Shane's go, read back clean.
--- NOT APPLIED ON PRODUCTION (htfrfaxlcuyawtlztxxm): that needs its own go, then NOTIFY pgrst and the read-back below.
+-- APPLIED ON PRODUCTION (htfrfaxlcuyawtlztxxm) Dec 3 2026 11:15 AM CST by the coordinator on its own go, read back clean.
 -- Proposed 2026-12-01, revision 2 2026-12-02, by the Hub Ingest Code session (branch feat/ads-ingest).
 -- Hub band. First proposed as hub_252; renumbered to 255 on 2026-12-02 because main merged
 -- hub_252_drafts_hold_until_approve, hub_253 is reserved for Campaigns and hub_254 (Analytics) is applied on nonprod.
