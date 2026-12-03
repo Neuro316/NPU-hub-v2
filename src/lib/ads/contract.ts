@@ -33,6 +33,47 @@
 // for a custom audience and never sent as a Conversions API parameter. Source, coordinator-inbox 007: "audiences are
 // built from registrant lists only, never from health answers (Q1/Q2)."
 
+// ─── Environment: which Supabase project the server writes to ────────────────────────────────────────────────────
+//
+// Every import write (Klaviyo list, Zoom registrants, Zoom attendance) re-derives the project ON THE SERVER from the
+// public project URL the server's own Supabase client uses (NEXT_PUBLIC_SUPABASE_URL, a URL, not a secret), and asks
+// writeGate. Nonprod writes. Production writes only when the staff member typed the word PRODUCTION on the screen.
+// Any other project refuses. The browser's view is never trusted: the screen's banner only shows what the server said.
+
+export const SUPABASE_PROJECTS: Readonly<Record<string, 'nonprod' | 'production'>> = {
+  cpasntagxhxitavivwlb: 'nonprod',
+  htfrfaxlcuyawtlztxxm: 'production',
+}
+export type ProjectKind = 'nonprod' | 'production' | 'unknown'
+export interface ProjectInfo { kind: ProjectKind; ref: string }
+/** The word a staff member types to write to production. Exact, upper case. */
+export const PRODUCTION_WORD = 'PRODUCTION'
+
+/** Pure: the project from a Supabase project URL (https://<ref>.supabase.co). Anything else is unknown. */
+export function supabaseProjectOf(url: string | null | undefined): ProjectInfo {
+  let host = ''
+  try { host = new URL(String(url ?? '').trim()).hostname.toLowerCase() } catch { host = '' }
+  const m = /^([a-z0-9]+)\.supabase\.(co|in)$/.exec(host)
+  const ref = m ? m[1] : host
+  return { kind: m ? SUPABASE_PROJECTS[ref] ?? 'unknown' : 'unknown', ref }
+}
+
+export type WriteGate = { ok: true } | { ok: false; reason: 'production_needs_word' | 'unknown_project' }
+
+/** Pure: may this write run? Nonprod yes; production only with the typed word; an unknown project never. */
+export function writeGate(project: ProjectInfo, typed: unknown): WriteGate {
+  if (project.kind === 'nonprod') return { ok: true }
+  if (project.kind === 'production') return typed === PRODUCTION_WORD ? { ok: true } : { ok: false, reason: 'production_needs_word' }
+  return { ok: false, reason: 'unknown_project' }
+}
+
+/** Pure: what the screen shows when writeGate refuses. */
+export function gateText(reason: 'production_needs_word' | 'unknown_project', p: ProjectInfo): string {
+  return reason === 'production_needs_word'
+    ? 'This Hub is connected to PRODUCTION. Type PRODUCTION in the box to write to production.'
+    : `This Hub is connected to an unknown database project (${p.ref || 'none'}). Nothing was written.`
+}
+
 // ─── Events ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Exactly the values ad_events.event accepts (hub_255 check constraint). */
@@ -384,7 +425,7 @@ export interface KlaviyoProfileRow {
   /** ready_now, in_the_next_few_months or just_exploring. */
   cyy_q2_slug?: string | null
   cyy_mobile_phone?: string | null
-  /** The reminders box: true records an SMS grant of kind service (not marketing); false or absent records nothing. */
+  /** The reminders box (exported as True or False): true records an SMS grant of SMS_CONSENT_KIND; false or absent records nothing. */
   cyy_sms_reminders_opt_in?: boolean | null
   cyy_utm_source?: string | null
   cyy_utm_medium?: string | null
@@ -393,7 +434,7 @@ export interface KlaviyoProfileRow {
   cyy_utm_content?: string | null
   cyy_utm_term?: string | null
   cyy_referrer?: string | null
-  /** ISO 8601: first_touch_at and the lead event's at. */
+  /** ISO 8601 UTC with milliseconds (2026-12-02T15:33:55.942Z): first_touch_at and the lead event's at, as that instant. */
   cyy_registered_at?: string | null
   /** contact_attribution.landed_via. */
   cyy_signup_page?: string | null
@@ -402,6 +443,43 @@ export interface KlaviyoProfileRow {
   /** When the export has no subscription column this is null, and a row on this list is treated as subscribed. */
   email_state?: KlaviyoEmailState | null
 }
+
+/**
+ * Klaviyo's standard export columns the import does not use: ignored quietly, never listed as unrecognised.
+ * Seen on Klaviyo's export screen by the Ads chat, Dec 3 2026 (coordinator-inbox 021). Anything outside these, the
+ * mapped columns and the cyy_ properties is still listed, so a real surprise shows on the preview.
+ */
+export const KLAVIYO_IGNORED_COLUMNS = ['Organization', 'Locale', 'Title', 'WhatsApp BSUID', 'WhatsApp Username', 'WhatsApp Display Name',
+  'WhatsApp Country Code', 'Address', 'Address 2', 'City', 'State / Region', 'Country', 'Zip Code', 'Latitude', 'Longitude'] as const
+
+/** A row whose cyy_utm_source is this (trimmed, any case) is a test profile: skipped, counted as test_profile, nothing written. */
+export const TEST_UTM_SOURCE = 'test'
+
+// ─── Consent wording on the sign-up page (record the words the person actually saw) ──────────────────────────────
+// Read verbatim from the live page by the Ads chat on Dec 3 2026 at 2:20 PM ET (coordinator-inbox 021, relayed in
+// hub-ingest-chat-inbox 007). Every constant below was read at CYY_PAGE_READ_AT. If the page changes, these change
+// with a new read time; a consent event already recorded keeps the text it was recorded with.
+
+/** When the texts below were read from the live page. */
+export const CYY_PAGE_READ_AT = '2026-12-03T14:20:00-05:00'
+/** The sign-up page. Read Dec 3 2026 2:20 PM ET. */
+export const CYY_PAGE_URL = 'https://chooseyouryear.neuroprogeny.com'
+/** Email box, field email_consent, checked by default, required to submit. Read Dec 3 2026 2:20 PM ET. */
+export const CYY_EMAIL_CONSENT_TEXT = 'Email me my join link, reminders and the replay.'
+/** SMS box, field sms_consent, unchecked by default, optional. Read Dec 3 2026 2:20 PM ET. */
+export const CYY_SMS_CONSENT_TEXT = 'Text me reminders about this session. Message and data rates may apply. Reply STOP to opt out.'
+/** The line under the button, followed by the link "Privacy policy". Read Dec 3 2026 2:20 PM ET. */
+export const CYY_UNDER_BUTTON_TEXT = 'Free. We never sell your information.'
+/** Where the "Privacy policy" link under the button points. Read Dec 3 2026 2:20 PM ET. */
+export const CYY_PRIVACY_URL = 'https://neuroprogeny.com/privacy-policy'
+/** The list subscription's custom_source in Klaviyo (the email grant). Read Dec 3 2026 2:20 PM ET. */
+export const KLAVIYO_CUSTOM_SOURCE = 'Choose Your Year landing page'
+/** consent_events.source for a grant made on the page (the form:<slug> pattern; record_consent takes any source with text shown). */
+export const CYY_CONSENT_SOURCE = 'page:chooseyouryear.neuroprogeny.com'
+
+/** The kind each box grants. BOTH PENDING CAMERON: a ruling flips one here and nowhere else. */
+export const EMAIL_CONSENT_KIND: 'marketing' | 'service' = 'marketing'
+export const SMS_CONSENT_KIND: 'marketing' | 'service' = 'service'
 
 /** ad_events.external_id for a Klaviyo lead: klaviyo:<profile id>, or klaviyo:<lowercased email> without one. */
 export function klaviyoExternalId(row: Pick<KlaviyoProfileRow, 'profile_id' | 'email'>): string {

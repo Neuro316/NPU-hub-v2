@@ -9,11 +9,15 @@
 //   write    plans again from the same file on the server (the client's preview is never trusted) and writes it.
 //            Requires preview_hash to equal the file's hash, so the file written is the file previewed. Refused
 //            while an active campaign route listens on what the import writes (it would enroll someone).
+//            ENVIRONMENT: the server derives its own Supabase project from NEXT_PUBLIC_SUPABASE_URL (the URL its
+//            client uses) and asks writeGate: nonprod writes; production writes only with confirm === 'PRODUCTION'
+//            typed on the screen; an unknown project never writes. Every answer carries `environment`.
 // Never sends, never enrolls. Logs carry counts and codes only.
 import { NextRequest, NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { withStaff, requireOrg, bad } from '@/lib/api-guard'
-import { planImport, writeImport, writesNothing, type ImportPlan } from '@/lib/ads/klaviyo-import'
+import { planImport, writeImport, writesNothing, serverProject, type ImportPlan } from '@/lib/ads/klaviyo-import'
+import { writeGate, gateText } from '@/lib/ads/contract'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
@@ -29,11 +33,12 @@ const PROBLEMS: Record<string, string> = {
 
 function view(plan: ImportPlan, hash: string) {
   return {
+    environment: serverProject(),
     hash,
     problem: plan.problem, problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null,
     blocked_by: plan.blockedBy,
     headers: { unrecognised: plan.read.headers.unrecognised, missing_required: plan.read.headers.missingRequired,
-      missing_expected: plan.read.headers.missingExpected, has_email_state_column: plan.read.hasEmailStateColumn },
+      missing_expected: plan.read.headers.missingExpected, ignored: plan.read.headers.ignored, has_email_state_column: plan.read.hasEmailStateColumn },
     summary: plan.summary,
     skipped: plan.read.skipped,
     // per line, no names, emails or answers
@@ -64,6 +69,9 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (mode === 'preview') return NextResponse.json({ ok: true, mode, ...view(plan, hash) })
 
   if (body?.preview_hash !== hash) return bad('This is not the file you previewed. Preview it again, then import.')
+  const project = serverProject()
+  const gate = writeGate(project, body?.confirm)
+  if (!gate.ok) return NextResponse.json({ error: gateText(gate.reason, project), environment: project }, { status: 403 })
   if (plan.problem) return NextResponse.json({ error: PROBLEMS[plan.problem] ?? plan.problem, ...view(plan, hash) }, { status: 409 })
   if (plan.blockedBy.length) {
     return NextResponse.json({ error: 'A campaign route listens on a tag or stage this import writes, so importing would enroll people. Turn those routes off first.',

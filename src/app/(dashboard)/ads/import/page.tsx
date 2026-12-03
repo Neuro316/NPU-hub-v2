@@ -1,34 +1,28 @@
 'use client'
 
-// Choose Your Year Dec 15: import the Klaviyo list (Ry8nWX) into the Hub. Staff only (POST /api/intake/klaviyo).
-// Step one previews and writes nothing; step two writes after a click. Running the same file again writes nothing.
+// Choose Your Year Dec 15: the three imports, in the order staff use them. Staff only.
+//   1. Klaviyo list        POST /api/intake/klaviyo   (the CSV export of list Ry8nWX)
+//   2. Zoom registrants    POST /api/intake/zoom      (registrants_preview, registrants_write)
+//   3. Zoom attendance     POST /api/intake/zoom      (participants_preview, participants_write; Zoom API or CSV)
+// Each previews first (saves nothing) and writes only after a click. Running the same input again writes nothing.
 // Nothing here sends or enrolls: no email, no text, no campaign.
-import { useState } from 'react'
-import { Upload, Loader2, CheckCircle2, AlertTriangle, FileSpreadsheet } from 'lucide-react'
+// The banner shows the Supabase project THE SERVER said it writes to. The server decides every write: production needs
+// the word PRODUCTION typed below; an unknown project never writes.
+import { useEffect, useState } from 'react'
+import { Upload, Loader2, CheckCircle2, AlertTriangle, FileSpreadsheet, Database, PlugZap, Download } from 'lucide-react'
 import { useWorkspace } from '@/lib/workspace-context'
 
-interface Summary {
-  rowsRead: number; newContacts: number; matchedContacts: number; skipped: Record<string, number>; hooks: Record<string, number>
-  consent: { emailGrants: number; smsGrants: number; skipped: Record<string, number>; unrecognisedEmailState: number }
-  attributionRows: number; leadEvents: number; cardsPlaced: number; tagsAdded: number; existingClients: number; nothingToWrite: number
-}
-interface Answer {
-  ok?: boolean; error?: string; hash: string; problem: string | null; problem_text: string | null; blocked_by: string[]
-  headers: { unrecognised: string[]; missing_required: string[]; missing_expected: string[]; has_email_state_column: boolean }
-  summary: Summary; skipped: { line: number; reason: string }[]
-  nothing_written?: boolean
-  result?: { contactsCreated: number; attributionRows: number; tagsAdded: number; consentGrants: number; leadEvents: number; cardsPlaced: number
-    alreadyRecorded: number; rowsUnchanged: number; errors: { line: number; step: string; code: string }[] }
-}
+interface Env { kind: 'nonprod' | 'production' | 'unknown'; ref: string }
+type Tab = 'klaviyo' | 'registrants' | 'attendance'
 
-const post = async (body: unknown) => {
-  const res = await fetch('/api/intake/klaviyo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+const post = async (url: string, body: unknown) => {
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const data = await res.json().catch(() => ({ error: 'The server did not answer. Try again.' }))
-  return { ok: res.ok, data: data as Answer }
+  return { ok: res.ok, data: data as any }
 }
 
 const Counts = ({ title, counts }: { title: string; counts: Record<string, number> }) => {
-  const keys = Object.keys(counts).sort()
+  const keys = Object.keys(counts ?? {}).sort()
   if (!keys.length) return null
   return (
     <div>
@@ -40,106 +34,304 @@ const Counts = ({ title, counts }: { title: string; counts: Record<string, numbe
   )
 }
 
-export default function KlaviyoImportPage() {
+const Tiles = ({ items }: { items: Array<[string, number | string]> }) => (
+  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+    {items.map(([k, v]) => (
+      <div key={k} className="border rounded-md p-2"><div className="text-xs text-gray-500">{k}</div><div className="text-lg font-semibold text-gray-900">{v}</div></div>
+    ))}
+  </div>
+)
+
+const ErrorBox = ({ text }: { text: string }) => text
+  ? <div className="flex items-start gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-md p-3"><AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />{text}</div>
+  : null
+
+const Blocked = ({ routes }: { routes: string[] }) => routes?.length
+  ? <div className="text-sm text-red-700">Writing is blocked: these active campaign routes would enroll people from what this writes. Turn them off first: {routes.join(', ')}</div>
+  : null
+
+function Banner({ env }: { env: Env | null }) {
+  if (!env) return <div className="flex items-center gap-2 text-sm rounded-md border bg-gray-50 text-gray-700 p-3"><Loader2 className="w-4 h-4 animate-spin" /> Checking which database this Hub is connected to</div>
+  if (env.kind === 'nonprod') return <div className="flex items-center gap-2 text-sm font-semibold rounded-md border border-green-200 bg-green-50 text-green-800 p-3"><Database className="w-4 h-4" /> Connected to NONPROD (test data)</div>
+  if (env.kind === 'production') return <div className="flex items-center gap-2 text-sm font-semibold rounded-md border border-red-200 bg-red-50 text-red-700 p-3"><Database className="w-4 h-4" /> Connected to PRODUCTION</div>
+  return <div className="flex items-center gap-2 text-sm font-semibold rounded-md border border-red-200 bg-red-50 text-red-700 p-3"><Database className="w-4 h-4" /> Connected to an unknown project: {env.ref || 'none'}. Nothing can be written.</div>
+}
+
+function FilePick({ name, onPick }: { name: string; onPick: (f: File | undefined) => void }) {
+  return (
+    <label className="flex items-center gap-3 cursor-pointer">
+      <span className="inline-flex items-center gap-2 px-3 py-2 text-sm rounded-md border bg-gray-50 hover:bg-gray-100"><Upload className="w-4 h-4" /> Choose CSV</span>
+      <span className="text-sm text-gray-700">{name || 'No file chosen'}</span>
+      <input type="file" accept=".csv,text/csv" className="hidden" onChange={(e) => onPick(e.target.files?.[0])} />
+    </label>
+  )
+}
+
+const PreviewButton = ({ busy, disabled, onClick, label = 'Preview (saves nothing)' }: { busy: boolean; disabled: boolean; onClick: () => void; label?: string }) => (
+  <button onClick={onClick} disabled={disabled} className="inline-flex items-center gap-2 px-4 py-2 text-sm rounded-md bg-gray-900 text-white disabled:opacity-40">
+    {busy && <Loader2 className="w-4 h-4 animate-spin" />} {label}
+  </button>
+)
+const WriteButton = ({ busy, disabled, onClick, label }: { busy: boolean; disabled: boolean; onClick: () => void; label: string }) => (
+  <button onClick={onClick} disabled={disabled} className="inline-flex items-center gap-2 px-4 py-2 text-sm rounded-md bg-blue-700 text-white disabled:opacity-40">
+    {busy && <Loader2 className="w-4 h-4 animate-spin" />} {label}
+  </button>
+)
+
+export default function ImportPage() {
   const { currentOrg } = useWorkspace()
-  const [fileName, setFileName] = useState('')
-  const [csv, setCsv] = useState('')
-  const [busy, setBusy] = useState<'' | 'preview' | 'write'>('')
-  const [preview, setPreview] = useState<Answer | null>(null)
-  const [written, setWritten] = useState<Answer | null>(null)
+  const [env, setEnv] = useState<Env | null>(null)
+  const [confirm, setConfirm] = useState('')
+  const [tab, setTab] = useState<Tab>('klaviyo')
+  const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [test, setTest] = useState<any>(null)
 
-  const choose = async (f: File | undefined) => {
-    setPreview(null); setWritten(null); setError('')
-    if (!f) { setCsv(''); setFileName(''); return }
-    setFileName(f.name)
-    setCsv(await f.text())
-  }
+  // Klaviyo
+  const [kName, setKName] = useState(''), [kCsv, setKCsv] = useState('')
+  const [kPrev, setKPrev] = useState<any>(null), [kDone, setKDone] = useState<any>(null)
+  // Zoom registrants
+  const [rPrev, setRPrev] = useState<any>(null), [rDone, setRDone] = useState<any>(null)
+  // Zoom attendance
+  const [aSource, setASource] = useState<'zoom' | 'csv'>('zoom')
+  const [aName, setAName] = useState(''), [aCsv, setACsv] = useState('')
+  const [aPrev, setAPrev] = useState<any>(null), [aDone, setADone] = useState<any>(null)
 
-  const run = async (mode: 'preview' | 'write') => {
-    if (!currentOrg || !csv) return
-    setBusy(mode); setError('')
-    const { ok, data } = await post({ org_id: currentOrg.id, csv, mode, preview_hash: preview?.hash })
+  const orgId = currentOrg?.id
+  const seeEnv = (d: any) => { if (d?.environment) setEnv(d.environment) }
+
+  useEffect(() => {
+    if (!orgId) return
+    post('/api/intake/zoom', { org_id: orgId, action: 'env' }).then(({ data }) => seeEnv(data))
+  }, [orgId])
+
+  const call = async (key: string, url: string, body: Record<string, unknown>) => {
+    if (!orgId) return null
+    setBusy(key); setError('')
+    const { ok, data } = await post(url, { org_id: orgId, confirm, ...body })
     setBusy('')
-    if (!ok) { setError(data.error || 'Something went wrong. Try again.'); if (data.summary) (mode === 'preview' ? setPreview : setWritten)(data); return }
-    if (mode === 'preview') { setPreview(data); setWritten(null) } else setWritten(data)
+    seeEnv(data)
+    if (!ok) setError(data?.error || 'Something went wrong. Try again.')
+    return { ok, data }
   }
 
-  const s = preview?.summary
-  const canWrite = !!preview && !preview.problem && !preview.blocked_by.length && !!s && s.nothingToWrite < s.newContacts + s.matchedContacts && !written
+  const canWriteEnv = env?.kind === 'nonprod' || (env?.kind === 'production' && confirm === 'PRODUCTION')
+  const writeLabel = (base: string) => (env?.kind === 'production' ? `${base} to PRODUCTION` : base)
+
+  // ── Klaviyo ──
+  const kChoose = async (f: File | undefined) => { setKPrev(null); setKDone(null); setError(''); setKName(f?.name ?? ''); setKCsv(f ? await f.text() : '') }
+  const kRun = async (mode: 'preview' | 'write') => {
+    const r = await call(`k-${mode}`, '/api/intake/klaviyo', { csv: kCsv, mode, preview_hash: kPrev?.hash })
+    if (!r) return
+    if (mode === 'preview') { if (r.data?.summary) setKPrev(r.data); setKDone(null) } else if (r.ok) setKDone(r.data)
+  }
+  const ks = kPrev?.summary
+  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && ks.nothingToWrite < ks.newContacts + ks.matchedContacts && !kDone && canWriteEnv
+
+  // ── Registrants ──
+  const rRun = async (write: boolean) => {
+    const r = await call(write ? 'r-write' : 'r-preview', '/api/intake/zoom', { action: write ? 'registrants_write' : 'registrants_preview', preview_hash: rPrev?.hash })
+    if (!r) return
+    if (!write) { if (r.data?.summary) setRPrev(r.data); setRDone(null) } else if (r.ok) setRDone(r.data)
+  }
+  const rs = rPrev?.summary
+  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && rs.nothingToWrite < rs.newContacts + rs.alreadyInHub && !rDone && canWriteEnv
+
+  // ── Attendance ──
+  const aChoose = async (f: File | undefined) => { setAPrev(null); setADone(null); setError(''); setAName(f?.name ?? ''); setACsv(f ? await f.text() : '') }
+  const aRun = async (write: boolean) => {
+    const r = await call(write ? 'a-write' : 'a-preview', '/api/intake/zoom', {
+      action: write ? 'participants_write' : 'participants_preview', source: aSource, csv: aSource === 'csv' ? aCsv : undefined, preview_hash: aPrev?.hash })
+    if (!r) return
+    if (!write) { if (r.data?.summary) setAPrev(r.data); setADone(null) } else if (r.ok) setADone(r.data)
+  }
+  const as = aPrev?.summary
+  const aCanWrite = !!aPrev && !aPrev.problem && !aPrev.blocked_by?.length && !!as && as.attended > as.alreadyDone && !aDone && canWriteEnv
+  const downloadUnmatched = () => {
+    const q = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
+    const text = ['name,email,registrant_id,minutes,lines', ...(aPrev?.unmatched ?? []).map((u: any) => [u.name, u.email, u.registrant_id, u.minutes, (u.lines ?? []).join(' ')].map(q).join(','))].join('\n') + '\n'
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }))
+    a.download = 'cyy-unmatched-participants.csv'
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }
+
+  const runTest = async () => { setTest(null); const r = await call('test', '/api/intake/zoom', { action: 'test' }); if (r?.ok) setTest(r.data) }
+
+  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance']]
 
   return (
     <div className="max-w-4xl mx-auto p-6 space-y-6">
       <div>
-        <h1 className="text-xl font-semibold text-gray-900 flex items-center gap-2"><FileSpreadsheet className="w-5 h-5" /> Import the Choose Your Year list from Klaviyo</h1>
+        <h1 className="text-xl font-semibold text-gray-900 flex items-center gap-2"><FileSpreadsheet className="w-5 h-5" /> Choose Your Year imports</h1>
         <p className="text-sm text-gray-600 mt-1">
-          Upload the CSV export of the Klaviyo list &quot;Choose Your Year Dec 15 Webinar&quot;. Preview first; nothing is saved until you click Import.
-          The Hub never emails or texts these contacts for this event, and this import enrolls no one in a campaign.
+          Run them in this order: the Klaviyo list, then the Zoom registrants, then after the meeting the Zoom attendance. Each previews first; nothing is saved until you click.
+          The Hub never emails or texts these contacts for this event, and no import enrolls anyone in a campaign.
         </p>
       </div>
 
-      <div className="bg-white border rounded-lg p-4 space-y-3">
-        <label className="flex items-center gap-3 cursor-pointer">
-          <span className="inline-flex items-center gap-2 px-3 py-2 text-sm rounded-md border bg-gray-50 hover:bg-gray-100"><Upload className="w-4 h-4" /> Choose CSV</span>
-          <span className="text-sm text-gray-700">{fileName || 'No file chosen'}</span>
-          <input type="file" accept=".csv,text/csv" className="hidden" onChange={(e) => choose(e.target.files?.[0])} />
-        </label>
-        <button onClick={() => run('preview')} disabled={!csv || !currentOrg || !!busy}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm rounded-md bg-gray-900 text-white disabled:opacity-40">
-          {busy === 'preview' && <Loader2 className="w-4 h-4 animate-spin" />} Preview (saves nothing)
-        </button>
-      </div>
-
-      {error && <div className="flex items-start gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-md p-3"><AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />{error}</div>}
-
-      {preview && (
-        <div className="bg-white border rounded-lg p-4 space-y-4">
-          <h2 className="font-semibold text-gray-900">Preview</h2>
-          {preview.problem_text && <div className="text-sm text-red-700">{preview.problem_text}</div>}
-          {preview.headers.missing_required.length > 0 && <div className="text-sm text-red-700">Required column not found: {preview.headers.missing_required.join(', ')}</div>}
-          {preview.headers.missing_expected.length > 0 && <div className="text-sm text-gray-700">Expected columns not found (those values are left empty): {preview.headers.missing_expected.join(', ')}</div>}
-          {preview.headers.unrecognised.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {preview.headers.unrecognised.join(', ')}</div>}
-          {!preview.headers.has_email_state_column && <div className="text-sm text-gray-700">No email subscription column: every row on this list counts as subscribed to email.</div>}
-          {preview.blocked_by.length > 0 && (
-            <div className="text-sm text-red-700">Import is blocked: these active campaign routes would enroll people from what this import writes. Turn them off first: {preview.blocked_by.join(', ')}</div>
-          )}
-          {s && (
-            <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
-                {[
-                  ['Rows read', s.rowsRead], ['New contacts', s.newContacts], ['Matched contacts', s.matchedContacts], ['Already done', s.nothingToWrite],
-                  ['Attribution rows', s.attributionRows], ['Lead events', s.leadEvents], ['Cards at Registered', s.cardsPlaced], ['Existing clients', s.existingClients],
-                  ['Email grants', s.consent.emailGrants], ['SMS reminder grants', s.consent.smsGrants], ['Tags to add', s.tagsAdded], ['Unrecognised email states', s.consent.unrecognisedEmailState],
-                ].map(([k, v]) => (
-                  <div key={String(k)} className="border rounded-md p-2"><div className="text-xs text-gray-500">{k}</div><div className="text-lg font-semibold text-gray-900">{v}</div></div>
-                ))}
-              </div>
-              <Counts title="Hooks" counts={s.hooks} />
-              <Counts title="Rows skipped" counts={s.skipped} />
-              <Counts title="Consent not recorded" counts={s.consent.skipped} />
-              {preview.skipped.length > 0 && <div className="text-xs text-gray-500">Skipped lines: {preview.skipped.slice(0, 50).map((k) => `${k.line} (${k.reason})`).join(', ')}{preview.skipped.length > 50 ? ' ...' : ''}</div>}
-              {s.nothingToWrite === s.newContacts + s.matchedContacts && s.newContacts + s.matchedContacts > 0 && (
-                <div className="text-sm text-gray-700">Every row is already in the Hub. Importing again would write nothing.</div>
-              )}
-            </>
-          )}
-          <button onClick={() => run('write')} disabled={!canWrite || !!busy}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm rounded-md bg-blue-700 text-white disabled:opacity-40">
-            {busy === 'write' && <Loader2 className="w-4 h-4 animate-spin" />} Import
-          </button>
+      <Banner env={env} />
+      {env?.kind === 'production' && (
+        <div className="bg-white border border-red-200 rounded-lg p-3 text-sm space-y-2">
+          <div className="text-red-700">Writes here change PRODUCTION data. To allow them, type PRODUCTION in the box.</div>
+          <input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder="PRODUCTION" className="border rounded-md px-3 py-1.5 text-sm w-60" />
         </div>
       )}
 
-      {written?.result && (
-        <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
-          <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Import finished</h2>
-          {written.nothing_written
-            ? <div>Nothing was written: every row was already in the Hub.</div>
-            : <div>Contacts created {written.result.contactsCreated}, attribution rows {written.result.attributionRows}, tags added {written.result.tagsAdded}, consent grants {written.result.consentGrants}, lead events {written.result.leadEvents}, cards placed {written.result.cardsPlaced}, already recorded {written.result.alreadyRecorded}, rows unchanged {written.result.rowsUnchanged}.</div>}
-          {written.result.errors.length > 0 && (
-            <div className="text-red-700">Rows with an error (run the same file again to retry them): {written.result.errors.map((e) => `line ${e.line} ${e.step} (${e.code})`).join(', ')}</div>
-          )}
+      <div className="flex flex-wrap items-center gap-2 border-b">
+        {TABS.map(([k, label]) => (
+          <button key={k} onClick={() => { setTab(k); setError('') }}
+            className={`px-3 py-2 text-sm -mb-px border-b-2 ${tab === k ? 'border-blue-700 text-gray-900 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-800'}`}>{label}</button>
+        ))}
+        <button onClick={runTest} disabled={!orgId || !!busy} className="ml-auto mb-1 inline-flex items-center gap-2 px-3 py-1.5 text-sm rounded-md border bg-gray-50 hover:bg-gray-100 disabled:opacity-40">
+          {busy === 'test' ? <Loader2 className="w-4 h-4 animate-spin" /> : <PlugZap className="w-4 h-4" />} Test Zoom connection
+        </button>
+      </div>
+
+      {test?.result && (
+        <div className="bg-white border rounded-lg p-4 text-sm space-y-1">
+          <div className="font-semibold text-gray-900">Zoom connection (meeting {test.meeting_id})</div>
+          <div>Token: {test.result.token}</div>
+          <div>Meeting: {'error' in test.result.meeting ? test.result.meeting.error : `${test.result.meeting.topic ?? '(no topic)'}, starts ${test.result.meeting.start_time ?? '(no start time)'}`}</div>
+          <div>Registrants: {typeof test.result.registrants === 'number' ? test.result.registrants : test.result.registrants.error}</div>
+          <div>Participant report: {test.result.participant_report}</div>
         </div>
+      )}
+
+      <ErrorBox text={error} />
+
+      {tab === 'klaviyo' && (
+        <>
+          <div className="bg-white border rounded-lg p-4 space-y-3">
+            <p className="text-sm text-gray-600">Upload the CSV export of the Klaviyo list &quot;Choose Your Year Dec 15 Webinar&quot;.</p>
+            <FilePick name={kName} onPick={kChoose} />
+            <PreviewButton busy={busy === 'k-preview'} disabled={!kCsv || !orgId || !!busy} onClick={() => kRun('preview')} />
+          </div>
+          {kPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-4">
+              <h2 className="font-semibold text-gray-900">Preview</h2>
+              {kPrev.problem_text && <div className="text-sm text-red-700">{kPrev.problem_text}</div>}
+              {kPrev.headers?.missing_required?.length > 0 && <div className="text-sm text-red-700">Required column not found: {kPrev.headers.missing_required.join(', ')}</div>}
+              {kPrev.headers?.missing_expected?.length > 0 && <div className="text-sm text-gray-700">Not in this export, treated as empty: {kPrev.headers.missing_expected.join(', ')}</div>}
+              {kPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {kPrev.headers.unrecognised.join(', ')}</div>}
+              {kPrev.headers && !kPrev.headers.has_email_state_column && <div className="text-sm text-gray-700">No email subscription column: every row on this list counts as subscribed to email.</div>}
+              <Blocked routes={kPrev.blocked_by} />
+              {ks && (
+                <>
+                  <Tiles items={[
+                    ['Rows read', ks.rowsRead], ['New contacts', ks.newContacts], ['Matched contacts', ks.matchedContacts], ['Already done', ks.nothingToWrite],
+                    ['Attribution rows', ks.attributionRows], ['Lead events', ks.leadEvents], ['Cards at Registered', ks.cardsPlaced], ['Existing clients', ks.existingClients],
+                    ['Email grants', ks.consent.emailGrants], ['SMS reminder grants', ks.consent.smsGrants], ['Tags to add', ks.tagsAdded], ['Unrecognised email states', ks.consent.unrecognisedEmailState],
+                  ]} />
+                  <Counts title="Hooks (organic when cyy_utm_content is missing or empty)" counts={ks.hooks} />
+                  <Counts title="Rows skipped (test_profile: cyy_utm_source is test)" counts={ks.skipped} />
+                  <Counts title="Consent not recorded" counts={ks.consent.skipped} />
+                  {kPrev.skipped?.length > 0 && <div className="text-xs text-gray-500">Skipped lines: {kPrev.skipped.slice(0, 50).map((k: any) => `${k.line} (${k.reason})`).join(', ')}{kPrev.skipped.length > 50 ? ' ...' : ''}</div>}
+                  {ks.nothingToWrite === ks.newContacts + ks.matchedContacts && ks.newContacts + ks.matchedContacts > 0 && <div className="text-sm text-gray-700">Every row is already in the Hub. Importing again would write nothing.</div>}
+                </>
+              )}
+              <WriteButton busy={busy === 'k-write'} disabled={!kCanWrite || !!busy} onClick={() => kRun('write')} label={writeLabel('Import')} />
+            </div>
+          )}
+          {kDone?.result && (
+            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
+              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Import finished</h2>
+              {kDone.nothing_written
+                ? <div>Nothing was written: every row was already in the Hub.</div>
+                : <div>Contacts created {kDone.result.contactsCreated}, attribution rows {kDone.result.attributionRows}, tags added {kDone.result.tagsAdded}, consent grants {kDone.result.consentGrants}, lead events {kDone.result.leadEvents}, cards placed {kDone.result.cardsPlaced}, already recorded {kDone.result.alreadyRecorded}, rows unchanged {kDone.result.rowsUnchanged}.</div>}
+              {kDone.result.errors.length > 0 && <div className="text-red-700">Rows with an error (run the same file again to retry them): {kDone.result.errors.map((e: any) => `line ${e.line} ${e.step} (${e.code})`).join(', ')}</div>}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'registrants' && (
+        <>
+          <div className="bg-white border rounded-lg p-4 space-y-3">
+            <p className="text-sm text-gray-600">Reads the approved registrants of the Zoom meeting in the Choose Your Year settings. People who registered on Zoom directly become contacts; everyone&apos;s registrant id and join link are filled where empty. No consent is recorded.</p>
+            <PreviewButton busy={busy === 'r-preview'} disabled={!orgId || !!busy} onClick={() => rRun(false)} />
+          </div>
+          {rPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-4">
+              <h2 className="font-semibold text-gray-900">Preview (meeting {rPrev.meeting_id})</h2>
+              {rPrev.problem_text && <div className="text-sm text-red-700">{rPrev.problem_text}</div>}
+              <Blocked routes={rPrev.blocked_by} />
+              {rs && (
+                <>
+                  <Tiles items={[
+                    ['Registrants read', rs.registrantsRead], ['Already in the Hub', rs.alreadyInHub], ['New contacts', rs.newContacts], ['Ids to fill', rs.idsToFill],
+                    ['Attribution rows', rs.attributionRows], ['Lead events', rs.leadEvents], ['Cards at Registered', rs.cardsPlaced], ['Existing clients', rs.existingClients],
+                    ['Without an email', rs.withoutEmail], ['Same email twice', rs.sameEmailTwice], ['Already done', rs.nothingToWrite],
+                  ]} />
+                  {rPrev.without_email?.length > 0 && <div className="text-xs text-gray-500">Registrants without an email (not imported): {rPrev.without_email.map((w: any) => w.name || w.registrant_id).join(', ')}</div>}
+                  {rs.nothingToWrite === rs.newContacts + rs.alreadyInHub && rs.alreadyInHub > 0 && <div className="text-sm text-gray-700">Every registrant is already in the Hub. Writing again would write nothing.</div>}
+                </>
+              )}
+              <WriteButton busy={busy === 'r-write'} disabled={!rCanWrite || !!busy} onClick={() => rRun(true)} label={writeLabel('Write registrants')} />
+            </div>
+          )}
+          {rDone?.result && (
+            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
+              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Registrant sync finished</h2>
+              <div>Contacts created {rDone.result.contactsCreated}, attribution rows {rDone.result.attributionRows}, ids filled {rDone.result.idsFilled}, tags added {rDone.result.tagsAdded}, lead events {rDone.result.leadEvents}, cards placed {rDone.result.cardsPlaced}, already recorded {rDone.result.alreadyRecorded}, unchanged {rDone.result.unchanged}.</div>
+              {rDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {rDone.result.errors.map((e: any) => `#${e.index + 1} ${e.step} (${e.code})`).join(', ')}</div>}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'attendance' && (
+        <>
+          <div className="bg-white border rounded-lg p-4 space-y-3">
+            <p className="text-sm text-gray-600">After the meeting: marks who attended (10 minutes or more), who stayed to the end and who is giveaway eligible. Run the Klaviyo list and the Zoom registrants first. Unmatched people are listed, never guessed and never created.</p>
+            <div className="flex gap-4 text-sm">
+              <label className="flex items-center gap-2"><input type="radio" checked={aSource === 'zoom'} onChange={() => { setASource('zoom'); setAPrev(null); setADone(null) }} /> Pull from Zoom</label>
+              <label className="flex items-center gap-2"><input type="radio" checked={aSource === 'csv'} onChange={() => { setASource('csv'); setAPrev(null); setADone(null) }} /> Upload the Zoom participant CSV</label>
+            </div>
+            {aSource === 'csv' && <FilePick name={aName} onPick={aChoose} />}
+            <PreviewButton busy={busy === 'a-preview'} disabled={!orgId || !!busy || (aSource === 'csv' && !aCsv)} onClick={() => aRun(false)} />
+          </div>
+          {aPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-4">
+              <h2 className="font-semibold text-gray-900">Preview (meeting {aPrev.meeting_id})</h2>
+              {aPrev.problem_text && <div className="text-sm text-red-700">{aPrev.problem_text}</div>}
+              {aPrev.warnings?.includes('no_klaviyo_rows') && <div className="text-sm text-red-700">No Klaviyo rows are in the Hub yet. Run the Klaviyo list import first, or more people will be unmatched.</div>}
+              {aPrev.warnings?.includes('no_registrant_ids') && <div className="text-sm text-red-700">No Zoom registrant ids are in the Hub yet. Run the Zoom registrant sync first, or more people will be unmatched.</div>}
+              {aPrev.warnings?.includes('no_leave_times') && <div className="text-sm text-red-700">The report has no leave times, so minutes are counted to the latest join only. Use a report taken after the meeting ended.</div>}
+              {aPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {aPrev.headers.unrecognised.join(', ')}</div>}
+              <Blocked routes={aPrev.blocked_by} />
+              {aPrev.report_end && <div className="text-xs text-gray-500">Report end (open joins close here): {new Date(aPrev.report_end).toLocaleString()}. Drawing time: {aPrev.drawing_time ? new Date(aPrev.drawing_time).toLocaleString() : 'not set'}.</div>}
+              {as && (
+                <Tiles items={[
+                  ['Participants read', as.participantsRead], ['People', as.people], ['By email', as.matchedByEmail], ['By registrant', as.matchedByRegistrant],
+                  ['By name', as.matchedByName], ['Unmatched', as.unmatched], ['Attended', as.attended], ['Stayed to end', as.stayedToEnd],
+                  ['Giveaway eligible', as.eligible], ['Rows upgraded', as.upgrades], ['Already done', as.alreadyDone], ['Rows skipped', as.rowsSkipped],
+                ]} />
+              )}
+              {aPrev.unmatched?.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Unmatched ({aPrev.unmatched.length})</div>
+                    <button onClick={downloadUnmatched} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100"><Download className="w-3 h-3" /> Download list</button>
+                  </div>
+                  <div className="text-xs text-gray-700 max-h-48 overflow-auto">
+                    {aPrev.unmatched.slice(0, 200).map((u: any) => <div key={u.key}>{u.name || '(no name)'} {u.email ? `<${u.email}>` : ''} {u.minutes} min</div>)}
+                  </div>
+                </div>
+              )}
+              {as && as.attended > 0 && as.alreadyDone === as.attended && <div className="text-sm text-gray-700">Every attendee is already recorded. Writing again would write nothing.</div>}
+              <WriteButton busy={busy === 'a-write'} disabled={!aCanWrite || !!busy} onClick={() => aRun(true)} label={writeLabel('Write attendance')} />
+            </div>
+          )}
+          {aDone?.result && (
+            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
+              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Attendance written</h2>
+              <div>Attended rows {aDone.result.attendedRows}, upgraded {aDone.result.upgraded}, giveaway tags {aDone.result.tagsAdded}, cards moved {aDone.result.cardsMoved}, already recorded {aDone.result.alreadyRecorded}, unchanged {aDone.result.unchanged}.</div>
+              {aDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {aDone.result.errors.map((e: any) => `${e.step} (${e.code})`).join(', ')}</div>}
+            </div>
+          )}
+        </>
       )}
     </div>
   )
