@@ -8,7 +8,7 @@
 // No reply needed NEVER sends, never deletes or changes a Gmail draft and never calls Gmail: it writes the message row
 // and one contact timeline entry, nothing else. Nothing here reads, stores or logs a subject or a body.
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { toActivityRow } from '@/lib/activity-log'
+import { toActivityRow, type ActivityInput } from '@/lib/activity-log'
 
 export type Outcome = 'replied' | 'dismissed' | 'no_reply_needed'
 export const OUTCOMES: Outcome[] = ['replied', 'dismissed', 'no_reply_needed']
@@ -58,11 +58,12 @@ export async function logOutcome(db: SupabaseClient, e: {
     contactId = (data as any[] | null)?.[0]?.id ?? null
   }
   if (!contactId || !UUID.test(contactId)) return false
-  const { error } = await db.from('activity_log').insert(toActivityRow({
+  const entry: ActivityInput = {
     contact_id: contactId, org_id: e.orgId, event_type: `email_${e.outcome}`,
     event_data: { outcome: e.outcome, ...(e.reason ? { reason: e.reason } : {}) },
     ref_table: 'hub_mail_messages', ref_id: e.messageId, actor_id: e.actorUserId ?? undefined,
-  }, null))
+  }
+  const { error } = await db.from('activity_log').insert(toActivityRow(entry, null))
   if (error) console.error(`[mail/outcome] timeline not recorded: ${error.code ?? 'unknown'}`)
   return !error
 }
