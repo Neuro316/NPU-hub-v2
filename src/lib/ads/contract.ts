@@ -33,6 +33,47 @@
 // for a custom audience and never sent as a Conversions API parameter. Source, coordinator-inbox 007: "audiences are
 // built from registrant lists only, never from health answers (Q1/Q2)."
 
+// ─── Environment: which Supabase project the server writes to ────────────────────────────────────────────────────
+//
+// Every import write (Klaviyo list, Zoom registrants, Zoom attendance) re-derives the project ON THE SERVER from the
+// public project URL the server's own Supabase client uses (NEXT_PUBLIC_SUPABASE_URL, a URL, not a secret), and asks
+// writeGate. Nonprod writes. Production writes only when the staff member typed the word PRODUCTION on the screen.
+// Any other project refuses. The browser's view is never trusted: the screen's banner only shows what the server said.
+
+export const SUPABASE_PROJECTS: Readonly<Record<string, 'nonprod' | 'production'>> = {
+  cpasntagxhxitavivwlb: 'nonprod',
+  htfrfaxlcuyawtlztxxm: 'production',
+}
+export type ProjectKind = 'nonprod' | 'production' | 'unknown'
+export interface ProjectInfo { kind: ProjectKind; ref: string }
+/** The word a staff member types to write to production. Exact, upper case. */
+export const PRODUCTION_WORD = 'PRODUCTION'
+
+/** Pure: the project from a Supabase project URL (https://<ref>.supabase.co). Anything else is unknown. */
+export function supabaseProjectOf(url: string | null | undefined): ProjectInfo {
+  let host = ''
+  try { host = new URL(String(url ?? '').trim()).hostname.toLowerCase() } catch { host = '' }
+  const m = /^([a-z0-9]+)\.supabase\.(co|in)$/.exec(host)
+  const ref = m ? m[1] : host
+  return { kind: m ? SUPABASE_PROJECTS[ref] ?? 'unknown' : 'unknown', ref }
+}
+
+export type WriteGate = { ok: true } | { ok: false; reason: 'production_needs_word' | 'unknown_project' }
+
+/** Pure: may this write run? Nonprod yes; production only with the typed word; an unknown project never. */
+export function writeGate(project: ProjectInfo, typed: unknown): WriteGate {
+  if (project.kind === 'nonprod') return { ok: true }
+  if (project.kind === 'production') return typed === PRODUCTION_WORD ? { ok: true } : { ok: false, reason: 'production_needs_word' }
+  return { ok: false, reason: 'unknown_project' }
+}
+
+/** Pure: what the screen shows when writeGate refuses. */
+export function gateText(reason: 'production_needs_word' | 'unknown_project', p: ProjectInfo): string {
+  return reason === 'production_needs_word'
+    ? 'This Hub is connected to PRODUCTION. Type PRODUCTION in the box to write to production.'
+    : `This Hub is connected to an unknown database project (${p.ref || 'none'}). Nothing was written.`
+}
+
 // ─── Events ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Exactly the values ad_events.event accepts (hub_255 check constraint). */

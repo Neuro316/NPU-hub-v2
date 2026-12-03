@@ -24,8 +24,8 @@ import { personKeys, last10 } from '@/lib/contacts/same-person'
 import { isUsableEmail } from '@/lib/contacts/match'
 import { toE164 } from '@/lib/phone'
 import {
-  TAGS, KLAVIYO_LIST_ID, hookFromUtm, hookTags, firstTouchTags, slugPart, klaviyoExternalId,
-  type Hook, type KlaviyoProfileRow, type KlaviyoEmailState,
+  TAGS, KLAVIYO_LIST_ID, hookFromUtm, hookTags, firstTouchTags, slugPart, klaviyoExternalId, supabaseProjectOf,
+  type Hook, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo,
 } from '@/lib/ads/contract'
 import { cyyPipeline, forwardMove, STAGE_ORDER } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
@@ -42,6 +42,12 @@ export const CONTACT_SOURCE = 'import_klaviyo_cyy'
 /** record_consent source. 'import' is the one source the consent ledger accepts without the exact text shown, which the export does not carry. */
 export const CONSENT_SOURCE = 'import'
 export const MAX_ROWS = 5000
+
+/**
+ * The Supabase project THIS SERVER writes to: derived from the same public project URL its own client is built with
+ * (src/lib/supabase.ts createAdminSupabase reads NEXT_PUBLIC_SUPABASE_URL). Read at run time; never from a file.
+ */
+export const serverProject = (): ProjectInfo => supabaseProjectOf(process.env.NEXT_PUBLIC_SUPABASE_URL)
 
 // ─── CSV ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -232,6 +238,8 @@ export interface ContactSnap {
   tags: string[] | null
   created_at: string
   do_not_contact?: boolean | null
+  first_name?: string | null
+  last_name?: string | null
 }
 
 /** Pure: person key -> the OLDEST live contact holding it. */
@@ -414,13 +422,13 @@ export function summarise(read: ReadResult, plans: RowPlan[]): Summary {
 
 // ─── Database: reads ─────────────────────────────────────────────────────────────────────────────────────────────
 
-const chunks = <T,>(a: T[], n: number): T[][] => { const o: T[][] = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o }
+export const chunks = <T,>(a: T[], n: number): T[][] => { const o: T[][] = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o }
 const fail = (what: string, e: { code?: string } | null) => new Error(`${what} read: ${e?.code ?? 'unknown'}`)
 
-async function liveContacts(db: SupabaseClient, orgId: string): Promise<ContactSnap[]> {
+export async function liveContacts(db: SupabaseClient, orgId: string): Promise<ContactSnap[]> {
   const list: ContactSnap[] = []
   for (let from = 0; ; from += 1000) {
-    const { data, error } = await (db.from('contacts').select('id, email, phone, custom_fields, tags, created_at, do_not_contact') as any)
+    const { data, error } = await (db.from('contacts').select('id, email, phone, custom_fields, tags, created_at, do_not_contact, first_name, last_name') as any)
       .eq('org_id', orgId).is('merged_into_id', null).is('archived_at', null).order('id').range(from, from + 999)
     if (error) throw fail('contacts', error)
     list.push(...((data ?? []) as ContactSnap[]))
@@ -429,19 +437,46 @@ async function liveContacts(db: SupabaseClient, orgId: string): Promise<ContactS
   return list
 }
 
-/** Emails with any University enrollment: a profiles row with that email and an enrollments row for it (as exits.ts reads 'enrollment'). */
-async function enrolledEmails(db: SupabaseClient, emails: string[]): Promise<Set<string>> {
+/**
+ * THE existing_client lookup, shared by every import (Klaviyo list, Zoom registrants): the lowercased emails of every
+ * profile with any enrollments row (as src/lib/marketing/exits.ts reads 'enrollment'). CASE-INSENSITIVE: it reads the
+ * enrolled profiles and compares lowercased, so a profile stored as Jane@Example.com is found for jane@example.com
+ * (report 005: the old `.in('email', ...)` lookup missed it). Callers test `set.has(email.toLowerCase())`.
+ */
+export async function existingClientEmails(db: SupabaseClient): Promise<Set<string>> {
+  const users = new Set<string>()
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await (db.from('enrollments').select('user_id') as any).order('user_id').range(from, from + 999)
+    if (error) throw fail('enrollments', error)
+    ;((data ?? []) as any[]).forEach((e) => { if (e.user_id) users.add(String(e.user_id)) })
+    if ((data ?? []).length < 1000) break
+  }
   const out = new Set<string>()
-  for (const ch of chunks(Array.from(new Set(emails)), 200)) {
-    const { data: profs, error } = await db.from('profiles').select('id, email').in('email', ch)
+  for (const ch of chunks(Array.from(users), 200)) {
+    const { data, error } = await db.from('profiles').select('id, email').in('id', ch)
     if (error) throw fail('profiles', error)
-    const byId = new Map<string, string>(((profs ?? []) as any[]).map((p) => [p.id as string, String(p.email ?? '').toLowerCase()]))
-    if (!byId.size) continue
-    const { data: ens, error: eErr } = await db.from('enrollments').select('user_id').in('user_id', Array.from(byId.keys()))
-    if (eErr) throw fail('enrollments', eErr)
-    ;((ens ?? []) as any[]).forEach((e) => { const m = byId.get(e.user_id); if (m) out.add(m) })
+    ;((data ?? []) as any[]).forEach((p) => { const e = String(p.email ?? '').trim().toLowerCase(); if (e) out.add(e) })
   }
   return out
+}
+
+/** THE contact insert both imports use (service role). The tags ride in the INSERT, which raises no entry event. */
+export async function createContact(db: SupabaseClient, row: Record<string, unknown>): Promise<{ id: string | null; code: string | null }> {
+  const { data, error } = await db.from('contacts').insert(row).select('id').single()
+  if (error || !data) return { id: null, code: error?.code ?? 'unknown' }
+  return { id: (data as any).id as string, code: null }
+}
+
+/** Adds the tags a contact lacks (never removes one). Re-reads the row so a tag added meanwhile is kept. */
+export async function addMissingTags(db: SupabaseClient, contactId: string, tags: string[]): Promise<{ added: number; code: string | null }> {
+  if (!tags.length) return { added: 0, code: null }
+  const { data: cur, error: rErr } = await db.from('contacts').select('tags').eq('id', contactId).maybeSingle()
+  if (rErr) return { added: 0, code: rErr.code ?? 'unknown' }
+  const have: string[] = ((cur as any)?.tags ?? []) as string[]
+  const missing = tags.filter((t) => !have.includes(t))
+  if (!missing.length) return { added: 0, code: null }
+  const { error } = await db.from('contacts').update({ tags: [...have, ...missing] }).eq('id', contactId)
+  return error ? { added: 0, code: error.code ?? 'unknown' } : { added: missing.length, code: null }
 }
 
 export interface ImportPlan {
@@ -483,7 +518,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
     ;((pos.data ?? []) as any[]).forEach((r) => cards.set(r.contact_id, cyy.pipeline.stages.find((s) => s.id === r.stage_id)?.name ?? '?'))
     ;((ev.data ?? []) as any[]).forEach((r) => leads.add(`${r.contact_id}|${r.external_id ?? ''}`))
   }
-  const enrolled = await enrolledEmails(db, read.rows.map((p) => p.row.email))
+  const enrolled = await existingClientEmails(db)
 
   // suppressions: email by address, sms compared by last 10 digits
   const supEmail = new Set<string>(), supSms = new Set<string>()
@@ -512,7 +547,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
     const contactPhone = c ? c.phone : p.phone
     const facts: RowFacts = {
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
-      enrolled: enrolled.has(p.row.email), leadRecorded: !!c && leads.has(`${c.id}|${klaviyoExternalId(p.row)}`),
+      enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: !!c && leads.has(`${c.id}|${klaviyoExternalId(p.row)}`),
       consent: {
         emailMarketing: st?.em ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: supEmail.has(p.row.email), suppressedSms: !!last10(p.phone) && supSms.has(last10(p.phone)),
@@ -555,9 +590,9 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
     const err = (step: string, e: { code?: string } | null) => res.errors.push({ line: p.line, step, code: e?.code ?? 'unknown' })
     let contactId = p.contactId
     if (p.create) {
-      const { data, error } = await db.from('contacts').insert(p.create).select('id').single()
-      if (error || !data) { err('contact', error); continue }
-      contactId = (data as any).id
+      const made = await createContact(db, p.create)
+      if (!made.id) { err('contact', { code: made.code ?? undefined }); continue }
+      contactId = made.id
       res.contactsCreated++
       res.tagsAdded += p.tagsWritten.length
     }
@@ -571,16 +606,8 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
     if (!p.create && p.tagsToAdd.length) {
       // first-touch tags ride only with the attribution row this run wrote
       const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => t === TAGS.campaign || t === TAGS.existingClient)
-      const { data: cur, error: rErr } = await db.from('contacts').select('tags').eq('id', contactId!).maybeSingle()
-      if (rErr) err('tags', rErr)
-      else {
-        const have: string[] = ((cur as any)?.tags ?? []) as string[]
-        const missing = add.filter((t) => !have.includes(t))
-        if (missing.length) {
-          const { error } = await db.from('contacts').update({ tags: [...have, ...missing] }).eq('id', contactId!)
-          if (error) err('tags', error); else res.tagsAdded += missing.length
-        }
-      }
+      const t = await addMissingTags(db, contactId!, add)
+      if (t.code) err('tags', { code: t.code }); else res.tagsAdded += t.added
     }
     const row = byLine.get(p.line)!.row
     for (const g of p.consent) {
