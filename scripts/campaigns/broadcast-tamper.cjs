@@ -23,7 +23,10 @@
 // Plain checks, no selector: BF (the end); BW (the 40 s time budget stops a chunk early, and the next call
 // finishes it, with no row lost or worked twice); BK (checkDraft takes the six tags, refuses checkout_link and a
 // spaced booking tag); BL (a leadconnectorhq.com link is refused); BN (an unset booking link skips the message,
-// nothing sent and no blank link; a set one is filled in).
+// nothing sent and no blank link; a set one is filled in); BS (the Klaviyo suppressions generator maps each row to
+// the right scope and reason, skips invalid and non-suppression rows, collapses duplicates); BR (its rollback deletes
+// only rows with the klaviyo_import_2026_12 source and this file's address and reason, and the apply writes only
+// public.suppressions).
 // TAMPER=1 runs every selector at once and must redden the union (ten checks).
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that was not declared; 2 unknown
 // selector or a substitution that matched nothing; 3 a tampered run whose red set is not the declaration.
@@ -87,6 +90,7 @@ Module._resolveFilename = function (req, parent, ...rest) {
 process.env.HUB_UNSUBSCRIBE_SECRET = 'harness-only-unsubscribe-value-0123456789abcdef'
 const run = require(path.join(out, RUN.replace(/\.ts$/, '.js')))
 const backing = require(path.join(out, 'lib/campaigns/broadcasts/backing.js'))
+const kl = require(path.join(ROOT, 'scripts', 'campaigns', 'klaviyo-suppressions-to-sql.cjs'))
 
 // ── the in-memory store ──
 let seq = 0
@@ -367,6 +371,38 @@ async function main() {
     await run.processChunk(s2.w.deps, s2.id)
     const setOk = s2.w.sentTo.length === 2 && s2.w.sends.every((m) => m.status === 'sent' && String(m.body).includes(URL_) && !/discovery_booking_url/.test(String(m.body)))
     check('BN', unsetOk && setOk, { unsetOk, setOk, outcomes: ru.outcomes })
+  }
+
+  // BS and BR: the Klaviyo suppressions generator against a made-up fixture (no real address) (no selectors)
+  {
+    const f1 = 'Email,Suppression Reason,Date\r\n'
+      + 'A@Example.test,Unsubscribed,2026-01-01\r\n'
+      + 'b@example.test,HARD_BOUNCE,2026-01-02\r\n'
+      + 'c@example.test,Marked as spam,2026-01-03\r\n'
+      + 'd@example.test,Manually suppressed,2026-01-04\r\n'
+      + 'e@example.test,,2026-01-05\r\n'
+      + '" a@example.test ",UNSUBSCRIBE,2026-01-06\r\n'
+      + 'a@example.test,Spam complaint,2026-01-07\r\n'
+      + 'not-an-email,Unsubscribed,2026-01-08\r\n'
+      + 'f@example.test,SUBSCRIBED,2026-01-09\r\n'
+      + '"o\'brien@example.test","Unsubscribed, by link",2026-01-10\r\n'
+    const f2 = '\uFEFF"Email Address","Email Marketing Consent"\ng@example.test,UNSUBSCRIBED\nb@example.test,Hard Bounce\n'
+    const { list, counts } = kl.buildRows([{ name: 'f1.csv', text: f1 }, { name: 'f2.csv', text: f2 }])
+    const got = list.map((x) => `${x.address}|${x.scope}|${x.reason}`)
+    const want = ['a@example.test|all|complaint', 'a@example.test|marketing|unsubscribe', 'b@example.test|all|hard_bounce', 'c@example.test|all|complaint',
+      'd@example.test|all|manual', 'e@example.test|all|manual', 'g@example.test|marketing|unsubscribe', "o'brien@example.test|marketing|unsubscribe"]
+    check('BS', JSON.stringify(got) === JSON.stringify(want) && counts.read === 12 && counts.invalid_email === 1 && counts.not_a_suppression === 1
+      && counts.duplicates === 2 && counts.to_insert === 8, { got, counts })
+    const apply = kl.renderApply(list, counts, ['f1.csv', 'f2.csv'], 'T')
+    const rb = kl.renderRollback(list, counts, ['f1.csv', 'f2.csv'], 'T')
+    const code = (t) => t.replace(/--[^\n]*/g, '')
+    const rbDml = code(rb).match(/\b(insert|update|delete|truncate|drop|alter)\b/gi) || []
+    const applyDml = (code(apply).match(/\b(insert\s+into|update|delete|truncate|drop|alter)\s+[\w.]+/gi) || []).map((x) => x.replace(/\s+/g, ' ').toLowerCase())
+    const rbOk = rbDml.length === 1 && /delete from public\.suppressions s/.test(code(rb)) && /s\.source = 'klaviyo_import_2026_12'/.test(code(rb))
+      && /s\.address = x\.address and s\.reason = x\.reason/.test(code(rb)) && /s\.channel = 'email'/.test(code(rb)) && rb.includes("('o''brien@example.test', 'unsubscribe')")
+    const applyOk = JSON.stringify([...new Set(applyDml)].sort()) === JSON.stringify(['insert into klaviyo_suppressions_in', 'insert into public.suppressions'])
+      && /on conflict do nothing/.test(apply) && !/consent_events|public\.contacts/.test(code(apply))
+    check('BR', rbOk && applyOk, { rbDml, applyDml })
   }
 
   // BF: the end: no pending, released or deferred row left means sent (no selector)
