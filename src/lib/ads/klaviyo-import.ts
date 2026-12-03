@@ -15,8 +15,8 @@
 // writes: a contacts UPDATE that adds a tag (hub_contacts_entry_events, 'tag:<slug>') and a new pipeline position
 // (hub_positions_changed, 'stage:<stage id>'). An entry event enrolls only when an active campaign route listens on
 // that exact key, so the write step refuses to run while any active route in the org listens on a tag the import
-// adds or on a Choose Your Year stage (listeningRoutes). New contacts get their tags in the INSERT, which no trigger
-// turns into an entry event.
+// adds or on the Registered stage, the one stage it places at (listeningRoutes). New contacts get their tags in the
+// INSERT, which no trigger turns into an entry event.
 //
 // Logs carry counts, line numbers and error codes only: never a name, an email, a phone or an answer.
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -29,7 +29,7 @@ import {
   CYY_SMS_CONSENT_TEXT, CYY_UNDER_BUTTON_TEXT, CYY_PRIVACY_URL, CYY_PAGE_URL, CYY_PAGE_READ_AT, KLAVIYO_CUSTOM_SOURCE,
   type Hook, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo,
 } from '@/lib/ads/contract'
-import { cyyPipeline, forwardMove, STAGE_ORDER } from '@/lib/pipelines/live-show'
+import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 
 /** Tables this module writes, and RPCs it calls. Nothing else. */
@@ -416,7 +416,8 @@ export const writesNothing = (p: RowPlan) => !p.create && !p.attribution && !p.t
 
 /**
  * Pure: the active campaign routes that would turn what the import writes into an enrollment: a 'tag:<slug>' route
- * for any tag it writes, or a 'stage:<id>' route for any Choose Your Year stage. Any hit blocks the write step.
+ * for any tag it writes, or a 'stage:<id>' route for a stage it places at (the Klaviyo import and the registrant sync:
+ * Registered; the attendance import: Attended and Stayed to End). Any hit blocks the write step.
  */
 export function listeningRoutes(routeKeys: string[], tagsWritten: string[], cyyStageIds: string[]): string[] {
   const keys = new Set([...tagsWritten.map((t) => `tag:${slugPart(t)}`), ...cyyStageIds.map((id) => `stage:${id}`)])
@@ -603,8 +604,9 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
 
   const { data: routes, error: rErr } = await db.from('campaign_routes').select('source_key').eq('org_id', orgId).eq('active', true)
   if (rErr) throw fail('campaign_routes', rErr)
+  // the tags it writes and the one stage it places at (Registered), the same shape as the Zoom imports
   const blockedBy = listeningRoutes(((routes ?? []) as any[]).map((r) => String(r.source_key)),
-    Array.from(new Set(plans.flatMap((p) => p.tagsWritten))), STAGE_ORDER.map((n) => cyy.stages.get(n)!.id))
+    Array.from(new Set(plans.flatMap((p) => p.tagsWritten))), [cyy.stages.get('Registered')!.id])
 
   return { read, plans, summary: summarise(read, plans), blockedBy, problem: null, registeredStageId: cyy.stages.get('Registered')!.id }
 }
