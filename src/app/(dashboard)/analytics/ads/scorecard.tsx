@@ -1,0 +1,130 @@
+'use client'
+
+// The Webinar scorecard at the top of the Ads page: one row per webinar (Cameron's scorecard, eight columns), the fixed
+// Baseline row from the last webinar, and a By hook breakdown under each webinar row. Covers the whole webinar; the
+// page's range switch does not change it. Data: the scorecard block of GET /api/analytics/ads.
+import { Fragment, useState } from 'react'
+import { ChevronDown, ChevronRight } from 'lucide-react'
+
+interface Cols {
+  registrants: number; attendees: number; show_rate: number | null; qualified: number; booked: number; held: number
+  close_rate: number | 'n/a'; buyers: number; spend: number | null; cost_per_booked_call: number | null
+  outside: { booked: number; held: number; buyers: number }
+}
+interface Spend { total: number; byHook: Record<string, number> }
+export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null } & (
+  | { state: 'unavailable'; reason: string }
+  | { state: 'waiting' | 'ready'; webinar_spend: Spend; row: Cols; hooks: (Cols & { hook: string })[] }
+)
+
+const DASH = '-'
+const ERROR = '#dc2626'
+const TH = 'text-[10px] text-gray-500 font-medium uppercase tracking-wider text-right px-2 py-2 align-bottom'
+const TD = 'text-xs text-np-dark text-right px-2 py-1.5 whitespace-nowrap'
+const usd = (v: number | null | undefined) => (v == null ? DASH : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+const int = (v: number) => v.toLocaleString('en-US')
+const pct = (v: number | null) => (v == null ? DASH : `${(v * 100).toFixed(1)}%`)
+const close = (v: number | 'n/a') => (v === 'n/a' ? 'n/a' : pct(v))
+const startDay = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' }) : 'the webinar date')
+
+/** Last webinar (before Dec 3), from inbox 003. A constant, never read from the database. */
+const BASELINE = ['about 70', '10 to 15', 'about 14% to 21%', DASH, '0', DASH, '0', DASH]
+
+function Cells({ c }: { c: Cols }) {
+  return (
+    <>
+      <td className={TD}>{int(c.registrants)}</td>
+      <td className={TD}>{int(c.attendees)}</td>
+      <td className={TD}>{pct(c.show_rate)}</td>
+      <td className={TD}>{int(c.qualified)}</td>
+      <td className={TD}>{int(c.booked)}</td>
+      <td className={TD}>{close(c.close_rate)}</td>
+      <td className={TD}>{int(c.buyers)}</td>
+      <td className={TD}>{usd(c.cost_per_booked_call)}</td>
+    </>
+  )
+}
+
+function Waiting({ note }: { note?: string }) {
+  return <td colSpan={8} className={`${TD} text-center text-gray-400 italic`}>waiting on import{note ? <span className="not-italic"> ({note})</span> : null}</td>
+}
+
+function Outside({ o }: { o: Cols['outside'] }) {
+  const parts = [o.booked && `${o.booked} booked`, o.held && `${o.held} held`, o.buyers && `${o.buyers} ${o.buyers === 1 ? 'buyer' : 'buyers'}`].filter(Boolean)
+  return parts.length ? <> Outside the window, not counted: {parts.join(', ')}.</> : null
+}
+
+export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEntry[]; windowDays: number }) {
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+  const target = entries[0]?.show_rate_target ?? 0.4
+  return (
+    <div className="bg-white border border-gray-100 rounded-xl p-4 space-y-2">
+      <div>
+        <p className="text-sm font-bold text-np-dark">Webinar scorecard</p>
+        <p className="text-[11px] text-gray-500">These numbers cover the whole webinar and do not follow the range switch.</p>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full">
+          <thead>
+            <tr className="border-b border-gray-100">
+              <th className={`${TH} text-left`}>Webinar</th>
+              <th className={TH}>Registrants</th>
+              <th className={TH}>Live attendees</th>
+              <th className={TH}>Show rate<span className="block normal-case tracking-normal text-gray-400">target {Math.round(target * 100)}% or more</span></th>
+              <th className={TH}>Qualified leads (proposed)</th>
+              <th className={TH}>Calls booked</th>
+              <th className={TH}>Close rate</th>
+              <th className={TH}>Buyers</th>
+              <th className={TH}>Cost per booked call</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map((w) => (
+              <Fragment key={w.key}>
+                <tr className="border-b border-gray-50">
+                  <td className={`${TD} text-left font-semibold`}>
+                    {w.state === 'unavailable' ? w.label : (
+                      <button onClick={() => setOpen({ ...open, [w.key]: !open[w.key] })} className="inline-flex items-center gap-1 font-semibold" aria-expanded={!!open[w.key]}>
+                        {open[w.key] ? <ChevronDown size={12} /> : <ChevronRight size={12} />} {w.label}
+                      </button>
+                    )}
+                  </td>
+                  {w.state === 'unavailable'
+                    ? <td colSpan={8} className={`${TD} text-center`} style={{ color: ERROR }}>Unavailable: {w.reason}</td>
+                    : w.state === 'waiting' ? <Waiting /> : <Cells c={w.row} />}
+                </tr>
+                {w.state !== 'unavailable' && open[w.key] && (
+                  <>
+                    <tr><td colSpan={9} className="text-[10px] text-gray-500 font-medium uppercase tracking-wider px-2 pt-2 pb-1 bg-gray-50">By hook</td></tr>
+                    {w.hooks.map((h) => (
+                      <tr key={h.hook} className="border-b border-gray-50 bg-gray-50/50">
+                        <td className={`${TD} text-left pl-6`}>{h.hook}</td>
+                        {w.state === 'waiting' ? <Waiting note={h.spend == null ? 'no spend' : `spend ${usd(h.spend)}`} /> : <Cells c={h} />}
+                      </tr>
+                    ))}
+                  </>
+                )}
+              </Fragment>
+            ))}
+            <tr className="bg-np-blue/5">
+              <td className={`${TD} text-left`}><span className="font-semibold">Baseline</span> <span className="text-gray-500">Last webinar (before Dec 3)</span></td>
+              {BASELINE.map((v, i) => <td key={i} className={TD}>{v}</td>)}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div className="text-[10px] text-gray-500 space-y-0.5">
+        {entries.map((w) => w.state === 'unavailable' ? null : (
+          <p key={w.key}>
+            {w.label}: webinar spend {usd(w.webinar_spend.total)} (hook ads H0 to H6 and W1, through {startDay(w.start_at)}); cost per booked call is that spend over calls booked.
+            {w.state === 'ready' && <Outside o={w.row.outside} />}
+          </p>
+        ))}
+        <p>Registrants: one person counts once, from the Klaviyo list, Zoom, the Meta lead form or the live page. Live attendees: Zoom attendance.</p>
+        <p>Qualified leads (proposed): attended and answered Ready now or In the next few months. The definition is proposed and waits on Cameron.</p>
+        <p>Calls booked, close rate and buyers count inside {windowDays} days of first touch. Close rate is buyers over calls held, n/a with no call held. A number outside the window is shown above when it is not 0.</p>
+        <p>2027 discovery calls per week at a 40% close rate: 5 in January, 17 to 21 April to June, 21 to 25 August to October.</p>
+      </div>
+    </div>
+  )
+}
