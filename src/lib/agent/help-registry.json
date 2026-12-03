@@ -10,6 +10,7 @@
   "/brief",
   "/calendar",
   "/campaigns",
+  "/campaigns/broadcasts",
   "/crm",
   "/crm/analytics",
   "/crm/campaigns",
