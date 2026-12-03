@@ -362,6 +362,40 @@ export function bookingKindToAdEvent(kind: BookingEventKind): AdEvent | null {
   }
 }
 
+/**
+ * POST /api/intake/events (inbox 006 section 3). Public path, its own check: Authorization: Bearer <secret in env
+ * HUB_INTAKE_SERVER_SECRET>, the secret the University already uses for POST /api/intake. Idempotent on external_id plus
+ * kind. Answers: 200 { ok: true, outcome: 'written' | 'duplicate' }, 400 { error: 'invalid', fields: [...] } (field names
+ * only), 401 { error: 'unauthorized' } (nothing written).
+ */
+export const BOOKING_EVENTS_PATH = '/api/intake/events'
+/** ad_events.source and contact_attribution.source for every row a University event writes. */
+export const BOOKING_EVENT_SOURCE = 'university'
+/** contacts.source for a booker the Hub did not know: an import source, so metrics never count it as a new arrival. */
+export const UNIVERSITY_CONTACT_SOURCE = 'import_university_cyy'
+/** The stage each kind moves the card to; rescheduled and no_show move nothing. */
+export const BOOKING_KIND_STAGE: Readonly<Record<BookingEventKind, PipelineStageName | null>> = {
+  booked: 'Discovery Booked', rescheduled: null, held: 'Discovery Held', no_show: null, enrolled: 'Enrolled',
+}
+
+// ─── Speed-to-lead call tasks (inbox 006 section 4) ──────────────────────────────────────────────────────────────
+
+/** tasks.source of a call task. The idempotency key is (contact_id, source, source_id = the pipeline's uuid): one per
+ * contact per campaign, ever, whatever its status. */
+export const CALL_TASK_SOURCE = 'campaign'
+/** ad_events.source of the contacted and not_now rows a call outcome writes. */
+export const CALL_EVENT_SOURCE = 'call_task'
+/** A call task is due this many hours after it is created. */
+export const CALL_TASK_DUE_HOURS = 24
+export const CALL_OUTCOMES = ['connected_booked', 'connected_not_now', 'voicemail', 'no_answer', 'wrong_number', 'do_not_call'] as const
+export type CallOutcome = (typeof CALL_OUTCOMES)[number]
+export const CALL_OUTCOME_LABELS: Readonly<Record<CallOutcome, string>> = {
+  connected_booked: 'Connected, booked', connected_not_now: 'Connected, not now', voicemail: 'Voicemail', no_answer: 'No answer',
+  wrong_number: 'Wrong number', do_not_call: 'Do not call',
+}
+/** Q1 answer that sorts first within a Q2 rank. */
+export const CALL_PRIORITY_Q1 = 'Trusting my own decisions'
+
 // ─── Payload 4: Participant import (Zoom participant report, by API or CSV) ──────────────────────────────────────
 
 /** One row per join, so a person who rejoins has several rows and their minutes sum. */
