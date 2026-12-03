@@ -54,4 +54,5 @@ Exempt routes, one per line, each starting with a slash:
 /team
 /tickets
 /usage-analytics
+/ads/import
 /analytics/ads
