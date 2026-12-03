@@ -23,6 +23,8 @@ import {
 import { summarize } from '@/lib/campaigns/broadcasts/rules'
 import type { Broadcast } from '@/lib/campaigns/broadcasts/types'
 
+// a process call works for up to TIME_BUDGET_MS (40 s, src/lib/campaigns/broadcasts/types.ts), so the route needs 60 s
+export const maxDuration = 60
 export const dynamic = 'force-dynamic'
 export const fetchCache = 'force-no-store'
 
