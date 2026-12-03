@@ -1,7 +1,7 @@
 -- hub_252_drafts_hold_until_approve.sql
 --
--- STATUS: PROPOSED 2026-12-02. NOT APPLIED. Needs Cameron's go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), then NOTIFY pgrst and a read-back.
+-- STATUS: APPLIED 2026-12-02 by the Hub chat (production ledger confirmed by the Hub coordinator 2026-12-03; this header
+-- said PROPOSED until q49 corrected it). Comment only: the SQL below is unchanged.
 -- Hub band: hub_251 is the latest applied. hub_252 was once proposed for "Draft anyway" and deleted unapplied (ruling 12),
 -- so the number is free.
 --
