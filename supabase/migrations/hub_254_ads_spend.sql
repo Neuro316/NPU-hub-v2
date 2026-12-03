@@ -1,8 +1,11 @@
 -- hub_254_ads_spend.sql
 --
 -- STATUS: PROPOSED 2026-12-01 by the Hub Analytics Code session (branch feat/ads-analytics). APPLIED on nonprod
--- (cpasntagxhxitavivwlb) Dec 2 2026 12:30 PM CST by the coordinator on Shane's go, read back clean. Production
--- (htfrfaxlcuyawtlztxxm) PENDING its own go, applied by the coordinator, followed by NOTIFY pgrst and the read-back below.
+-- (cpasntagxhxitavivwlb) Dec 2 2026 12:30 PM CST and on production (htfrfaxlcuyawtlztxxm) Dec 3 2026, each by the
+-- coordinator on Shane's go, followed by NOTIFY pgrst and the read-back below, read back clean.
+-- PRODUCTION NOTE (hub-analytics-chat-inbox 004): on production the line "drop policy if exists
+-- ad_spend_daily_staff_select" was omitted. The policy did not exist there before the apply, so the line was a no-op
+-- and the policy created is identical to nonprod's.
 -- ADDITIONS: every item marked ADDITION below was accepted by the coordinator on Dec 2 2026.
 -- Hub band. hub_252 (Hub Ingest) and hub_253 (Hub Campaigns) are reserved by other sessions; this is 254.
 -- Ledger name: hub_254_ads_spend.
