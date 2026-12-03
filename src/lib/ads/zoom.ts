@@ -51,7 +51,15 @@ function encodeId(id: string): string {
 }
 
 export class ZoomError extends Error {
-  constructor(public readonly code: string) { super(code); this.name = 'ZoomError' }
+  /** code: our error name (ZOOM_HTTP_400). zoomCode: Zoom's own numeric error code from the response body, the number only. */
+  constructor(public readonly code: string, public readonly zoomCode: number | null = null) { super(code); this.name = 'ZoomError' }
+}
+
+/** Zoom's numeric error code from an error body ({"code": 4711, "message": ...}); the message is never kept. */
+async function zoomCodeOf(res: Response): Promise<number | null> {
+  const body = await res.json().catch(() => null) as Record<string, unknown> | null
+  const n = Number(body?.code)
+  return Number.isInteger(n) ? n : null
 }
 
 export interface ZoomRegistrantRow { id: string; email: string; first_name: string | null; last_name: string | null; create_time: string | null; join_url: string | null }
@@ -95,7 +103,7 @@ async function get(path: string, query: Record<string, string>, f: FetchLike): P
     let res: Response
     try { res = await f(url, { headers: { Authorization: `Bearer ${t}` }, cache: 'no-store' }) } catch { throw new ZoomError('ZOOM_NETWORK') }
     if (res.status === 401 && attempt === 0) { cached = null; continue }
-    if (!res.ok) throw new ZoomError(`ZOOM_HTTP_${res.status}`)
+    if (!res.ok) throw new ZoomError(`ZOOM_HTTP_${res.status}`, await zoomCodeOf(res))
     return (await res.json().catch(() => ({}))) as Record<string, unknown>
   }
   throw new ZoomError('ZOOM_HTTP_401')
@@ -148,7 +156,8 @@ export interface ConnectionTest {
  * and whether the participant report call is allowed. No token, no secret, no personal data.
  */
 export async function connectionTest(meetingId: string, f: FetchLike = fetch): Promise<ConnectionTest> {
-  const name = (e: unknown) => (e instanceof ZoomError ? e.code : 'ZOOM_ERROR')
+  // the HTTP status name, and Zoom's numeric code next to it when the body carries one (number only, no message text)
+  const name = (e: unknown) => (e instanceof ZoomError ? (e.zoomCode !== null ? `${e.code} (Zoom code ${e.zoomCode})` : e.code) : 'ZOOM_ERROR')
   const out: ConnectionTest = { token: 'obtained', meeting: { error: 'not_run' }, registrants: { error: 'not_run' }, participant_report: 'not_run' }
   try { await token(f, true) } catch (e) { out.token = name(e); return out }
   try {
@@ -166,7 +175,7 @@ export async function connectionTest(meetingId: string, f: FetchLike = fetch): P
   } catch (e) {
     // a meeting that has not happened yet is expected to answer 404 here; a missing scope answers 400 or 403
     const c = name(e)
-    out.participant_report = c === 'ZOOM_HTTP_404' ? 'ZOOM_HTTP_404 (no report yet, or meeting not found)' : c
+    out.participant_report = c.startsWith('ZOOM_HTTP_404') ? `${c} (no report yet, or meeting not found)` : c
   }
   return out
 }

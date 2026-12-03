@@ -213,7 +213,7 @@ export default function ImportPage() {
               <h2 className="font-semibold text-gray-900">Preview</h2>
               {kPrev.problem_text && <div className="text-sm text-red-700">{kPrev.problem_text}</div>}
               {kPrev.headers?.missing_required?.length > 0 && <div className="text-sm text-red-700">Required column not found: {kPrev.headers.missing_required.join(', ')}</div>}
-              {kPrev.headers?.missing_expected?.length > 0 && <div className="text-sm text-gray-700">Expected columns not found (those values are left empty): {kPrev.headers.missing_expected.join(', ')}</div>}
+              {kPrev.headers?.missing_expected?.length > 0 && <div className="text-sm text-gray-700">Not in this export, treated as empty: {kPrev.headers.missing_expected.join(', ')}</div>}
               {kPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {kPrev.headers.unrecognised.join(', ')}</div>}
               {kPrev.headers && !kPrev.headers.has_email_state_column && <div className="text-sm text-gray-700">No email subscription column: every row on this list counts as subscribed to email.</div>}
               <Blocked routes={kPrev.blocked_by} />
@@ -224,8 +224,8 @@ export default function ImportPage() {
                     ['Attribution rows', ks.attributionRows], ['Lead events', ks.leadEvents], ['Cards at Registered', ks.cardsPlaced], ['Existing clients', ks.existingClients],
                     ['Email grants', ks.consent.emailGrants], ['SMS reminder grants', ks.consent.smsGrants], ['Tags to add', ks.tagsAdded], ['Unrecognised email states', ks.consent.unrecognisedEmailState],
                   ]} />
-                  <Counts title="Hooks" counts={ks.hooks} />
-                  <Counts title="Rows skipped" counts={ks.skipped} />
+                  <Counts title="Hooks (organic when cyy_utm_content is missing or empty)" counts={ks.hooks} />
+                  <Counts title="Rows skipped (test_profile: cyy_utm_source is test)" counts={ks.skipped} />
                   <Counts title="Consent not recorded" counts={ks.consent.skipped} />
                   {kPrev.skipped?.length > 0 && <div className="text-xs text-gray-500">Skipped lines: {kPrev.skipped.slice(0, 50).map((k: any) => `${k.line} (${k.reason})`).join(', ')}{kPrev.skipped.length > 50 ? ' ...' : ''}</div>}
                   {ks.nothingToWrite === ks.newContacts + ks.matchedContacts && ks.newContacts + ks.matchedContacts > 0 && <div className="text-sm text-gray-700">Every row is already in the Hub. Importing again would write nothing.</div>}

@@ -38,7 +38,7 @@ function view(plan: ImportPlan, hash: string) {
     problem: plan.problem, problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null,
     blocked_by: plan.blockedBy,
     headers: { unrecognised: plan.read.headers.unrecognised, missing_required: plan.read.headers.missingRequired,
-      missing_expected: plan.read.headers.missingExpected, has_email_state_column: plan.read.hasEmailStateColumn },
+      missing_expected: plan.read.headers.missingExpected, ignored: plan.read.headers.ignored, has_email_state_column: plan.read.hasEmailStateColumn },
     summary: plan.summary,
     skipped: plan.read.skipped,
     // per line, no names, emails or answers
