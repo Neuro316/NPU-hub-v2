@@ -18,7 +18,11 @@
 //   bc_deny     a gate deny is not final: the denied person is claimed                                    {BD}
 //   bc_exclude  the exclude list is ignored when the audience is prepared                                 {BX}
 //   bc_counts   dry-run messages are counted as sent                                                      {BC}
-// TAMPER=1 runs every selector at once and must redden the union (nine checks).
+//   bc_cron     the cron tick releases a batch and works broadcasts that are not sending (a dry run, so    {BT}
+//               a broadcast nobody started; a paused one): both layers, the status list and the phase check
+// Plain checks, no selector: BF (the end) and BW (the 40 s time budget stops a chunk early, and the next call
+// finishes it, with no row lost or worked twice).
+// TAMPER=1 runs every selector at once and must redden the union (ten checks).
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that was not declared; 2 unknown
 // selector or a substitution that matched nothing; 3 a tampered run whose red set is not the declaration.
 const fs = require('fs'), path = require('path'), os = require('os'), Module = require('module')
@@ -45,8 +49,13 @@ const TAMPERS = {
   bc_deny: [[RUN, "if (g.decision === 'deny') return { outcome: `deny_${g.reason}`, status: 'denied', sendId: null, gate: g }", '']],
   bc_exclude: [[RULES, 'if (exIds.has(m.contact_id) || (em && exEmails.has(em))) continue', '']],
   bc_counts: [[RULES, "const live = sends.filter((s) => !s.dry_run && s.status !== 'dry_run')", 'const live = sends']],
+  bc_cron: [
+    [RUN, "for (const id of await deps.store.listBroadcastIds('sending')) {",
+      "for (const id of [...await deps.store.listBroadcastIds('sending'), ...await deps.store.listBroadcastIds('dry_run'), ...await deps.store.listBroadcastIds('paused')]) {\n    await releaseNextBatch(deps, id)"],
+    [RUN, "{ startedAt, requirePhase: 'send' }", '{ startedAt }'],
+  ],
 }
-const RED_OF = { bc_gate: ['BG'], bc_dry: ['BY'], bc_dupe: ['BU'], bc_batch: ['BB'], bc_pause: ['BP'], bc_paused: ['BQ'], bc_deny: ['BD'], bc_exclude: ['BX'], bc_counts: ['BC'] }
+const RED_OF = { bc_gate: ['BG'], bc_dry: ['BY'], bc_dupe: ['BU'], bc_batch: ['BB'], bc_pause: ['BP'], bc_paused: ['BQ'], bc_deny: ['BD'], bc_exclude: ['BX'], bc_counts: ['BC'], bc_cron: ['BT'] }
 
 const sel = process.env.TAMPER || ''
 const active = sel === '1' ? Object.keys(TAMPERS) : sel ? sel.split(',') : []
@@ -271,6 +280,53 @@ async function main() {
     const c = await run.refreshCounters(w.deps, id)
     const want = { sent_count: 3, delivered: 2, opened: 1, clicked: 1, complained: 0, unsubscribed: 1, replied: 1 }
     check('BC', JSON.stringify(c) === JSON.stringify(want) && w.broadcasts.get(id).sent_count === 3, c)
+  }
+
+  // BT: the cron tick works only released and due rows of broadcasts that are sending. It releases nothing, and it
+  // leaves a dry run (not started), a paused broadcast and a draft untouched. Rows are built directly, not through
+  // releaseNextBatch, so this check stays disjoint from bc_batch.
+  {
+    const w = world()
+    const row = (bid, c, batch, status = 'pending', retry = null) => w.rows.push({ id: uuid(), broadcast_id: bid, contact_id: c, message_send_id: null, status, batch_number: batch, retry_at: retry })
+    const S = w.add('sending'), D = w.add('dry_run', { dry_run_result: { run: 1, started_at: '2026-12-03T14:00:00Z', completed_at: null } }), P = w.add('paused'), R = w.add('draft')
+    for (const c of ['s1', 's2', 's3']) row(S, c, 1)
+    row(S, 's4', 1, 'deferred', '2026-12-03T14:00:00.000Z')
+    row(S, 's5', 1, 'deferred', '2026-12-03T16:00:00.000Z')
+    for (const c of ['s6', 's7']) row(S, c, null)
+    for (const c of ['d1', 'd2']) row(D, c, 0)
+    for (const c of ['p1', 'p2']) row(P, c, 1)
+    for (const c of ['r1', 'r2']) row(R, c, null)
+    const out = await run.processAllSending(w.deps)
+    const by = (bid) => rowsOf(w, bid)
+    const sent = new Set(w.sentTo.map((t) => t.split('@')[0]))
+    const sOk = ['s1', 's2', 's3', 's4'].every((c) => sent.has(c)) && w.sentTo.length === 4
+      && by(S).filter((x) => ['s5', 's6', 's7'].includes(x.contact_id)).every((x) => !x.message_send_id)
+      && by(S).find((x) => x.contact_id === 's5').status === 'deferred'
+      && by(S).filter((x) => ['s6', 's7'].includes(x.contact_id)).every((x) => x.batch_number === null && x.status === 'pending')
+      && !w.rows.some((x) => x.batch_number === 2) && w.broadcasts.get(S).status === 'sending'
+    const others = [D, P, R].every((bid) => by(bid).every((x) => x.status === 'pending' && !x.message_send_id))
+      && by(D).every((x) => x.batch_number === 0) && by(R).every((x) => x.batch_number === null)
+      && w.broadcasts.get(D).status === 'dry_run' && w.broadcasts.get(P).status === 'paused' && w.broadcasts.get(R).status === 'draft'
+    check('BT', sOk && others && w.gateLog.length === 4 && Object.keys(out).length === 1, { sOk, others, gate: w.gateLog.length, ticked: Object.keys(out).length })
+  }
+
+  // BW: the time budget (40 s) stops a chunk early; the rows it did not reach stay released and unclaimed; the next
+  // call finishes them; every person is gated and sent exactly once (no selector)
+  {
+    const w = world({ gateFor: () => { clock += 15000; return { decision: 'allow', mode: 'live', reason: 'ok' } } })
+    let clock = 0
+    w.deps.now = () => new Date(Date.parse('2026-12-03T15:00:00Z') + clock)
+    const id = w.add('sending')
+    for (const c of ['w1', 'w2', 'w3', 'w4', 'w5']) w.rows.push({ id: uuid(), broadcast_id: id, contact_id: c, message_send_id: null, status: 'pending', batch_number: 1, retry_at: null })
+    const r1 = await run.processChunk(w.deps, id)
+    const left = rowsOf(w, id).filter((x) => !x.message_send_id)
+    const firstOk = r1.ok && r1.processed === 3 && r1.budget_stopped === true && left.length === 2 && left.every((x) => x.status === 'pending' && x.batch_number === 1)
+    const r2 = await run.processChunk(w.deps, id)
+    const per = {}
+    for (const t of w.sentTo) per[t] = (per[t] ?? 0) + 1
+    const secondOk = r2.ok && r2.processed === 2 && !r2.budget_stopped && r2.finished === true && w.sentTo.length === 5
+      && Object.values(per).every((n) => n === 1) && w.gateLog.length === 5 && rowsOf(w, id).every((x) => x.message_send_id)
+    check('BW', firstOk && secondOk, { r1: { processed: r1.processed, stopped: r1.budget_stopped }, left: left.length, r2: { processed: r2.processed, finished: r2.finished }, sent: w.sentTo.length })
   }
 
   // BF: the end: no pending, released or deferred row left means sent (no selector)

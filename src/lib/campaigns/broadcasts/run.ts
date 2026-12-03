@@ -15,7 +15,7 @@ import { PLACEHOLDER, emailIdempotencyKey } from '@/lib/marketing/engine'
 import {
   audienceFor, broadcastDedupeKey, complaintPause, countersFrom, dryRunCounts, phaseOf, releaseProblem, releaseSize, summarize,
 } from './rules'
-import { CHUNK_SIZE, type Broadcast, type BroadcastStore, type Gate, type Phase, type SendRow, type StepCopy } from './types'
+import { CHUNK_SIZE, TIME_BUDGET_MS, type Broadcast, type BroadcastStore, type Gate, type Phase, type SendRow, type StepCopy } from './types'
 
 export interface RunDeps {
   store: BroadcastStore
@@ -153,13 +153,28 @@ async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, contactId: s
 
 // ─── chunks ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Works at most CHUNK_SIZE due rows of one broadcast, then refreshes counters, checks complaints and finishing. */
-export async function processChunk(deps: RunDeps, broadcastId: string): Promise<Outcome> {
+export interface ChunkOptions {
+  /** epoch ms the time budget counts from; one tick shares it across broadcasts. Default: this call's start. */
+  startedAt?: number
+  /** the cron tick passes 'send': it never works a dry run, and with that a broadcast nobody has started */
+  requirePhase?: Phase
+}
+
+const budgetLeft = (deps: RunDeps, startedAt: number) => deps.now().getTime() - startedAt < TIME_BUDGET_MS
+
+/**
+ * Works at most CHUNK_SIZE due rows of one broadcast, then refreshes counters, checks complaints and finishing.
+ * Stops starting new rows once TIME_BUDGET_MS has passed (budget_stopped); rows it did not reach stay released and
+ * unclaimed, so the next call takes them, and none is worked twice.
+ */
+export async function processChunk(deps: RunDeps, broadcastId: string, opts: ChunkOptions = {}): Promise<Outcome> {
   const { store } = deps
+  const startedAt = opts.startedAt ?? deps.now().getTime()
   const b = await store.getBroadcast(broadcastId)
   if (!b) return { ok: false, problem: 'not_found' }
   const phase = phaseOf(b.status)
   if (!phase) return { ok: false, problem: `not_running_${b.status}` }
+  if (opts.requirePhase && phase !== opts.requirePhase) return { ok: false, problem: `not_running_${b.status}` }
   if (b.status === 'paused') return { ok: false, problem: 'paused', remaining: summarize(await store.tally(b.id), phase).openReleased }
   if (!b.campaign_id) return { ok: false, problem: 'no_backing_campaign' }
   const step = await store.getStep(b)
@@ -168,7 +183,10 @@ export async function processChunk(deps: RunDeps, broadcastId: string): Promise<
 
   const rows = await store.dueRows(b.id, phase, deps.now(), CHUNK_SIZE)
   const outcomes: Record<string, number> = {}
+  let worked = 0, budgetStopped = false
   for (const row of rows) {
+    if (!budgetLeft(deps, startedAt)) { budgetStopped = true; break }
+    worked++
     if (row.message_send_id) continue
     const key = broadcastDedupeKey(b.id, phase, run, row.contact_id)
     try {
@@ -188,7 +206,7 @@ export async function processChunk(deps: RunDeps, broadcastId: string): Promise<
   }
 
   const after = await afterChunk(deps, b.id, phase)
-  return { ok: true, processed: rows.length, outcomes, ...after }
+  return { ok: true, processed: worked, outcomes, ...(budgetStopped ? { budget_stopped: true } : {}), ...after }
 }
 
 /** Counters, the complaint pause, and the end of a dry run or of sending. */
@@ -296,9 +314,18 @@ export async function testSend(deps: RunDeps, b: Broadcast, contactId: string): 
   return { ok: true, outcome: r.outcome, status: r.status, send_id: r.sendId, mode: r.gate?.mode ?? null }
 }
 
-/** For a cron route, once one is ruled: one chunk of every broadcast that is sending. Not wired to any cron. */
+/**
+ * The cron tick (src/app/api/cron/broadcasts): one chunk of every broadcast that is sending, within one shared time
+ * budget. It never releases a batch and never starts a broadcast: it only works rows a staff member already released,
+ * and deferred rows whose retry time has come. A paused broadcast, a dry run and a draft are not touched. The
+ * complaint check runs after each chunk, as it does for the staff route.
+ */
 export async function processAllSending(deps: RunDeps): Promise<Record<string, Outcome>> {
   const out: Record<string, Outcome> = {}
-  for (const id of await deps.store.listBroadcastIds('sending')) out[id] = await processChunk(deps, id)
+  const startedAt = deps.now().getTime()
+  for (const id of await deps.store.listBroadcastIds('sending')) {
+    if (!budgetLeft(deps, startedAt)) { out[id] = { ok: false, problem: 'time_budget' }; continue }
+    out[id] = await processChunk(deps, id, { startedAt, requirePhase: 'send' })
+  }
   return out
 }
