@@ -18,7 +18,14 @@
 //   C_ATTENDED    attended is joins summed (rejoins add up) at 10 minutes or more, 10 exactly included
 //   C_STAYED      stayed_to_end is any join with no leave_time or a leave_time at or after drawing_time (a late joiner too)
 //   K_MAPPING     Klaviyo headers match ignoring case, spaces and underscores; quoted commas, CR LF and a BOM parse;
-//                 unknown headers and missing expected ones are reported; no usable email skips the row
+//                 unknown headers and missing expected ones are reported; no usable email skips the row; the REAL
+//                 export (Klaviyo's standard columns ignored quietly, cyy_ columns missing, True and False, no email
+//                 consent column, a millisecond UTC timestamp kept as that instant, Phone Number used only when
+//                 cyy_mobile_phone is absent) reads correctly
+//   K_TEST_PROFILE  a row whose cyy_utm_source is test (trimmed, any case) is skipped as test_profile, writes nothing
+//   K_SHOWN_TEXT  each grant is recorded with the page as its source and the exact words of the box ticked as
+//                 text_shown (email box for email, SMS box for SMS); the evidence holds list, custom_source, page,
+//                 line, box and the under-button line with the privacy link
 //   K_HOOK_UTM    hookFromUtm reads H0 to H6 or W1 from cyy_utm_content; W1 gives hook:W1 and warm:W1
 //   K_NO_ENROLL   no import (Klaviyo, Zoom registrants, Zoom attendance) calls enroll, send or entry-event code (source
 //                 scan and recorded writes); each writes only its tables and RPCs; the Zoom imports never record consent;
@@ -51,13 +58,15 @@
 //   hook-from-utm              W1 no longer adds warm:W1                                      {K_HOOK_UTM}
 //   import-never-enrolls       a route listening on a written tag no longer blocks the write  {K_NO_ENROLL}
 //   giveaway-eligible          eligible is attended OR stayed_to_end                          {K_GIVEAWAY}
+//   test-profile-skipped       a test profile is imported like any other row                  {K_TEST_PROFILE}
+//   consent-shown-text         the SMS grant is recorded with the email box's text            {K_SHOWN_TEXT}
 //   env-guard                  production writes without the typed word                       {Z_ENV}
 //   zoom-direct-plan           a registrant id already on the row is overwritten              {Z_DIRECT}
 //   one-lead-per-contact       a lead row is written even when the contact has one            {Z_ONE_LEAD}
 //   participant-match          a name held by several registered contacts still matches       {Z_MATCH}
 //   report-end-not-now         open joins close at the time of the import                     {Z_REPORT_END}
 //   attended-upgrade-only-forward  a shorter later report lowers the stored minutes           {Z_UPGRADE}
-// TAMPER=1 reddens the sum (16).
+// TAMPER=1 reddens the sum (18).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -67,7 +76,7 @@ const FILES = [CT, KI, LS, ZI, 'lib/pipelines/positions.ts', 'lib/contacts/same-
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
   'first-touch': [[KI, 'const first = f.hasAttribution ? [] : firstTouchTags(', 'const first = firstTouchTags(']],
-  'consent-never-downgraded': [[KI, "    else if (revoked(f.emailMarketing)) skipped.push('email:opted_out')\n", '']],
+  'consent-never-downgraded': [[KI, "    else if (revoked(f.emailMarketing) || revoked(f.emailService)) skipped.push('email:opted_out')\n", '']],
   'hook-from-ad-name': [[CT, 'const AD_NAME_HOOK = /^NP_Live_(H[0-6]|W1)(?:_|$)/i', 'const AD_NAME_HOOK = /^NP_Live_(H[0-6])(?:_|$)/i']],
   'attended-threshold': [[CT, 'attended: minutes >= ATTENDED_MIN_MINUTES', 'attended: minutes > ATTENDED_MIN_MINUTES']],
   'stayed-to-end': [[CT, '    if (!r.leave_time || b >= draw) stayed = true', '    if (a <= draw && b >= draw) stayed = true']],
@@ -76,6 +85,8 @@ const TAMPERS = {
   'import-never-enrolls': [[KI, '  const keys = new Set([...tagsWritten.map((t) => `tag:${slugPart(t)}`), ...cyyStageIds.map((id) => `stage:${id}`)])',
     '  const keys = new Set([...cyyStageIds.map((id) => `stage:${id}`)])']],
   'giveaway-eligible': [[CT, '  return a.attended && a.stayed_to_end', '  return a.attended || a.stayed_to_end']],
+  'test-profile-skipped': [[KI, "    if (String(cell(r, 'cyy_utm_source') ?? '').trim().toLowerCase() === TEST_UTM_SOURCE) { out.skipped.push({ line, reason: 'test_profile' }); continue }\n", '']],
+  'consent-shown-text': [[KI, 'p_text_shown: sms ? CYY_SMS_CONSENT_TEXT : CYY_EMAIL_CONSENT_TEXT', 'p_text_shown: CYY_EMAIL_CONSENT_TEXT']],
   'env-guard': [[CT, "if (project.kind === 'production') return typed === PRODUCTION_WORD ? { ok: true } : { ok: false, reason: 'production_needs_word' }",
     "if (project.kind === 'production') return { ok: true }"]],
   'zoom-direct-plan': [[ZI, 'if (!f.attribution.zoom_registrant_id && r.id) x.zoom_registrant_id = r.id', 'if (r.id) x.zoom_registrant_id = r.id']],
@@ -89,6 +100,7 @@ const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
   'hook-from-ad-name': ['C_HOOK_AD'], 'attended-threshold': ['C_ATTENDED'], 'stayed-to-end': ['C_STAYED'],
   'klaviyo-row-mapping': ['K_MAPPING'], 'hook-from-utm': ['K_HOOK_UTM'], 'import-never-enrolls': ['K_NO_ENROLL'], 'giveaway-eligible': ['K_GIVEAWAY'],
+  'test-profile-skipped': ['K_TEST_PROFILE'], 'consent-shown-text': ['K_SHOWN_TEXT'],
   'env-guard': ['Z_ENV'], 'zoom-direct-plan': ['Z_DIRECT'], 'one-lead-per-contact': ['Z_ONE_LEAD'], 'participant-match': ['Z_MATCH'],
   'report-end-not-now': ['Z_REPORT_END'], 'attended-upgrade-only-forward': ['Z_UPGRADE'],
 }
@@ -232,13 +244,64 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     const r = K.readRows(csv)
     const a = r.rows[0] && r.rows[0].row, b = r.rows[1] && r.rows[1].row
     const none = K.readRows('Name,Phone\nx,1\n')
-    check('K_MAPPING', r.rows.length === 2 && a.email === 'jane@example.com' && a.last_name === 'Doe, Jr' && a.cyy_q1_slug === 'trusting_my_own_decisions'
+    // the REAL export's columns (Klaviyo export screen, Dec 3 2026): standard columns, then only the cyy_ properties present
+    const std = ['Organization', 'Locale', 'Title', 'Phone Number', 'WhatsApp BSUID', 'WhatsApp Username', 'WhatsApp Display Name', 'WhatsApp Country Code',
+      'Address', 'Address 2', 'City', 'State / Region', 'Country', 'Zip Code', 'Latitude', 'Longitude']
+    const cyy = ['cyy_q1', 'cyy_q1_slug', 'cyy_q2', 'cyy_q2_slug', 'cyy_registered_at', 'cyy_signup_page', 'cyy_sms_reminders_opt_in', 'cyy_utm_campaign', 'cyy_utm_source']
+    const line = (e, id, fn, ln, phone, q, sms) => [e, id, fn, ln, ...std.map((h) => (h === 'Phone Number' ? phone : '')),
+      ...q, '2026-12-02T15:33:55.942Z', 'https://chooseyouryear.neuroprogeny.com/', sms, 'cyy_dec15', 'facebook'].join(',')
+    const real = K.readRows([['Email', 'Klaviyo ID', 'First Name', 'Last Name', ...std, ...cyy].join(','),
+      line('ann@example.com', '01KX1', 'Ann', 'Lee', '', ['Focus and follow-through', 'focus_and_follow_through', 'Ready now', 'ready_now'], 'True'),
+      line('bob@example.com', '01KX2', 'Bob', 'Ng', '+1 828 555 0142', ['', '', '', ''], 'False')].join('\n') + '\n')
+    const ra = real.rows[0], rb = real.rows[1]
+    const rp = ra && K.planRow(ra, ORG, facts({ consent: { ...noConsent, phoneMatches: false } }), NOW)  // no phone: planImport finds no match
+    const realOk = real.rows.length === 2 && real.headers.unrecognised.length === 0 && real.headers.ignored.length === 15 && !real.hasEmailStateColumn
+      && ['cyy_mobile_phone', 'cyy_utm_medium', 'cyy_utm_content', 'cyy_utm_term', 'cyy_referrer'].every((f) => real.headers.missingExpected.includes(f))
+      && real.headers.missingRequired.length === 0 && ra.row.cyy_sms_reminders_opt_in === true && rb.row.cyy_sms_reminders_opt_in === false
+      && ra.row.email_state === null && ra.row.profile_id === '01KX1' && ra.phone === null && rb.phone === '+18285550142'
+      && K.isoOrNull(ra.row.cyy_registered_at) === '2026-12-02T15:33:55.942Z' && rp.attribution.first_touch_at === '2026-12-02T15:33:55.942Z'
+      && rp.leadEvent.at === '2026-12-02T15:33:55.942Z' && rp.hook === 'organic' && rp.attribution.q1 === 'focus-and-follow-through'
+      && eq(rp.consent.map((g) => g.channel), ['email']) && K.parseBool('True') === true && K.parseBool('False') === false
+    check('K_MAPPING', realOk && r.rows.length === 2 && a.email === 'jane@example.com' && a.last_name === 'Doe, Jr' && a.cyy_q1_slug === 'trusting_my_own_decisions'
       && a.cyy_q2_slug === 'ready_now' && r.rows[0].phone === '+18285550199' && a.cyy_sms_reminders_opt_in === true && a.profile_id === '01ABC'
       && a.email_state === 'subscribed' && b.cyy_sms_reminders_opt_in === false && b.email_state === 'never_subscribed'
       && eq(r.skipped, [{ line: 3, reason: 'no_email' }]) && eq(r.headers.unrecognised, ['Favorite Color'])
       && r.headers.missingExpected.includes('cyy_utm_source') && !r.headers.missingExpected.includes('cyy_q1_slug') && r.hasEmailStateColumn
       && eq(none.headers.missingRequired, ['email']) && none.rows.length === 0,
-    { rows: r.rows.length, unrecognised: r.headers.unrecognised, missing: r.headers.missingExpected, skipped: r.skipped })
+    { realOk, rows: r.rows.length, unrecognised: r.headers.unrecognised, missing: r.headers.missingExpected, skipped: r.skipped,
+      real: { rows: real.rows.length, unrecognised: real.headers.unrecognised, ignored: real.headers.ignored.length } })
+  }
+
+  // ── K_TEST_PROFILE ──
+  {
+    const csv = 'Email,cyy_utm_source\nt1@example.com,test\nt2@example.com, TEST \nt3@example.com,Test\nr1@example.com,testing\nr2@example.com,facebook\nr3@example.com,\n'
+    const r = K.readRows(csv)
+    const sum = K.summarise(r, r.rows.map((p) => K.planRow(p, ORG, facts(), NOW)))
+    check('K_TEST_PROFILE', eq(r.rows.map((x) => x.row.email), ['r1@example.com', 'r2@example.com', 'r3@example.com'])
+      && eq(r.skipped, [{ line: 2, reason: 'test_profile' }, { line: 3, reason: 'test_profile' }, { line: 4, reason: 'test_profile' }])
+      && sum.skipped.test_profile === 3 && sum.newContacts === 3 && sum.rowsRead === 6,
+    { rows: r.rows.map((x) => x.line), skipped: r.skipped })
+  }
+
+  // ── K_SHOWN_TEXT ──
+  {
+    const EMAIL = 'Email me my join link, reminders and the replay.'
+    const SMS = 'Text me reminders about this session. Message and data rates may apply. Reply STOP to opt out.'
+    const row = { email: 'n@example.com', email_state: null, cyy_sms_reminders_opt_in: true, cyy_registered_at: '2026-12-02T15:33:55.942Z' }
+    const e = K.consentArgs({ channel: 'email', kind: C.EMAIL_CONSENT_KIND }, 'X', 7, row, null)
+    const sm = K.consentArgs({ channel: 'sms', kind: C.SMS_CONSENT_KIND }, 'X', 7, row, null)
+    const ev = e.p_evidence
+    const args = e.p_source === 'page:chooseyouryear.neuroprogeny.com' && e.p_text_shown === EMAIL && sm.p_text_shown === SMS && sm.p_source === e.p_source
+      && e.p_kind === 'marketing' && sm.p_kind === 'service' && ev.list_id === 'Ry8nWX' && ev.custom_source === 'Choose Your Year landing page'
+      && ev.page_url === 'https://chooseyouryear.neuroprogeny.com' && ev.line === 7 && ev.box === 'email_consent' && sm.p_evidence.box === 'sms_consent'
+      && ev.under_button === 'Free. We never sell your information.' && ev.privacy_url === 'https://neuroprogeny.com/privacy-policy'
+    // a recorded run: every record_consent call carries the page source and the text of its own channel's box
+    const db = H.stubDb({})
+    const p1 = K.planRow(parsed(row, 2, '+18285550123'), ORG, facts(), NOW)
+    await K.writeImport(db, ORG, { problem: null, blockedBy: [], registeredStageId: 'S-REG', read: { rows: [parsed(row, 2, '+18285550123')] }, plans: [p1] }, null)
+    const calls = db.calls.filter((c) => c.rpc === 'record_consent').map((c) => c.args)
+    const recorded = calls.length === 2 && calls.every((a) => a.p_source === 'page:chooseyouryear.neuroprogeny.com' && a.p_text_shown === (a.p_channel === 'sms' ? SMS : EMAIL))
+    check('K_SHOWN_TEXT', args && recorded, { args, recorded: calls.map((a) => `${a.p_channel}:${a.p_kind}:${String(a.p_text_shown).slice(0, 12)}`) })
   }
 
   // ── K_HOOK_UTM ──
