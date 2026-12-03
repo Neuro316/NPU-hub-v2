@@ -1,0 +1,239 @@
+'use client'
+
+// Ads dashboard v1 (superadmin only), URL /analytics/ads. Choose Your Year, Dec 15 2026. Reads /api/analytics/ads:
+// Meta spend by hook (H0 to H6, W1) with Meta-reported leads, the earlier and other campaigns, the import status and
+// email health per send. Hub leads, booked calls and speed to first call arrive in a later round.
+import { useCallback, useEffect, useState } from 'react'
+import { Megaphone, Loader2, RefreshCw, AlertTriangle } from 'lucide-react'
+import { SettingsPanel, type CampaignSpend } from './settings-panel'
+import type { HubAds } from '@/lib/ads/roi'
+
+interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null }
+interface Send {
+  name: string; kind: string; source_id: string | null; step_id: string | null; first_sent_at: string; last_sent_at: string
+  sent: number; delivered: number; open_rate: number | null; click_rate: number | null; complaints: number; complaint_rate: number | null
+  unsubscribed_approx: number; unsubscribe_rate_approx: number | null; alert: boolean
+}
+interface Run { started_at: string; finished_at: string | null; ok: boolean | null; rows_touched: number | null; error: string | null; detail: any }
+interface Data {
+  orgId: string; range: number; since: string; until: string; settings: HubAds
+  hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
+  campaigns: CampaignSpend[]
+  status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
+  email: Send[]; truncated: boolean
+}
+
+const ERROR = '#dc2626'
+const DASH = '-'
+const usd = (v: number | null | undefined) => (v == null ? DASH : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+const int = (v: number | null | undefined) => (v == null ? DASH : Math.round(v).toLocaleString('en-US'))
+const pct = (v: number | null | undefined, d = 2) => (v == null ? DASH : `${(v * 100).toFixed(d)}%`)
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : DASH)
+const day = (d: string | null) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : DASH)
+
+function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <div className="bg-white border border-gray-100 rounded-xl p-4">
+      <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider">{label}</p>
+      <p className="text-xl font-bold text-np-dark mt-1">{value}</p>
+      {sub && <p className="text-[10px] text-gray-400 mt-1">{sub}</p>}
+    </div>
+  )
+}
+
+const TH = 'text-[10px] text-gray-500 font-medium uppercase tracking-wider text-right px-2 py-2 whitespace-nowrap'
+const TD = 'text-xs text-np-dark text-right px-2 py-1.5 whitespace-nowrap'
+
+function SpendCells({ l }: { l: Line }) {
+  return (
+    <>
+      <td className={TD}>{usd(l.spend)}</td>
+      <td className={TD}>{int(l.impressions)}</td>
+      <td className={TD}>{pct(l.link_ctr)}</td>
+      <td className={TD}>{usd(l.cpm)}</td>
+      <td className={TD}>{int(l.leads_reported)}</td>
+      <td className={TD}>{usd(l.cost_per_lead)}</td>
+    </>
+  )
+}
+function SpendHead({ first }: { first: string }) {
+  return (
+    <tr className="border-b border-gray-100">
+      <th className={`${TH} text-left`}>{first}</th>
+      <th className={TH}>Spend</th><th className={TH}>Impressions</th><th className={TH}>Link CTR</th><th className={TH}>CPM</th>
+      <th className={TH}>Meta-reported leads</th><th className={TH}>Cost per lead (Meta-reported)</th>
+    </tr>
+  )
+}
+
+function StatusLine({ d }: { d: Data }) {
+  const s = d.status, run = s.lastRun, det = run?.detail ?? {}
+  return (
+    <div className="text-[11px] text-gray-500 space-y-0.5">
+      <p>
+        Last import {when(s.lastImportedAt)}. Spend on file from {day(s.oldestDate)} to {day(s.newestDate)}.{' '}
+        {s.backfillComplete
+          ? 'The 90-day backfill is complete.'
+          : `The 90-day backfill is not complete yet${s.backfillReached ? ` (imported back to ${day(s.backfillReached)})` : ''}: run the import again to continue it.`}
+      </p>
+      {run && run.ok === false && <p style={{ color: ERROR }}>The last import failed: {run.error ?? 'no reason recorded'}.</p>}
+      {det.meta_error && <p style={{ color: ERROR }}>Meta refused the last import (code {det.meta_error.code ?? det.meta_error.http ?? 'unknown'}, {det.meta_error.type ?? 'no type'}): {det.meta_error.message}</p>}
+      {det.skipped && <p style={{ color: ERROR }}>The last import was skipped: {det.skipped}.</p>}
+      {run && run.ok && det.stopped_early && <p>The last run stopped at its time limit; the next run continues.</p>}
+    </div>
+  )
+}
+
+export default function AdsDashboardPage() {
+  const [range, setRange] = useState<7 | 30 | 90>(30)
+  const [data, setData] = useState<Data | null>(null)
+  const [allowed, setAllowed] = useState<boolean | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [reload, setReload] = useState(0)
+  const [importDays, setImportDays] = useState<'7' | '30' | '90' | 'plan'>('7')
+  const [running, setRunning] = useState(false)
+  const [runMsg, setRunMsg] = useState<string | null>(null)
+
+  useEffect(() => {
+    let live = true
+    setErr(null)
+    fetch(`/api/analytics/ads?range=${range}`, { cache: 'no-store' }).then(async (r) => {
+      if (!live) return
+      if (r.status === 403) { setAllowed(false); return }
+      const d = await r.json().catch(() => ({}))
+      setAllowed(true)
+      if (r.ok) setData(d); else setErr(d.error || 'The Ads dashboard could not be loaded.')
+    }).catch(() => live && setErr('The Ads dashboard could not be loaded.'))
+    return () => { live = false }
+  }, [range, reload])
+
+  const runImport = useCallback(async () => {
+    setRunning(true); setRunMsg(null)
+    try {
+      const body = importDays === 'plan' ? { action: 'import' } : { action: 'import', days: Number(importDays) }
+      const r = await fetch('/api/analytics/ads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) setRunMsg(d.error || 'The import failed.')
+      else if (d.skipped) setRunMsg(`Skipped: ${d.skipped}.`)
+      else if (d.meta_error) setRunMsg(`Meta refused the import: ${d.meta_error.message}`)
+      else setRunMsg(`Imported ${int(d.rows)} rows covering ${int(d.days)} days.`)
+    } catch {
+      setRunMsg('The import failed.')
+    } finally {
+      setRunning(false); setReload((n) => n + 1)
+    }
+  }, [importDays])
+
+  if (allowed === false) return <div className="p-6 text-sm text-gray-500">The Ads dashboard is for superadmins.</div>
+
+  const alerts = data?.email.filter((s) => s.alert) ?? []
+  return (
+    <div className="space-y-4">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="space-y-1">
+          <h1 className="text-lg font-bold text-np-dark flex items-center gap-2"><Megaphone size={18} /> Ads</h1>
+          {data && <StatusLine d={data} />}
+        </div>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {([7, 30, 90] as const).map((r) => (
+            <button key={r} onClick={() => setRange(r)} className={`px-2.5 py-1 text-[11px] rounded-lg border ${range === r ? 'bg-np-blue text-white border-np-blue' : 'border-gray-200 text-gray-600 hover:bg-gray-50'}`}>{r} days</button>
+          ))}
+          <select value={importDays} onChange={(e) => setImportDays(e.target.value as any)} className="px-2 py-1 text-[11px] border border-gray-200 rounded-lg" aria-label="Days to import">
+            <option value="7">Import 7 days</option>
+            <option value="30">Import 30 days</option>
+            <option value="90">Import 90 days</option>
+            <option value="plan">Continue backfill</option>
+          </select>
+          <button onClick={runImport} disabled={running} className="px-2.5 py-1 text-[11px] rounded-lg bg-np-blue text-white inline-flex items-center gap-1 disabled:opacity-50">
+            {running ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />} Run import now
+          </button>
+        </div>
+      </div>
+      {runMsg && <p className="text-[11px] text-gray-600">{runMsg}</p>}
+
+      {alerts.length > 0 && (
+        <div className="rounded-xl p-3 text-xs flex items-start gap-2 border" style={{ color: ERROR, borderColor: ERROR }}>
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <span>Complaint rate above {pct(data!.settings.complaint_alert_rate, 1)} on: {alerts.map((a) => a.name).join(', ')}.</span>
+        </div>
+      )}
+      {err && <p className="text-xs" style={{ color: ERROR }}>{err}</p>}
+      {allowed === null && !err && <p className="text-xs text-gray-400">Loading...</p>}
+
+      {data && (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <Tile label="Spend" value={usd(data.totals.spend)} sub={`Hook ads, ${day(data.since)} to ${day(data.until)}`} />
+            <Tile label="Meta-reported leads" value={int(data.totals.leads_reported)} />
+            <Tile label="Cost per lead (Meta-reported)" value={usd(data.totals.cost_per_lead)} />
+            <Tile label="Link CTR" value={pct(data.totals.link_ctr)} />
+          </div>
+          <p className="text-[11px] text-gray-500">Cost per booked call and speed to first call appear here once the Klaviyo list and Zoom attendance are imported after Dec 15.</p>
+
+          <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
+            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">By hook</p>
+            <table className="w-full">
+              <thead><SpendHead first="Hook" /></thead>
+              <tbody>
+                {data.hooks.map((h) => (
+                  <tr key={h.row} className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>{h.row}</td><SpendCells l={h} /></tr>
+                ))}
+                <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><SpendCells l={data.totals} /></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
+            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">Earlier and other campaigns</p>
+            {data.baseline.length === 0 ? <p className="text-xs text-gray-400">No other campaign spend in this range.</p> : (
+              <table className="w-full">
+                <thead><SpendHead first="Campaign" /></thead>
+                <tbody>
+                  {data.baseline.map((b) => (
+                    <tr key={b.campaign_name} className="border-b border-gray-50"><td className={`${TD} text-left`}>{b.campaign_name}</td><SpendCells l={b} /></tr>
+                  ))}
+                  <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total (not in the hook total)</td><SpendCells l={data.baselineTotal} /></tr>
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
+            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">Email health (Hub sends)</p>
+            {data.email.length === 0 ? <p className="text-xs text-gray-400">No live email sends in this range.</p> : (
+              <table className="w-full">
+                <thead>
+                  <tr className="border-b border-gray-100">
+                    <th className={`${TH} text-left`}>Send</th><th className={TH}>Last sent</th><th className={TH}>Sent</th><th className={TH}>Delivered</th>
+                    <th className={TH}>Open rate</th><th className={TH}>Click rate</th><th className={TH}>Unsubscribed (approx.)</th>
+                    <th className={TH}>Complaints</th><th className={TH}>Complaint rate</th><th className={TH}></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.email.map((s) => (
+                    <tr key={`${s.kind}|${s.source_id}|${s.step_id}`} className="border-b border-gray-50" style={s.alert ? { color: ERROR } : undefined}>
+                      <td className={`${TD} text-left`} style={s.alert ? { color: ERROR } : undefined}>{s.name}{s.step_id ? <span className="text-gray-400"> (step {s.step_id.slice(0, 8)})</span> : null}</td>
+                      <td className={TD}>{when(s.last_sent_at)}</td>
+                      <td className={TD}>{int(s.sent)}</td>
+                      <td className={TD}>{int(s.delivered)}</td>
+                      <td className={TD}>{pct(s.open_rate, 1)}</td>
+                      <td className={TD}>{pct(s.click_rate, 1)}</td>
+                      <td className={TD}>{int(s.unsubscribed_approx)} ({pct(s.unsubscribe_rate_approx, 1)})</td>
+                      <td className={TD}>{int(s.complaints)}</td>
+                      <td className={TD} style={s.alert ? { color: ERROR } : undefined}>{pct(s.complaint_rate, 2)}</td>
+                      <td className={TD}>{s.alert ? <span className="font-bold" style={{ color: ERROR }}>Alert</span> : null}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <p className="text-[10px] text-gray-400 mt-2">Unsubscribes are not stamped on a send, so a contact counts against the last send before they unsubscribed. Choose Your Year emails go from Klaviyo and are not here.</p>
+          </div>
+          {data.truncated && <p className="text-[10px] text-gray-400">Some rows were left out of this view because the range is very large.</p>}
+
+          <SettingsPanel orgId={data.orgId} settings={data.settings} campaigns={data.campaigns} onSaved={() => setReload((n) => n + 1)} />
+        </>
+      )}
+    </div>
+  )
+}
