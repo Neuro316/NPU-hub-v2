@@ -94,7 +94,7 @@ report(mc.code === 0, `metrics-check${mc.code ? `\n${mc.out.split('\n').filter((
 
 const g = run(process.execPath, ['scripts/guards/run-guards.cjs'])
 report(g.code === 0, `guards${g.code ? `\n${g.out.split('\n').filter((l) => /FAIL|NEW|RED/.test(l)).join('\n')}` : ''}`)
-for (const t of ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7']) {
+for (const t of ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7', 'G8']) {
   const r = run(process.execPath, ['scripts/guards/run-guards.cjs'], { TAMPER: t })
   report(r.code === 3, `guards TAMPER=${t} must exit 3 (got ${r.code})`)
 }
