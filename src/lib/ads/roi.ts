@@ -1,10 +1,15 @@
 // src/lib/ads/roi.ts
-// Ads dashboard row logic and settings (Choose Your Year, Dec 15 2026). Pure functions, no I/O, no imports, so the
-// harness (scripts/ads/analytics-tamper.cjs) tests them directly.
+// Ads dashboard row logic and settings (Choose Your Year, Dec 15 2026). Pure functions, no I/O, so the harness
+// (scripts/ads/analytics-tamper.cjs) tests them directly. The one import is the pure same-person rule (groupPeople).
 //
 // Rows: H0 to H6 and W1 are the hook rows. A spend row whose ad name has no hook is "baseline" (earlier and other
 // campaigns, shown by campaign_name, never added into the hook totals). A contact with no ad, or an ad name with no
-// hook, is "organic" (Hub leads, file 003). q1, q2 and qualifiers are never read here.
+// hook, is "organic".
+//
+// PRIVACY: the webinar scorecard (end of this file) reads the q2 tags (q2:ready-now, q2:in-the-next-few-months) only
+// to count qualified leads inside the Hub. q1, q2, qualifiers and the q tags are never sent anywhere from this file
+// or from /api/analytics/ads: no Meta call, no audience, no export.
+import { groupPeople } from '@/lib/contacts/same-person'
 
 export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const
 export type HookRow = (typeof HOOK_ROWS)[number]
@@ -195,5 +200,154 @@ export function spendTables(rows: readonly SpendLike[], includeList: readonly st
     totals: line(tot),
     baseline: Array.from(base.entries()).map(([campaign_name, s]) => ({ campaign_name, ...line(s) })).sort((a, b) => b.spend - a.spend),
     baselineTotal: line(baseTot),
+  }
+}
+
+// ── webinar scorecard ─────────────────────────────────────────────────────────────────────────────────────────────
+// One row per webinar (Cameron's scorecard, Operating System doc item 6; rulings in hub-analytics-chat-inbox 005).
+// A later webinar is one more WEBINARS entry.
+
+export interface Webinar {
+  key: string
+  label: string
+  /** pipelines.legacy_key of the webinar's pipeline (hub_255) */
+  pipelineKey: string
+  /** org_settings key holding start_at */
+  settingsKey: string
+  showRateTarget: number
+}
+export const WEBINARS: readonly Webinar[] = [
+  { key: 'cyy_dec15', label: 'Choose Your Year, Dec 15', pipelineKey: 'pipeline-cyy-dec15', settingsKey: 'hub_cyy', showRateTarget: 0.4 },
+]
+
+/** contact_attribution.source values that make a registrant. university and participant_import never do. */
+export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']
+/** Qualified leads (PROPOSED, waits on Cameron): attended AND one of these q2 tags (contract v2 section 8 slugs). */
+export const QUALIFIED_TAGS: readonly string[] = ['q2:ready-now', 'q2:in-the-next-few-months']
+/** The ad_events the scorecard reads. */
+export const SCORE_EVENTS = ['attended', 'booked', 'held', 'enrolled'] as const
+const DAY_MS = 86_400_000
+
+export interface ScoreContact { id: string; email?: string | null; phone?: string | null; custom_fields?: unknown; tags?: string[] | null }
+export interface ScoreAttribution {
+  contact_id: string; source: string; first_touch_at: string
+  ad_name?: string | null; adset_name?: string | null; utm_content?: string | null
+}
+export interface ScoreEvent { contact_id: string; event: string; at: string }
+export interface DatedSpend extends SpendLike { date: string }
+
+export const inWebinarRow = (source: string | null | undefined): boolean => ROW_SOURCES.includes(String(source ?? ''))
+
+/** An event counts when it is at or before first touch plus the window (hub_ads.attribution_window_days). The boundary instant counts. */
+export function inWindow(at: string, firstTouch: string, days: number): boolean {
+  return Date.parse(at) <= Date.parse(firstTouch) + days * DAY_MS
+}
+
+/** PROPOSED (waits on Cameron): attended AND answered Ready now or In the next few months. */
+export function isQualified(attended: boolean, tags: readonly string[]): boolean {
+  return attended && tags.some((t) => QUALIFIED_TAGS.includes(String(t).trim().toLowerCase()))
+}
+
+/** Buyers over calls held. With no held call it is 'n/a' (not a dash, not 0%). */
+export function closeRate(buyers: number, held: number): number | 'n/a' {
+  if (!(held > 0)) return 'n/a'
+  return buyers / held
+}
+
+/** A person's hook row: rowOf on their ad_name when present, otherwise utm_content, with adset_name; no hook is organic. */
+export function personHook(a: Pick<ScoreAttribution, 'ad_name' | 'adset_name' | 'utm_content'>): HookRow | 'organic' {
+  const name = a.ad_name && a.ad_name.trim() ? a.ad_name : a.utm_content
+  const row = rowOf(name, a.adset_name, 'contact')
+  return row === 'baseline' ? 'organic' : row
+}
+
+export interface WebinarSpend { total: number; byHook: Record<HookRow, number> }
+
+/**
+ * Webinar spend: rows that pass the include list, whose rowOf is H0 to H6 or W1, dated on or before lastDate (the
+ * New York date of the webinar's start_at). Baseline-named rows are never in it. Independent of the page's range.
+ */
+export function webinarSpend(rows: readonly DatedSpend[], include: readonly string[], lastDate: string): WebinarSpend {
+  const byHook = Object.fromEntries(HOOK_ROWS.map((h) => [h, 0])) as Record<HookRow, number>
+  let total = 0
+  for (const r of rows) {
+    const row = rowOf(r.ad_name, r.adset_name, 'spend')
+    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue
+    total += n0(r.spend)
+    if (row in byHook) byHook[row as HookRow] += n0(r.spend)
+  }
+  const cents = (x: number) => Math.round(x * 100) / 100
+  return { total: cents(total), byHook: Object.fromEntries(HOOK_ROWS.map((h) => [h, cents(byHook[h])])) as Record<HookRow, number> }
+}
+
+export interface ScoreCols {
+  registrants: number
+  attendees: number
+  show_rate: number | null
+  qualified: number
+  booked: number
+  held: number
+  close_rate: number | 'n/a'
+  buyers: number
+  /** null for organic, which has no spend */
+  spend: number | null
+  cost_per_booked_call: number | null
+  /** booked, held and buyers that fell outside the window (a person counted inside is not counted here) */
+  outside: { booked: number; held: number; buyers: number }
+}
+
+interface Person { hook: HookRow | 'organic'; attended: boolean; qualified: boolean; inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean> }
+
+function cols(people: readonly Person[], spend: number | null): ScoreCols {
+  const c = (f: (p: Person) => boolean) => people.filter(f).length
+  const registrants = people.length, attendees = c((p) => p.attended), booked = c((p) => p.inside.booked)
+  const held = c((p) => p.inside.held), buyers = c((p) => p.inside.enrolled)
+  return {
+    registrants, attendees, show_rate: ratio(attendees, registrants), qualified: c((p) => p.qualified),
+    booked, held, close_rate: closeRate(buyers, held), buyers,
+    spend, cost_per_booked_call: spend === null ? null : ratio(spend, booked),
+    outside: { booked: c((p) => !p.inside.booked && p.outside.booked), held: c((p) => !p.inside.held && p.outside.held), buyers: c((p) => !p.inside.enrolled && p.outside.enrolled) },
+  }
+}
+
+export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow | 'organic' })[] }
+
+/**
+ * The eight columns for one webinar, and the same per hook (H0 to H6, W1, organic; they add up to the row for every
+ * count). contacts are every contact with a card in the webinar's pipeline; attribution and events are theirs.
+ * A person is in the row when one of their cards has an attribution row from ROW_SOURCES. One person counts once:
+ * cards are grouped with the same-person rule (groupPeople, on these rows only). Their first touch is the earliest
+ * first_touch_at among those attribution rows, their hook comes from that row, their events are all their cards'
+ * events and their tags all their cards' tags.
+ */
+export function scorecard(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
+  windowDays: number, spend: WebinarSpend): Scorecard {
+  const attrOf = new Map(attribution.map((a) => [a.contact_id, a]))
+  const evOf = new Map<string, ScoreEvent[]>()
+  for (const e of events) evOf.set(e.contact_id, [...(evOf.get(e.contact_id) ?? []), e])
+  const groups = groupPeople([...contacts])
+
+  const people: Person[] = []
+  for (const g of groups) {
+    const touches = g.map((c) => attrOf.get(c.id)).filter((a): a is ScoreAttribution => !!a && inWebinarRow(a.source))
+      .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))
+    if (!touches.length) continue
+    const first = touches[0]
+    const evs = g.flatMap((c) => evOf.get(c.id) ?? [])
+    const tags = g.flatMap((c) => c.tags ?? [])
+    const has = (kind: string, inside: boolean) => evs.some((e) => e.event === kind && inWindow(e.at, first.first_touch_at, windowDays) === inside)
+    const attended = evs.some((e) => e.event === 'attended')
+    people.push({
+      hook: personHook(first), attended, qualified: isQualified(attended, tags),
+      inside: { booked: has('booked', true), held: has('held', true), enrolled: has('enrolled', true) },
+      outside: { booked: has('booked', false), held: has('held', false), enrolled: has('enrolled', false) },
+    })
+  }
+
+  const byHook = new Map<HookRow | 'organic', Person[]>([...HOOK_ROWS, 'organic' as const].map((h) => [h, []]))
+  for (const p of people) byHook.get(p.hook)!.push(p)
+  return {
+    row: cols(people, spend.total),
+    hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook]) })),
   }
 }

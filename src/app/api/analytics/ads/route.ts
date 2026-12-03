@@ -3,7 +3,12 @@
 //   GET ?range=7|30|90 (default 30): hub_ads settings, hook rows H0 to H6 and W1 with totals, the baseline by
 //     campaign_name, every campaign of the last 90 days with its spend (before the include filter), the import status
 //     and email health per send. Reads ad_spend_daily, org_settings, job_runs, message_sends, funnel_campaigns and
-//     contacts.email_unsubscribed_at, server side. No Hub lead table is read in this round.
+//     contacts.email_unsubscribed_at, server side.
+//     Plus scorecard: one entry per WEBINARS item (src/lib/ads/roi.ts), the eight columns over the whole webinar,
+//     ignoring range. Reads the webinar's pipeline cards, then only those contacts (id, email, phone, custom_fields,
+//     tags), their contact_attribution and ad_events rows (hub_255), the webinar's settings key and ad_spend_daily up
+//     to its start date. Writes nothing. Never calls hub_contact_facts or loadSamePerson (a whole-org contacts read).
+//     A failed read or a missing pipeline or settings key gives that entry state 'unavailable'; the rest still loads.
 //   POST { action: 'import', days?: 1..90 }: runs the spend import now, recorded in job_runs as ads-spend. Without days
 //     it runs the scheduled plan (last 7 days, then the backfill from where it stopped).
 // The Neuro Progeny org is the only one with an ad account (META_AD_ACCOUNT_ID), so every read is for it.
@@ -13,7 +18,11 @@ import { withStaff, forbidden, bad } from '@/lib/api-guard'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
-import { parseHubAds, spendTables, includeCampaign, ratio, complaintAlert, type SpendLike } from '@/lib/ads/roi'
+import {
+  parseHubAds, spendTables, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, WEBINARS, SCORE_EVENTS,
+  type SpendLike, type HubAds, type Webinar, type Scorecard, type WebinarSpend, type DatedSpend,
+  type ScoreContact, type ScoreAttribution, type ScoreEvent,
+} from '@/lib/ads/roi'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 120
@@ -89,6 +98,67 @@ async function emailHealth(db: SupabaseClient, since: string, rate: number) {
   return { sends, truncated }
 }
 
+const CHUNK = 200
+const chunked = <T,>(xs: T[]) => Array.from({ length: Math.ceil(xs.length / CHUNK) }, (_, i) => xs.slice(i * CHUNK, (i + 1) * CHUNK))
+
+export type ScorecardEntry = {
+  key: string; label: string; show_rate_target: number; start_at: string | null
+} & (
+  | { state: 'unavailable'; reason: string }
+  | ({ state: 'waiting' | 'ready'; webinar_spend: WebinarSpend } & Scorecard)
+)
+
+class Unavailable extends Error {}
+
+/** One webinar's scorecard entry. Never throws: any failure is state 'unavailable' with a short reason. */
+async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promise<ScorecardEntry> {
+  const head = { key: w.key, label: w.label, show_rate_target: w.showRateTarget }
+  let startAt: string | null = null
+  try {
+    const step = async <T,>(what: string, p: PromiseLike<{ data: T | null; error: any }>): Promise<T | null> => {
+      const { data, error } = await p
+      if (error) throw new Unavailable(`The ${what} could not be read.`)
+      return data
+    }
+    const cfg = await step('settings', db.from('org_settings').select('setting_value').eq('org_id', NP_ORG).eq('setting_key', w.settingsKey).maybeSingle())
+    const raw = (cfg as any)?.setting_value?.start_at
+    if (typeof raw !== 'string' || !Number.isFinite(Date.parse(raw))) throw new Unavailable(`${w.settingsKey} or its start_at is missing.`)
+    startAt = raw
+    const lastDate = nyParts(new Date(raw)).date
+
+    const pipe = await step('pipeline', db.from('pipelines').select('id').eq('org_id', NP_ORG).eq('legacy_key', w.pipelineKey).is('archived_at', null).maybeSingle())
+    const pipelineId = (pipe as any)?.id as string | undefined
+    if (!pipelineId) throw new Unavailable(`The pipeline ${w.pipelineKey} is missing.`)
+
+    const read = async <T,>(what: string, page: (a: number, b: number) => PromiseLike<{ data: T[] | null; error: any }>) => {
+      try { return (await readAll<T>(page)).rows } catch { throw new Unavailable(`The ${what} could not be read.`) }
+    }
+    const spendRows = await read<DatedSpend>('spend', (a, b) => db.from('ad_spend_daily')
+      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
+      .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate).order('id').range(a, b))
+    const spend = webinarSpend(spendRows, ads.campaign_name_include, lastDate)
+
+    const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
+      .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
+    const ids = Array.from(new Set(cards.map((c) => c.contact_id)))
+    const contacts: ScoreContact[] = [], attribution: ScoreAttribution[] = [], events: ScoreEvent[] = []
+    for (const ch of chunked(ids)) {
+      const [c, a, e] = await Promise.all([
+        read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
+        read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
+          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content').in('contact_id', ch).order('contact_id').range(x, y)),
+        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at')
+          .in('contact_id', ch).in('event', [...SCORE_EVENTS]).order('id').range(x, y)),
+      ])
+      contacts.push(...c); attribution.push(...a); events.push(...e)
+    }
+    const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend)
+    return { ...head, start_at: startAt, state: card.row.registrants ? 'ready' : 'waiting', webinar_spend: spend, ...card }
+  } catch (e) {
+    return { ...head, start_at: startAt, state: 'unavailable', reason: e instanceof Unavailable ? e.message : 'The scorecard could not be built.' }
+  }
+}
+
 export const GET = withStaff(async (req: NextRequest, ctx) => {
   if (!ctx.isSuperadmin) return forbidden(ONLY)
   const rangeRaw = Number(req.nextUrl.searchParams.get('range') ?? 30)
@@ -102,6 +172,8 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const { data: s, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', NP_ORG).eq('setting_key', 'hub_ads').maybeSingle()
     if (sErr) throw new Error('settings')
     const settings = parseHubAds((s as any)?.setting_value)
+    // the whole webinar, independent of range; runs beside the reads below and never fails the response
+    const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
 
     const spend = await readAll<SpendLike & { date: string }>((a, b) => db.from('ad_spend_daily')
       .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
@@ -126,9 +198,10 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const lastRun = (runs ?? [])[0] ?? null
     const marker = (runs ?? []).find((r: any) => r.ok && typeof r.detail?.backfill_reached === 'string') as any
     const email = await emailHealth(db, since, settings.complaint_alert_rate)
+    const webinars = await scorecardP
 
     return NextResponse.json({
-      orgId: NP_ORG, range, since, until: today, settings,
+      orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
       campaigns,
       status: {

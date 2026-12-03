@@ -21,6 +21,19 @@
 //   A_SETTINGS   parseHubAds replaces a missing or invalid value with its hub_254 default and keeps unknown keys
 //   A_SECRET     a Meta error is recorded with its code and type, and neither the token nor an access_token
 //                parameter reaches the job detail
+//   Webinar scorecard (roi.ts scorecard, hand-written rows, no database):
+//   S_WINDOW     a booked call exactly at first touch plus 30 days counts; one a second later does not and is
+//                returned as outside the window
+//   S_ONCE       two cards of one person (same phone, different email) are one registrant
+//   S_ROWSOURCE  only klaviyo_cyy, zoom_direct, meta_lead_form and live_page make a registrant; participant_import,
+//                university and no attribution do not
+//   S_QUALIFIED  qualified needs attended AND q2:ready-now or q2:in-the-next-few-months: a ready-now registrant who did
+//                not attend is not, nor an attendee tagged q2:just-exploring
+//   S_CLOSERATE  close rate with no held call is n/a; 1 buyer over 2 held is 0.5
+//   S_WEBSPEND   webinar spend leaves out a row dated after the start date and a baseline-named row ("OCT 10/20
+//                webinar 1 - Copy")
+//   S_HOOKSUM    the hook rows plus organic add up to the webinar row for every count (a person with no hook is in
+//                organic)
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -33,11 +46,19 @@
 //   complaint   the alert fires at the rate, not only above it         {A_COMPLAINT}
 //   settings    parseHubAds passes cohort_size through unchecked       {A_SETTINGS}
 //   tokenleak   Meta error text is recorded without scrubbing          {A_SECRET}
-// TAMPER=1 reddens the union (11).
+//   window      the window test drops the boundary instant             {S_WINDOW}
+//   once        same-person grouping is skipped                        {S_ONCE}
+//   rowsource   the source filter lets participant_import and university in  {S_ROWSOURCE}
+//   qualified   qualified is attended OR the tag                       {S_QUALIFIED}
+//   closerate   close rate with no held call is 0                      {S_CLOSERATE}
+//   webspend    webinar spend keeps only the include test              {S_WEBSPEND}
+//   hooksum     a person with no hook is dropped, not put in organic   {S_HOOKSUM}
+// TAMPER=1 reddens the union (18).
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
 // compiled untampered with H.compile and this harness compiles its own two files into it, tampers applied, with
-// the same dead-anchor rule. No network call and no database: fetch and the client are fakes.
+// the same dead-anchor rule. No network call and no database: fetch and the client are fakes. roi.ts imports
+// groupPeople from lib/contacts/same-person, which is in the shared tree (untampered).
 const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -56,11 +77,19 @@ const TAMPERS = {
   complaint: [[ROI, '  return r !== null && delivered > 0 && r > rate\n', '  return r !== null && delivered > 0 && r >= rate\n']],
   settings: [[ROI, '    cohort_size: num(v.cohort_size, HUB_ADS_VALID.cohort_size, d.cohort_size),\n', '    cohort_size: v.cohort_size as number,\n']],
   tokenleak: [[SP, "  if (token) s = s.split(token).join('[token]')\n  return s.replace(/access_token=[^&\\s\"']+/gi, 'access_token=[token]').slice(0, 500)\n", '  return s.slice(0, 500)\n']],
+  window: [[ROI, '  return Date.parse(at) <= Date.parse(firstTouch) + days * DAY_MS\n', '  return Date.parse(at) < Date.parse(firstTouch) + days * DAY_MS\n']],
+  once: [[ROI, '  const groups = groupPeople([...contacts])\n', '  const groups = contacts.map((c) => [c])\n']],
+  rowsource: [[ROI, "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']", "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'participant_import', 'university']"]],
+  qualified: [[ROI, '  return attended && tags.some(', '  return attended || tags.some(']],
+  closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
+  webspend: [[ROI, "    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!includeCampaign(r.campaign_name, include)) continue\n']],
+  hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
 }
 const RED_OF = {
   rowparse: ['A_HOOK'], w1first: ['A_W1'], baseline: ['A_BASELINE'], include: ['A_INCLUDE'], divzero: ['A_RATIO'],
   leadaction: ['A_LEADS'], upsertkey: ['A_UPSERT'], nygate: ['A_NYGATE'], complaint: ['A_COMPLAINT'], settings: ['A_SETTINGS'],
-  tokenleak: ['A_SECRET'],
+  tokenleak: ['A_SECRET'], window: ['S_WINDOW'], once: ['S_ONCE'], rowsource: ['S_ROWSOURCE'], qualified: ['S_QUALIFIED'],
+  closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -235,6 +264,98 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     ['token absent', text.includes('TESTTOKEN0123456789'), false],
     ['no access_token value', /access_token=(?!\[token\])/.test(text), false],
   ])
+
+  // ── webinar scorecard: hand-written rows ──
+  const { scorecard, inWindow, inWebinarRow, isQualified, closeRate, webinarSpend } = roi
+  const NOSPEND = webinarSpend([], [], '2026-12-15')
+  const T0 = '2026-12-01T12:00:00.000Z'
+  // one card per person unless a test says otherwise: its own email, no phone
+  const person = (id, extra = {}) => ({ id, email: `${id}@example.com`, phone: null, tags: [], ...extra })
+  const attr = (contact_id, source = 'klaviyo_cyy', extra = {}) => ({ contact_id, source, first_touch_at: T0, ad_name: null, adset_name: null, utm_content: null, ...extra })
+  const ev = (contact_id, event, at = T0) => ({ contact_id, event, at })
+
+  {
+    const cs = [person('wa'), person('wb')]
+    const r = scorecard(cs, [attr('wa'), attr('wb')], [ev('wa', 'booked', '2026-12-31T12:00:00.000Z'), ev('wb', 'booked', '2026-12-31T12:00:01.000Z')], 30, NOSPEND).row
+    run('S_WINDOW', [
+      ['boundary instant counts', inWindow('2026-12-31T12:00:00.000Z', T0, 30), true],
+      ['a second later does not', inWindow('2026-12-31T12:00:01.000Z', T0, 30), false],
+      ['calls booked', r.booked, 1],
+      ['booked outside the window', r.outside.booked, 1],
+    ])
+  }
+
+  {
+    const cs = [
+      { id: 'o1', email: 'pat@example.com', phone: '+1 (828) 421-5174', tags: [] },
+      { id: 'o2', email: 'pat.work@example.com', phone: '8284215174', tags: [] },
+      person('o3'),
+    ]
+    const r = scorecard(cs, [attr('o1'), attr('o2', 'zoom_direct'), attr('o3')], [], 30, NOSPEND).row
+    run('S_ONCE', [['registrants (two cards of one person, one other)', r.registrants, 2]])
+  }
+
+  {
+    const cs = [person('r1'), person('r2'), person('r3'), person('r4')]
+    const r = scorecard(cs, [attr('r1', 'meta_lead_form'), attr('r2', 'participant_import'), attr('r3', 'university')], [], 30, NOSPEND).row
+    run('S_ROWSOURCE', [
+      ['registrants (meta lead only)', r.registrants, 1],
+      ['participant_import is not a registrant source', inWebinarRow('participant_import'), false],
+      ['university is not a registrant source', inWebinarRow('university'), false],
+      ['live_page is', inWebinarRow('live_page'), true],
+    ])
+  }
+
+  {
+    const cs = [person('q1', { tags: ['q2:ready-now'] }), person('q2', { tags: ['q2:just-exploring'] }), person('q3', { tags: ['q2:in-the-next-few-months'] })]
+    const r = scorecard(cs, [attr('q1'), attr('q2'), attr('q3')], [ev('q2', 'attended'), ev('q3', 'attended')], 30, NOSPEND).row
+    run('S_QUALIFIED', [
+      ['ready now, did not attend', isQualified(false, ['q2:ready-now']), false],
+      ['attended, just exploring', isQualified(true, ['q2:just-exploring']), false],
+      ['attended, in the next few months', isQualified(true, ['q2:in-the-next-few-months']), true],
+      ['qualified leads in the row', r.qualified, 1],
+    ])
+  }
+
+  {
+    const cs = [person('c1'), person('c2'), person('c3')]
+    const none = scorecard(cs, [attr('c1'), attr('c2'), attr('c3')], [ev('c1', 'booked')], 30, NOSPEND).row
+    const some = scorecard(cs, [attr('c1'), attr('c2'), attr('c3')], [ev('c1', 'held'), ev('c2', 'held'), ev('c1', 'enrolled')], 30, NOSPEND).row
+    run('S_CLOSERATE', [
+      ['no held call', closeRate(0, 0), 'n/a'],
+      ['a buyer with no held call', closeRate(1, 0), 'n/a'],
+      ['1 buyer over 2 held', closeRate(1, 2), 0.5],
+      ['row, no held call', none.close_rate, 'n/a'],
+      ['row, 1 buyer over 2 held', some.close_rate, 0.5],
+    ])
+  }
+
+  {
+    const C = 'NP Choose Your Year Dec 15'
+    const sp = (date, ad_name, spend) => ({ date, campaign_name: C, adset_name: 'CYY_warm', ad_name, spend, impressions: 0, link_clicks: 0, leads_reported: 0 })
+    const w = webinarSpend([
+      sp('2026-12-14', 'NP_Live_W1_video', 10), sp('2026-12-15', 'NP_Live_W1_static', 5),
+      sp('2026-12-16', 'NP_Live_W1_video', 7), sp('2026-12-10', 'OCT 10/20 webinar 1 - Copy', 20),
+    ], ['choose your year'], '2026-12-15')
+    run('S_WEBSPEND', [
+      ['total through Dec 15, hook ads only', w.total, 15],
+      ['W1', w.byHook.W1, 15],
+    ])
+  }
+
+  {
+    const cs = [person('h1'), person('h2'), person('h3'), person('h4')]
+    const at = [attr('h1', 'meta_lead_form', { ad_name: 'NP_Live_H3_cold_video' }), attr('h2', 'klaviyo_cyy', { utm_content: 'W1' }), attr('h3'), attr('h4', 'live_page', { utm_content: 'spring' })]
+    const evs = [ev('h3', 'attended'), ev('h3', 'booked'), ev('h3', 'held'), ev('h3', 'enrolled'), ev('h1', 'attended'), ev('h4', 'booked', '2027-03-01T00:00:00.000Z')]
+    const card = scorecard(cs, at, evs, 30, NOSPEND)
+    const sum = (k) => card.hooks.reduce((n, h) => n + h[k], 0)
+    const sumOut = (k) => card.hooks.reduce((n, h) => n + h.outside[k], 0)
+    run('S_HOOKSUM', [
+      ['nine hook rows', card.hooks.length, 9],
+      ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
+      ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
+    ])
+  }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
 })().catch((e) => { console.error(e); process.exit(2) })

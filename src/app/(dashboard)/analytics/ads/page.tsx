@@ -1,11 +1,12 @@
 'use client'
 
-// Ads dashboard v1 (superadmin only), URL /analytics/ads. Choose Your Year, Dec 15 2026. Reads /api/analytics/ads:
-// Meta spend by hook (H0 to H6, W1) with Meta-reported leads, the earlier and other campaigns, the import status and
-// email health per send. Hub leads, booked calls and speed to first call arrive in a later round.
+// Ads dashboard (superadmin only), URL /analytics/ads. Choose Your Year, Dec 15 2026. Reads /api/analytics/ads: the
+// Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H6, W1) with Meta-reported leads,
+// the earlier and other campaigns, the import status and email health per send. Speed to first call comes next.
 import { useCallback, useEffect, useState } from 'react'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
+import { WebinarScorecard, type ScorecardEntry } from './scorecard'
 import type { HubAds } from '@/lib/ads/roi'
 
 interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null }
@@ -16,7 +17,7 @@ interface Send {
 }
 interface Run { started_at: string; finished_at: string | null; ok: boolean | null; rows_touched: number | null; error: string | null; detail: any }
 interface Data {
-  orgId: string; range: number; since: string; until: string; settings: HubAds
+  orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
   campaigns: CampaignSpend[]
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
@@ -162,16 +163,18 @@ export default function AdsDashboardPage() {
 
       {data && (
         <>
+          <WebinarScorecard entries={data.scorecard ?? []} windowDays={data.settings.attribution_window_days} />
+
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <Tile label="Spend" value={usd(data.totals.spend)} sub={`Hook ads, ${day(data.since)} to ${day(data.until)}`} />
             <Tile label="Meta-reported leads" value={int(data.totals.leads_reported)} />
             <Tile label="Cost per lead (Meta-reported)" value={usd(data.totals.cost_per_lead)} />
             <Tile label="Link CTR" value={pct(data.totals.link_ctr)} />
           </div>
-          <p className="text-[11px] text-gray-500">Cost per booked call and speed to first call appear here once the Klaviyo list and Zoom attendance are imported after Dec 15.</p>
+          <p className="text-[11px] text-gray-500">Speed to first call comes next.</p>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
-            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">By hook</p>
+            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">Spend by hook</p>
             <table className="w-full">
               <thead><SpendHead first="Hook" /></thead>
               <tbody>

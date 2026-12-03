@@ -1,6 +1,7 @@
 -- hub_254_ads_spend.rollback.sql
 --
--- ROLLBACK for supabase/migrations/hub_254_ads_spend.sql. PROPOSED 2026-12-01. NOT APPLIED. Runs only on a go, by the
+-- ROLLBACK for supabase/migrations/hub_254_ads_spend.sql. PROPOSED 2026-12-01. NOT APPLIED (hub_254 itself is applied on
+-- nonprod Dec 2 2026 and on production Dec 3 2026). Runs only on a go, by the
 -- coordinator, on the project hub_254 was applied to. One transaction. Safe on nonprod (cpasntagxhxitavivwlb) and
 -- production (htfrfaxlcuyawtlztxxm) unchanged, and safe to run twice.
 --
