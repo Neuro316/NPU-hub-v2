@@ -2,6 +2,7 @@
  "routes": [
   "/",
   "/activity-log",
+  "/ads/import",
   "/advisory",
   "/analytics",
   "/auditor",
