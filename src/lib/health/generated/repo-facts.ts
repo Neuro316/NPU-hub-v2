@@ -71,6 +71,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_250_contact_resolutions',
     'hub_251_priority_feedback_v2',
     'hub_252_drafts_hold_until_approve',
+    'hub_255_ads_ingest',
     'shipit_projects'
   ],
   guards: [
@@ -155,6 +156,7 @@ export const REPO_FACTS: RepoFacts = {
     '248',
     '249',
     '251',
-    '252'
+    '252',
+    '255'
   ]
 }
