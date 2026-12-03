@@ -566,10 +566,9 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     const r = (o) => B.resolveBookingContact({ prior: null, cid: null, matched: null, bookingSync: null, ...o })
     const cases = [r({ prior: 'P', cid: 'C', matched: 'M', bookingSync: 'S' }).contactId === 'P', r({ cid: 'C', matched: 'M', bookingSync: 'S' }).contactId === 'C',
       r({ matched: 'M', bookingSync: 'S' }).contactId === 'M', r({ bookingSync: 'S' }).contactId === 'S', r({}).by === 'new' && r({}).contactId === null]
-    // email first, then phone, through the imports' matchRow
-    const idx = K.buildIndex([{ id: 'EM', email: 'b@x.com', phone: null, tags: [], created_at: '2020-01-01T00:00:00Z' },
-      { id: 'PH', email: 'z@x.com', phone: '+18285550199', tags: [], created_at: '2021-01-01T00:00:00Z' }])
-    const m = [(K.matchRow(idx, 'b@x.com', '+18285550199') || {}).id === 'EM', (K.matchRow(idx, 'q@x.com', '(828) 555-0199') || {}).id === 'PH']
+    // email and phone matching is the imports' matchRow, proved by A_DEDUPE (kept disjoint); here only that a match is used
+    const idx = K.buildIndex([{ id: 'EM', email: 'b@x.com', phone: null, tags: [], created_at: '2020-01-01T00:00:00Z' }])
+    const m = [(K.matchRow(idx, 'b@x.com', null) || {}).id === 'EM']
     const matchedPlan = plan({}, {}), newPlan = plan({}, { contact: null, attribution: null, card: null })
     const create = matchedPlan.create === null && !!newPlan.create && newPlan.create.source === 'import_university_cyy'
     check('B_RESOLVE', cases.every(Boolean) && m.every(Boolean) && create, { cases: cases.map((x) => (x ? 1 : 0)).join(''), m, create })
