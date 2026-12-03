@@ -45,8 +45,28 @@
 //   Z_REPORT_END  open joins close at the report's latest leave_time, never at the time of the import
 //   Z_UPGRADE     a stored attended row only moves forward (minutes never down, stayed_to_end never unset); not attended
 //                 writes nothing; Discovery Booked and later never move back; a same report again writes nothing
+//   E_AUTH        POST /api/intake/events: a missing or wrong Bearer secret, or an unset or short secret, is refused before
+//                 the body is read or anything is written; the right one passes; the middleware opens the exact path only
+//   B_RESOLVE     a booking event lands on the contact an earlier event of the same booking went to, else cid, else email
+//                 then phone, else the contact the booking sync linked; only then is one created; a match never creates
+//   B_MAP         booked writes booked (scheduled_for); rescheduled patches rescheduled_to and a count on the booked row;
+//                 held writes held; no_show tags no_show and marks the booked row; enrolled writes enrolled with value;
+//                 a held or enrolled arriving first infers the booked row; a repeat writes nothing; a Not Now card reopens
+//                 for booked, held and enrolled; Enrolled is final; first touch is never changed (booking_answers only
+//                 where null)
+//   B_SKIP        while an active route listens on the target stage the card stays, the event row carries
+//                 stage_move_skipped with the route key, and the row and tag are still written
+//   T_ELIG        a call task only for a contact with a usable phone, not existing_client, not do_not_call, not
+//                 do_not_contact, not at Discovery Booked or later, without a call task already; no assignee (empty,
+//                 unknown or inactive, case ignored) means no task at all and the one line saying so
+//   T_ORDER       the queue: Q2 readiness (Ready now first), then Q1 = Trusting my own decisions, then newest first touch
+//   T_OUTCOME     the first attempt writes contacted at that time; later attempts only update its metadata (count, last
+//                 outcome, last time), never its time; do not call tags, closes every open call task and revokes SMS
+//                 (both kinds); voicemail and no answer leave the task open; not now never moves a card back from
+//                 Discovery Booked or later; the first outcome takes a Registered card to Contacted
 //   K_RERUN       (no selector) the second run of the same file writes nothing
-//   S_FORWARD     (no selector) a card only moves forward; Enrolled is final
+//   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
+//                 Booked, Discovery Held and Enrolled
 //
 //   dedupe                     the phone fallback is dropped                                 {A_DEDUPE}
 //   first-touch                first-touch tags are added even when attribution exists       {A_FIRST_TOUCH}
@@ -66,13 +86,21 @@
 //   participant-match          a name held by several registered contacts still matches       {Z_MATCH}
 //   report-end-not-now         open joins close at the time of the import                     {Z_REPORT_END}
 //   attended-upgrade-only-forward  a shorter later report lowers the stored minutes           {Z_UPGRADE}
-// TAMPER=1 reddens the sum (18).
+//   events-auth                a missing Authorization header passes                          {E_AUTH}
+//   booking-contact-resolve    an earlier event's contact is ignored (a second contact)       {B_RESOLVE}
+//   booking-event-map          a repeated held writes a second held row                       {B_MAP}
+//   stage-move-skipped-on-route  a listening route no longer keeps the card back             {B_SKIP}
+//   call-task-eligibility      a contact with a call task already gets another                {T_ELIG}
+//   call-queue-order           Q1 = Trusting my own decisions no longer sorts first           {T_ORDER}
+//   call-outcome-effects       every attempt is treated as the first (a new contacted time)   {T_OUTCOME}
+// TAMPER=1 reddens the sum (25).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
 const CT = 'lib/ads/contract.ts', KI = 'lib/ads/klaviyo-import.ts', LS = 'lib/pipelines/live-show.ts', ZI = 'lib/ads/zoom-import.ts'
-const FILES = [CT, KI, LS, ZI, 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
+const BE = 'lib/ads/booking-events.ts', CTK = 'lib/ads/call-tasks.ts'
+const FILES = [CT, KI, LS, ZI, BE, CTK, 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
   'first-touch': [[KI, 'const first = f.hasAttribution ? [] : firstTouchTags(', 'const first = firstTouchTags(']],
@@ -95,6 +123,13 @@ const TAMPERS = {
   'report-end-not-now': [[ZI, 'if (best !== -Infinity) return { end: new Date(best).toISOString(), noLeaveTimes: false }',
     'if (best !== -Infinity) return { end: new Date().toISOString(), noLeaveTimes: false }']],
   'attended-upgrade-only-forward': [[ZI, 'const effMinutes = f.stored && Number.isFinite(storedMin) ? Math.max(storedMin, minutes) : minutes', 'const effMinutes = minutes']],
+  'events-auth': [[BE, '  if (!auth) return false\n', '  if (!auth) return true\n']],
+  'booking-contact-resolve': [[BE, "  if (f.prior) return { contactId: f.prior, by: 'prior_event' }\n", '']],
+  'booking-event-map': [[BE, "  if (ev.kind === 'held' && !f.has.held) inserts.push(row('held', {}))", "  if (ev.kind === 'held') inserts.push(row('held', {}))"]],
+  'stage-move-skipped-on-route': [[BE, '    const hit = stageId ? listeningRoutes(f.routeKeys, [], [stageId])[0] ?? null : null', '    const hit: string | null = null']],
+  'call-task-eligibility': [[CTK, "  if (c.hasTask) return 'already_has_task'\n", '']],
+  'call-queue-order': [[CTK, '    || Number(isPriorityQ1(b.q1)) - Number(isPriorityQ1(a.q1))\n', '']],
+  'call-outcome-effects': [[CTK, '  const first = !s.contacted\n', '  const first = true\n']],
 }
 const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
@@ -103,6 +138,8 @@ const RED_OF = {
   'test-profile-skipped': ['K_TEST_PROFILE'], 'consent-shown-text': ['K_SHOWN_TEXT'],
   'env-guard': ['Z_ENV'], 'zoom-direct-plan': ['Z_DIRECT'], 'one-lead-per-contact': ['Z_ONE_LEAD'], 'participant-match': ['Z_MATCH'],
   'report-end-not-now': ['Z_REPORT_END'], 'attended-upgrade-only-forward': ['Z_UPGRADE'],
+  'events-auth': ['E_AUTH'], 'booking-contact-resolve': ['B_RESOLVE'], 'booking-event-map': ['B_MAP'], 'stage-move-skipped-on-route': ['B_SKIP'],
+  'call-task-eligibility': ['T_ELIG'], 'call-queue-order': ['T_ORDER'], 'call-outcome-effects': ['T_OUTCOME'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -122,7 +159,7 @@ for (const rel of FILES) {
   fs.writeFileSync(dest, js)
 }
 const load = H.install(out)
-const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI)
+const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -352,14 +389,28 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     try { await Z.writeRegistrantSync(H.stubDb(), { problem: null, blockedBy: ['tag:x'], registeredStageId: 'S', plans: [] }) } catch { zRefused++ }
     try { await Z.writeParticipantImport(H.stubDb(), ORG, { problem: null, blockedBy: ['stage:x'], plans: [] }) } catch { zRefused++ }
     const zRoute = K.listeningRoutes(['tag:giveaway-eligible', 'tag:hook-organic', 'stage:s-att'], [C.TAGS.giveawayEligible], ['s-att', 's-stay'])
+    // inbox 006: the booking events and the call tasks (with the imports' call-task step) send nothing and enroll no one;
+    // each writes only its own tables and RPCs; the only RPC that records consent is the do-not-call revocation
+    const bcode = ['src/lib/ads/booking-events.ts', 'src/app/api/intake/events/route.ts'].map((f) => strip(fs.readFileSync(path.join(H.ROOT, f), 'utf8'))).join('\n')
+    const tcode = ['src/lib/ads/call-tasks.ts', 'src/app/api/intake/calls/route.ts'].map((f) => strip(fs.readFileSync(path.join(H.ROOT, f), 'utf8'))).join('\n')
+    const newHits = banned.filter((b) => bcode.includes(b) || tcode.includes(b))
+    const bOut = Array.from(bcode.matchAll(/\.rpc\('([a-z_]+)'/g)).map((m) => m[1]).concat(['record_consent', 'consent_events'].filter((b) => bcode.includes(b)))
+    const bWrites = Array.from(bcode.matchAll(/from\('([a-z_]+)'\)\.(insert|update|upsert|delete)/g)).map((m) => m[1]).filter((t) => !B.BOOKING_WRITE_TABLES.includes(t))
+    const tRpcs = Array.from(tcode.matchAll(/\.rpc\('([a-z_]+)'/g)).map((m) => m[1]).filter((r) => !T.CALL_WRITE_RPCS.includes(r))
+    const tWrites = Array.from(tcode.matchAll(/from\('([a-z_]+)'\)\.(insert|update|upsert|delete)/g)).map((m) => m[1]).filter((t) => !T.CALL_WRITE_TABLES.includes(t))
+    // the imports' call-task step writes tasks only
+    const tdb = H.stubDb({})
+    await T.writeCallTasks(tdb, { rows: [{ org_id: ORG, contact_id: 'E', source: 'campaign', source_id: 'P-CYY' }] })
+    const taskTables = Array.from(new Set(tdb.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
+    const newOk = !newHits.length && !bOut.length && !bWrites.length && !tRpcs.length && !tWrites.length && eq(taskTables, ['tasks']) && !tdb.calls.some((c) => c.rpc)
     check('K_NO_ENROLL', !hits.length && !rpcs.length && !writes.length && wroteTables.every((t) => K.WRITE_TABLES.includes(t))
       && calledRpcs.every((r) => K.WRITE_RPCS.includes(r)) && calledRpcs.includes('record_consent')
       && eq(route, ['tag:choose-your-year-dec-15']) && eq(stageRoute, ['stage:s-con']) && none.length === 0 && refused
       && !zConsent.length && zRpcs.every((r) => Z.ZOOM_WRITE_RPCS.includes(r)) && !zWrites.length
       && zTables.every((t) => Z.ZOOM_WRITE_TABLES.includes(t)) && zTables.includes('ad_events') && zTables.includes('contacts')
-      && zCalled.every((r) => Z.ZOOM_WRITE_RPCS.includes(r)) && zCalled.includes('hub_pipeline_place') && zRefused === 2
+      && zCalled.every((r) => Z.ZOOM_WRITE_RPCS.includes(r)) && zCalled.includes('hub_pipeline_place') && zRefused === 2 && newOk
       && eq(zRoute, ['stage:s-att', 'tag:giveaway-eligible']),
-    { hits, rpcs, writes, wroteTables, calledRpcs, route, stageRoute, refused, zConsent, zRpcs, zWrites, zTables, zCalled, zRefused, zRoute })
+    { hits, rpcs, writes, wroteTables, calledRpcs, route, stageRoute, refused, zConsent, zRpcs, zWrites, zTables, zCalled, zRefused, zRoute, newHits, bOut, bWrites, tRpcs, tWrites, taskTables })
   }
 
   // ── K_GIVEAWAY ──
@@ -483,11 +534,162 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     check('K_RERUN', !K.writesNothing(first) && K.writesNothing(second) && sum.nothingToWrite === 1, { second })
   }
 
+  // ── University booking events and call tasks (inbox 006) ──
+  const SECRET = 's'.repeat(40)
+  const EV = (o = {}) => ({ kind: 'booked', cid: null, email: 'b@x.com', phone: null, utm_source: null, utm_medium: null, utm_campaign: null,
+    utm_content: null, utm_term: null, booking_answers: null, scheduled_for: '2026-12-18T15:00:00.000Z', external_id: 'BK1', value: null, ...o })
+  const STAGE_IDS = Object.fromEntries(STAGE_ROWS.map((r) => [r.name, r.id]))
+  const bf = (o = {}) => ({ contact: { id: 'E', tags: [C.TAGS.campaign] }, attribution: { booking_answers: null }, card: 'Registered', booked: null,
+    has: { held: false, enrolled: false }, routeKeys: [], stageIds: STAGE_IDS, ...o })
+  const plan = (ev, f) => B.planBookingEvent(EV(ev), ORG, bf(f), NOW)
+  const BOOKED = { id: 'R-B', metadata: { scheduled_for: '2026-12-18T15:00:00.000Z' } }
+
+  // ── E_AUTH ──
+  {
+    const a = B.intakeAuthorized
+    const cases = [a(null, SECRET) === false, a(undefined, SECRET) === false, a('', SECRET) === false, a(`Bearer ${SECRET}x`, SECRET) === false,
+      a(SECRET, SECRET) === false, a(`Bearer ${SECRET}`, SECRET) === true, a(`Bearer ${SECRET}`, undefined) === false, a('Bearer short', 'short') === false]
+    const route = fs.readFileSync(path.join(H.ROOT, 'src/app/api/intake/events/route.ts'), 'utf8')
+    const at = route.indexOf('if (!intakeAuthorized(')
+    const first = at > 0 && ['req.json(', 'validateBookingEvent(', 'handleBookingEvent(', 'createAdminSupabase('].every((w) => route.indexOf(w, at) > at && route.indexOf(w) > at)
+      && /if \(!intakeAuthorized\([^)]*\), process\.env\.HUB_INTAKE_SERVER_SECRET\)\) \{\s*return NextResponse\.json\(\{ error: 'unauthorized' \}, \{ status: 401 \}\)/.test(route)
+    const mw = fs.readFileSync(path.join(H.SRC, 'lib/supabase-middleware.ts'), 'utf8')
+    const exact = mw.includes("pathname === '/api/intake/events' ||") && !/startsWith\('\/api\/intake/.test(mw) && !mw.includes("'/api/intake/meta'")
+    const v = B.validateBookingEvent({ kind: 'held', email: 'not-an-email', external_id: 'BK 1' })
+    const bad = !v.ok && eq(v.fields, ['email', 'external_id']) && !B.validateBookingEvent({ kind: 'booked', email: 'a@x.com', external_id: 'B1' }).ok
+      && B.validateBookingEvent(EV()).ok
+    check('E_AUTH', cases.every(Boolean) && first && exact && bad, { cases: cases.map((x) => (x ? 1 : 0)).join(''), first, exact, bad })
+  }
+
+  // ── B_RESOLVE ──
+  {
+    const r = (o) => B.resolveBookingContact({ prior: null, cid: null, matched: null, bookingSync: null, ...o })
+    const cases = [r({ prior: 'P', cid: 'C', matched: 'M', bookingSync: 'S' }).contactId === 'P', r({ cid: 'C', matched: 'M', bookingSync: 'S' }).contactId === 'C',
+      r({ matched: 'M', bookingSync: 'S' }).contactId === 'M', r({ bookingSync: 'S' }).contactId === 'S', r({}).by === 'new' && r({}).contactId === null]
+    // email first, then phone, through the imports' matchRow
+    const idx = K.buildIndex([{ id: 'EM', email: 'b@x.com', phone: null, tags: [], created_at: '2020-01-01T00:00:00Z' },
+      { id: 'PH', email: 'z@x.com', phone: '+18285550199', tags: [], created_at: '2021-01-01T00:00:00Z' }])
+    const m = [(K.matchRow(idx, 'b@x.com', '+18285550199') || {}).id === 'EM', (K.matchRow(idx, 'q@x.com', '(828) 555-0199') || {}).id === 'PH']
+    const matchedPlan = plan({}, {}), newPlan = plan({}, { contact: null, attribution: null, card: null })
+    const create = matchedPlan.create === null && !!newPlan.create && newPlan.create.source === 'import_university_cyy'
+    check('B_RESOLVE', cases.every(Boolean) && m.every(Boolean) && create, { cases: cases.map((x) => (x ? 1 : 0)).join(''), m, create })
+  }
+
+  // ── B_MAP ──
+  {
+    const ev = (p) => p.inserts.map((r) => `${r.event}${r.metadata.inferred ? '*' : ''}`).join(',')
+    const booked = plan({}, {}), again = plan({}, { booked: BOOKED, card: 'Discovery Booked' })
+    const resched = plan({ kind: 'rescheduled', scheduled_for: '2026-12-19T15:00:00.000Z' }, { booked: BOOKED, card: 'Discovery Booked' })
+    const reschedAgain = plan({ kind: 'rescheduled', scheduled_for: '2026-12-19T15:00:00.000Z' },
+      { booked: { id: 'R-B', metadata: { ...BOOKED.metadata, rescheduled_to: '2026-12-19T15:00:00.000Z', reschedules: 1 } }, card: 'Discovery Booked' })
+    const held = plan({ kind: 'held' }, { booked: BOOKED, card: 'Discovery Booked' })
+    const heldAgain = plan({ kind: 'held' }, { booked: BOOKED, card: 'Discovery Held', has: { held: true, enrolled: false } })
+    const heldFirst = plan({ kind: 'held', scheduled_for: null }, { card: 'Registered' })
+    const noShow = plan({ kind: 'no_show', scheduled_for: null }, { booked: BOOKED, card: 'Discovery Booked' })
+    const enrolled = plan({ kind: 'enrolled', value: 4000, scheduled_for: null }, { booked: BOOKED, card: 'Discovery Held', has: { held: true, enrolled: false } })
+    const reopen = plan({}, { card: 'Not Now' }), finalE = plan({ kind: 'held' }, { booked: BOOKED, card: 'Enrolled', has: { held: false, enrolled: true } })
+    const answers = plan({ booking_answers: { goal: 'sleep' } }, {}), keep = plan({ booking_answers: { goal: 'sleep' } }, { attribution: { booking_answers: { goal: 'x' } } })
+    const cases = [
+      ev(booked) === 'booked' && booked.inserts[0].metadata.scheduled_for === '2026-12-18T15:00:00.000Z' && booked.inserts[0].external_id === 'BK1'
+        && booked.inserts[0].source === 'university' && booked.move === 'Discovery Booked',
+      again.duplicate === true,
+      !resched.inserts.length && resched.bookedPatch && resched.bookedPatch.metadata.rescheduled_to === '2026-12-19T15:00:00.000Z' && resched.bookedPatch.metadata.reschedules === 1 && resched.move === null,
+      reschedAgain.duplicate === true,
+      ev(held) === 'held' && held.move === 'Discovery Held',
+      heldAgain.duplicate === true,
+      ev(heldFirst) === 'booked*,held' && heldFirst.move === 'Discovery Held',
+      !noShow.inserts.length && noShow.tagsToAdd.includes('no_show') && noShow.bookedPatch && noShow.bookedPatch.metadata.no_show === true && noShow.move === null,
+      ev(enrolled) === 'enrolled' && enrolled.inserts[0].value === 4000 && enrolled.move === 'Enrolled',
+      reopen.move === 'Discovery Booked',
+      finalE.move === null && ev(finalE) === 'held',
+      booked.attribution === null && eq(answers.fillAnswers, { goal: 'sleep' }) && keep.fillAnswers === null,
+    ]
+    check('B_MAP', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── B_SKIP ──
+  {
+    const key = `stage:${STAGE_IDS['Discovery Booked']}`
+    const p = plan({}, { routeKeys: [key, 'tag:other'], contact: { id: 'E', tags: [] } })
+    const other = plan({}, { routeKeys: [`stage:${STAGE_IDS['Registered']}`] })
+    const ok = p.move === null && p.moveSkipped === key && p.inserts.length === 1 && p.inserts[0].metadata.stage_move_skipped === key
+      && p.tagsToAdd.includes(C.TAGS.campaign) && p.duplicate === false && other.move === 'Discovery Booked' && other.moveSkipped === null
+    check('B_SKIP', ok, { move: p.move, skipped: p.moveSkipped, meta: p.inserts[0] && p.inserts[0].metadata, other: other.move })
+  }
+
+  // ── T_ELIG ──
+  {
+    const c = (o = {}) => T.callTaskBlock({ contactId: 'E', phone: '+18285550123', tags: [], doNotContact: false, card: 'Registered', hasTask: false, ...o })
+    const cases = [c() === null, c({ phone: null }) === 'no_phone', c({ phone: '555' }) === 'no_phone', c({ tags: ['existing_client'] }) === 'existing_client',
+      c({ tags: ['do_not_call'] }) === 'do_not_call', c({ doNotContact: true }) === 'do_not_contact', c({ card: 'Discovery Booked' }) === 'booked_or_later',
+      c({ card: 'Enrolled' }) === 'booked_or_later', c({ card: 'Not Now' }) === null, c({ card: 'Stayed to End' }) === null, c({ hasTask: true }) === 'already_has_task']
+    const M = [{ id: 'M1', user_id: 'U1', email: 'Shane@Example.com', is_active: true }, { id: 'M2', user_id: 'U2', email: 'gone@example.com', is_active: false }]
+    const who = [(T.resolveAssignee(' shane@example.COM ', M) || {}).id === 'M1', T.resolveAssignee('', M) === null, T.resolveAssignee(null, M) === null,
+      T.resolveAssignee('gone@example.com', M) === null, T.resolveAssignee('nobody@example.com', M) === null]
+    // no assignee: nothing planned, and the one line
+    const db = H.stubDb({ ...CYY_DB, team_members: [{ id: 'M1', user_id: 'U1', email: 'shane@example.com', is_active: true, org_id: ORG }] })
+    const off = await T.planCallTasks(db, ORG, { call_assignee_email: '' }, ['E'])
+    const offOk = off.assignee === null && off.rows.length === 0 && off.off === T.NO_ASSIGNEE_TEXT && !db.calls.some((x) => x.table === 'contacts')
+    const fresh = T.newContactTasks([{ phone: '+18285550123', existingClient: false }, { phone: null, existingClient: false }, { phone: '+18285550124', existingClient: true }]) === 1
+    check('T_ELIG', cases.every(Boolean) && who.every(Boolean) && offOk && fresh, { cases: cases.map((x) => (x ? 1 : 0)).join(''), who: who.map((x) => (x ? 1 : 0)).join(''), offOk, fresh })
+  }
+
+  // ── T_ORDER ──
+  {
+    const it = (taskId, q2, q1, at) => ({ taskId, q2, q1, firstTouchAt: at })
+    const items = [it('a', 'just-exploring', 'trusting-my-own-decisions', '2026-12-05T00:00:00Z'), it('b', 'ready-now', 'my-relationships', '2026-12-01T00:00:00Z'),
+      it('c', 'ready-now', 'trusting-my-own-decisions', '2026-12-01T00:00:00Z'), it('d', 'ready-now', 'my-relationships', '2026-12-04T00:00:00Z'),
+      it('e', null, null, '2026-12-09T00:00:00Z'), it('f', 'in-the-next-few-months', null, '2026-12-02T00:00:00Z')]
+    const order = T.sortQueue(items).map((x) => x.taskId).join('')
+    const pri = [T.taskPriority('ready_now'), T.taskPriority('In the next few months'), T.taskPriority('just-exploring'), T.taskPriority(null)].join(',')
+    const row = T.taskFields(ORG, { contactId: 'E', firstName: 'Jamie', lastName: 'Rivera', phone: '+18285550123', q1: 'trusting-my-own-decisions', q2: 'ready-now', hook: 'H3' },
+      'M1', 'P-CYY', new Date(NOW))
+    const rowOk = row.source === 'campaign' && row.source_id === 'P-CYY' && row.assigned_to === 'M1' && row.priority === 'urgent' && row.title === 'Jamie Rivera: Choose Your Year call'
+      && row.due_date === '2026-12-17T15:00:00.000Z' && /\+18285550123/.test(row.description) && /Hook: H3/.test(row.description)
+    check('T_ORDER', order === 'cdbfae' && pri === 'urgent,high,medium,medium' && rowOk, { order, pri, rowOk })
+  }
+
+  // ── T_OUTCOME ──
+  {
+    const S = (o = {}) => ({ taskId: 'T1', card: 'Contacted', contacted: null, ...o })
+    const LATER = '2026-12-17T10:00:00.000Z'
+    const first = T.outcomeEffects('voicemail', S(), ORG, NOW)
+    const second = T.outcomeEffects('no_answer', S({ contacted: { id: 'R-C', metadata: { outcome: 'voicemail', attempts: 1, last_outcome: 'voicemail', last_attempt_at: NOW } } }), ORG, LATER)
+    const dnc = T.outcomeEffects('do_not_call', S({ contacted: { id: 'R-C', metadata: { attempts: 2 } } }), ORG, LATER)
+    const rv = T.revokeArgs('E', 'T1', 'U1')
+    const notNowHeld = T.outcomeEffects('connected_not_now', S({ card: 'Discovery Held' }), ORG, NOW)
+    const notNow = T.outcomeEffects('connected_not_now', S({ card: 'Attended' }), ORG, NOW)
+    const booked = T.outcomeEffects('connected_booked', S({ card: 'Not Now' }), ORG, NOW)
+    const reg = T.outcomeEffects('wrong_number', S({ card: 'Registered' }), ORG, NOW)
+    const cases = [
+      first.contactedInsert && first.contactedInsert.at === NOW && first.contactedInsert.source === 'call_task' && first.contactedInsert.external_id === 'task:T1' && !first.taskDone,
+      second.contactedInsert === null && second.contactedPatch && second.contactedPatch.metadata.attempts === 2 && second.contactedPatch.metadata.last_outcome === 'no_answer'
+        && second.contactedPatch.metadata.last_attempt_at === LATER && !('at' in second.contactedPatch) && !second.taskDone,
+      dnc.taskDone && dnc.closeAllOpen && dnc.addTag === 'do_not_call' && dnc.revokeSms && rv.p_channel === 'sms' && rv.p_kind === 'all' && rv.p_action === 'revoked'
+        && rv.p_evidence.task_id === 'T1' && rv.p_evidence.staff_user_id === 'U1',
+      notNowHeld.moveTo === null && !!notNowHeld.notNowInsert && notNow.moveTo === 'Not Now' && notNow.taskDone,
+      booked.moveTo === 'Discovery Booked' && booked.taskDone && booked.notNowInsert === null,
+      reg.moveTo === 'Contacted' && reg.taskDone && reg.contactedInsert.metadata.wrong_number === true && reg.addTag === null,
+    ]
+    // a recorded do-not-call run through the real applyOutcome: the revocation, the tag, every open task closed
+    const TID = '11111111-1111-1111-1111-111111111111'
+    const db = H.stubDb({ ...CYY_DB, tasks: [{ id: TID, contact_id: 'E', status: 'todo', org_id: ORG, source: 'campaign', source_id: 'P-CYY' }],
+      contact_pipeline_positions: [{ contact_id: 'E', pipeline_id: 'P-CYY', stage_id: 'S1' }], ad_events: [], campaign_routes: [] })
+    const r = await T.applyOutcome(db, ORG, TID, 'do_not_call', 'U1', new Date(NOW))
+    const rpc = db.calls.filter((x) => x.rpc).map((x) => x.rpc)
+    const closeAll = db.calls.some((x) => x.table === 'tasks' && x.ops.some((o) => o[0] === 'update') && x.ops.some((o) => o[0] === 'in' && o[1][0] === 'status'))
+    const tagged = db.calls.some((x) => x.table === 'contacts' && x.ops.some((o) => o[0] === 'update' && (o[1][0].tags || []).includes('do_not_call')))
+    const recorded = rpc.includes('record_consent') && closeAll && tagged && r.contacted === 'first'
+    check('T_OUTCOME', cases.every(Boolean) && recorded, { cases: cases.map((x) => (x ? 1 : 0)).join(''), rpc, closeAll, tagged })
+  }
+
   // ── S_FORWARD ──
   {
     const f = L.forwardMove
     check('S_FORWARD', f(null, 'Registered') === 'add' && f('Registered', 'Registered') === null && f('Attended', 'Contacted') === null
-      && f('Contacted', 'Attended') === 'move' && f('Enrolled', 'Not Now') === null && f('Discovery Held', 'Enrolled') === 'move')
+      && f('Contacted', 'Attended') === 'move' && f('Enrolled', 'Not Now') === null && f('Discovery Held', 'Enrolled') === 'move'
+      && f('Not Now', 'Discovery Booked') === 'move' && f('Not Now', 'Discovery Held') === 'move' && f('Not Now', 'Enrolled') === 'move'
+      && f('Not Now', 'Contacted') === null && f('Not Now', 'Stayed to End') === null && f('Enrolled', 'Discovery Booked') === null)
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
