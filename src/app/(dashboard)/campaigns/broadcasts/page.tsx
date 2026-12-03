@@ -12,7 +12,7 @@ const STATUS: Record<string, string> = {
 }
 const STATUS_LABEL: Record<string, string> = { draft: 'draft', dry_run: 'dry run', scheduled: 'scheduled', sending: 'sending', paused: 'paused', sent: 'sent' }
 const pct = (n: number, d: number) => (d > 0 ? `${((n / d) * 100).toFixed(2)}%` : '0%')
-const TAGS = '{{first_name}}, {{last_name}}, {{email}}, {{phone}}, {{org_name}}'
+const TAGS = '{{first_name}}, {{last_name}}, {{email}}, {{phone}}, {{org_name}}, {{discovery_booking_url}}'
 
 type Draft = { name: string; kind: string; smart_list_id: string; exclude_smart_list_id: string; subject: string; body: string; batch_size: number }
 const EMPTY: Draft = { name: '', kind: 'one_off', smart_list_id: '', exclude_smart_list_id: '', subject: '', body: '', batch_size: 300 }

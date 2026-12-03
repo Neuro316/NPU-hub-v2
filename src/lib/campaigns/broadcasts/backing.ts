@@ -11,7 +11,7 @@ import { checkSteps } from '@/lib/marketing/validate/sequence'
 import { teamMemberId } from '@/lib/marketing/team-member'
 import { loadFacts } from '@/lib/marketing/smart-lists/load'
 import { members, type Definition } from '@/lib/marketing/smart-lists/match'
-import { unsupportedTags } from './rules'
+import { bookingTagSpaced, hasLeadConnectorLink, unsupportedTags } from './rules'
 import { stepIdFromRef, stepRef } from './supabase-store'
 import type { Broadcast, BroadcastKind } from './types'
 
@@ -40,7 +40,9 @@ export function checkDraft(i: DraftInput): { ok: true; v: { name: string; kind: 
   const step = checkSteps([{ channel: 'email', subject, body, kind: 'marketing', delay_minutes: 0 }], new Set())
   if (!step.ok) return { ok: false, message: step.message.replace('Step 1', 'The broadcast') }
   const bad = unsupportedTags(subject, body)
-  if (bad.length) return { ok: false, message: `A broadcast can only fill {{first_name}}, {{last_name}}, {{email}}, {{phone}} and {{org_name}}. Remove ${bad.map((t) => `{{${t}}}`).join(', ')}.` }
+  if (bad.length) return { ok: false, message: `A broadcast can only fill {{first_name}}, {{last_name}}, {{email}}, {{phone}}, {{org_name}} and {{discovery_booking_url}}. Remove ${bad.map((t) => `{{${t}}}`).join(', ')}.` }
+  if (bookingTagSpaced(subject, body)) return { ok: false, message: 'Write {{discovery_booking_url}} with no spaces inside the braces.' }
+  if (hasLeadConnectorLink(subject, body)) return { ok: false, message: 'Booking links come from the University. Remove the leadconnectorhq.com link and use {{discovery_booking_url}} instead.' }
   if (`${name}${subject}${body}`.includes(EM_DASH)) return { ok: false, message: 'Replace the long dash with a comma, a colon or a full stop.' }
   const n = Number(i.batch_size ?? 300)
   if (!Number.isInteger(n) || n < 1 || n > 500) return { ok: false, message: 'A batch is between 1 and 500 people.' }

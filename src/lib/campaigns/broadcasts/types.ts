@@ -147,6 +147,8 @@ export interface BroadcastStore {
   /** Conditional update: applies only while the status is one of fromStatus. True when one row changed. */
   patchBroadcast(id: string, patch: Partial<Broadcast>, fromStatus: BroadcastStatus[]): Promise<boolean>
   getStep(b: Broadcast): Promise<StepCopy | null>
+  /** the org's discovery booking link, through the function engine.ts uses (checkout-link.ts discoveryBookingUrl) */
+  bookingUrl(orgId: string): Promise<string | null>
 
   /** One pending row per contact; an existing (broadcast_id, contact_id) is left alone. Returns rows added. */
   insertPending(broadcastId: string, orgId: string, contactIds: string[]): Promise<number>

@@ -20,8 +20,10 @@
 //   bc_counts   dry-run messages are counted as sent                                                      {BC}
 //   bc_cron     the cron tick releases a batch and works broadcasts that are not sending (a dry run, so    {BT}
 //               a broadcast nobody started; a paused one): both layers, the status list and the phase check
-// Plain checks, no selector: BF (the end) and BW (the 40 s time budget stops a chunk early, and the next call
-// finishes it, with no row lost or worked twice).
+// Plain checks, no selector: BF (the end); BW (the 40 s time budget stops a chunk early, and the next call
+// finishes it, with no row lost or worked twice); BK (checkDraft takes the six tags, refuses checkout_link and a
+// spaced booking tag); BL (a leadconnectorhq.com link is refused); BN (an unset booking link skips the message,
+// nothing sent and no blank link; a set one is filled in).
 // TAMPER=1 runs every selector at once and must redden the union (ten checks).
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that was not declared; 2 unknown
 // selector or a substitution that matched nothing; 3 a tampered run whose red set is not the declaration.
@@ -33,7 +35,8 @@ const SRC = path.join(ROOT, 'src')
 const MODULES = ['lib/campaigns/broadcasts/types.ts', 'lib/campaigns/broadcasts/rules.ts', 'lib/campaigns/broadcasts/run.ts',
   'lib/marketing/flags.ts', 'lib/marketing/policy.ts', 'lib/marketing/tokens.ts', 'lib/marketing/engine.ts', 'lib/marketing/render.ts',
   'lib/marketing/providers/types.ts', 'lib/marketing/exits.ts', 'lib/marketing/links.ts', 'lib/marketing/checkout-link.ts',
-  'lib/crm-server.ts', 'lib/activity-log.ts', 'lib/sms-split.ts']
+  'lib/crm-server.ts', 'lib/activity-log.ts', 'lib/sms-split.ts', 'lib/campaigns/broadcasts/backing.ts', 'lib/campaigns/broadcasts/supabase-store.ts',
+  'lib/marketing/validate/sequence.ts', 'lib/marketing/team-member.ts', 'lib/marketing/smart-lists/load.ts', 'lib/marketing/smart-lists/match.ts']
 
 const RUN = 'lib/campaigns/broadcasts/run.ts', RULES = 'lib/campaigns/broadcasts/rules.ts'
 const TAMPERS = {
@@ -83,6 +86,7 @@ Module._resolveFilename = function (req, parent, ...rest) {
 // a test-only value so unsubscribe links can be minted; not a real secret
 process.env.HUB_UNSUBSCRIBE_SECRET = 'harness-only-unsubscribe-value-0123456789abcdef'
 const run = require(path.join(out, RUN.replace(/\.ts$/, '.js')))
+const backing = require(path.join(out, 'lib/campaigns/broadcasts/backing.js'))
 
 // ── the in-memory store ──
 let seq = 0
@@ -96,7 +100,8 @@ function world(opts = {}) {
     async getBroadcast(id) { await tick(); const b = w.broadcasts.get(id); return b ? JSON.parse(JSON.stringify(b)) : null },
     async listBroadcastIds(status) { return [...w.broadcasts.values()].filter((b) => b.status === status).map((b) => b.id) },
     async patchBroadcast(id, patch, from) { await tick(); const b = w.broadcasts.get(id); if (!b || !from.includes(b.status)) return false; Object.assign(b, patch); return true },
-    async getStep(b) { return b.campaign_id ? { id: 'step-1', subject: 'Hello {{first_name}}', body: 'Hi {{first_name}}, a note from {{org_name}}.' } : null },
+    async getStep(b) { return b.campaign_id ? (w.step || { id: 'step-1', subject: 'Hello {{first_name}}', body: 'Hi {{first_name}}, a note from {{org_name}}.' }) : null },
+    async bookingUrl() { return w.bookingUrl ?? null },
     async insertPending(bid, org, ids) {
       let n = 0
       for (const c of ids) if (!w.rows.some((r) => r.broadcast_id === bid && r.contact_id === c)) { w.rows.push({ id: uuid(), broadcast_id: bid, contact_id: c, message_send_id: null, status: 'pending', batch_number: null, retry_at: null }); n++ }
@@ -327,6 +332,41 @@ async function main() {
     const secondOk = r2.ok && r2.processed === 2 && !r2.budget_stopped && r2.finished === true && w.sentTo.length === 5
       && Object.values(per).every((n) => n === 1) && w.gateLog.length === 5 && rowsOf(w, id).every((x) => x.message_send_id)
     check('BW', firstOk && secondOk, { r1: { processed: r1.processed, stopped: r1.budget_stopped }, left: left.length, r2: { processed: r2.processed, finished: r2.finished }, sent: w.sentTo.length })
+  }
+
+  // BK: checkDraft takes all six tags; checkout_link stays refused; a spaced booking tag is refused (no selector)
+  {
+    const six = backing.checkDraft({ name: 'N', subject: 'Hi {{first_name}} {{last_name}}', body: 'From {{org_name}}: {{email}} {{phone}}. Book: {{discovery_booking_url}}' })
+    const co = backing.checkDraft({ name: 'N', subject: 'Hi', body: 'Pay at {{checkout_link}}' })
+    const sp = backing.checkDraft({ name: 'N', subject: 'Hi', body: 'Book: {{ discovery_booking_url }}' })
+    check('BK', six.ok && !co.ok && /checkout_link/.test(co.message) && !sp.ok && /no spaces/.test(sp.message), { six: six.ok, co: co.message, sp: sp.message })
+  }
+
+  // BL: a LeadConnector link is refused in the subject or the body (no selector)
+  {
+    const b1 = backing.checkDraft({ name: 'N', subject: 'Hi', body: 'Book at https://api.LeadConnectorHQ.com/widget/booking/abc' })
+    const b2 = backing.checkDraft({ name: 'N', subject: 'link.leadconnectorhq.com', body: 'Hi' })
+    check('BL', !b1.ok && !b2.ok && /University/.test(b1.message), { b1: b1.message, b2: b2.message })
+  }
+
+  // BN: an unset booking link skips the message (no provider call, no blank link); a set one is filled (no selector)
+  {
+    const mk = (url) => {
+      const w = world(); w.bookingUrl = url
+      w.step = { id: 'step-1', subject: 'Hello {{first_name}}', body: 'Book your call: {{discovery_booking_url}}' }
+      const id = w.add('sending')
+      for (const c of ['k1', 'k2']) w.rows.push({ id: uuid(), broadcast_id: id, contact_id: c, message_send_id: null, status: 'pending', batch_number: 1, retry_at: null })
+      return { w, id }
+    }
+    const u = mk(null)
+    const ru = await run.processChunk(u.w.deps, u.id)
+    const unsetOk = u.w.sentTo.length === 0 && rowsOf(u.w, u.id).every((x) => x.status === 'skipped' && x.message_send_id)
+      && u.w.sends.every((m) => m.skip_reason === 'booking_url_unset') && (ru.outcomes || {}).skipped_booking_url_unset === 2
+    const URL_ = 'https://university.neuroprogeny.com/book/neuro-progeny/discovery-call'
+    const s2 = mk(URL_)
+    await run.processChunk(s2.w.deps, s2.id)
+    const setOk = s2.w.sentTo.length === 2 && s2.w.sends.every((m) => m.status === 'sent' && String(m.body).includes(URL_) && !/discovery_booking_url/.test(String(m.body)))
+    check('BN', unsetOk && setOk, { unsetOk, setOk, outcomes: ru.outcomes })
   }
 
   // BF: the end: no pending, released or deferred row left means sent (no selector)
