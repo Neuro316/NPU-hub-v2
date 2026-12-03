@@ -50,6 +50,14 @@ const Blocked = ({ routes }: { routes: string[] }) => routes?.length
   ? <div className="text-sm text-red-700">Writing is blocked: these active campaign routes would enroll people from what this writes. Turn them off first: {routes.join(', ')}</div>
   : null
 
+/** The call tasks a write would create, or the one line saying they are off. */
+const CallTasksLine = ({ c }: { c: any }) => !c ? null : c.off
+  ? <div className="text-sm text-gray-700">{c.off}</div>
+  : <div className="text-sm text-gray-700">Call tasks this write would create: {c.would_create}{Object.keys(c.blocked ?? {}).length ? ` (no task: ${Object.entries(c.blocked).map(([k, v]) => `${k} ${v}`).join(', ')})` : ''}</div>
+const CallTasksDone = ({ c }: { c: any }) => !c ? null : c.off
+  ? <div className="text-gray-700">{c.off}</div>
+  : <div>Call tasks created {c.created}{c.errors?.length ? `, errors ${c.errors.join(', ')}` : ''}. They are on /ads/calls.</div>
+
 function Banner({ env }: { env: Env | null }) {
   if (!env) return <div className="flex items-center gap-2 text-sm rounded-md border bg-gray-50 text-gray-700 p-3"><Loader2 className="w-4 h-4 animate-spin" /> Checking which database this Hub is connected to</div>
   if (env.kind === 'nonprod') return <div className="flex items-center gap-2 text-sm font-semibold rounded-md border border-green-200 bg-green-50 text-green-800 p-3"><Database className="w-4 h-4" /> Connected to NONPROD (test data)</div>
@@ -126,7 +134,7 @@ export default function ImportPage() {
     if (mode === 'preview') { if (r.data?.summary) setKPrev(r.data); setKDone(null) } else if (r.ok) setKDone(r.data)
   }
   const ks = kPrev?.summary
-  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && ks.nothingToWrite < ks.newContacts + ks.matchedContacts && !kDone && canWriteEnv
+  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && (ks.nothingToWrite < ks.newContacts + ks.matchedContacts || kPrev.call_tasks?.would_create > 0) && !kDone && canWriteEnv
 
   // ── Registrants ──
   const rRun = async (write: boolean) => {
@@ -135,7 +143,7 @@ export default function ImportPage() {
     if (!write) { if (r.data?.summary) setRPrev(r.data); setRDone(null) } else if (r.ok) setRDone(r.data)
   }
   const rs = rPrev?.summary
-  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && rs.nothingToWrite < rs.newContacts + rs.alreadyInHub && !rDone && canWriteEnv
+  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && (rs.nothingToWrite < rs.newContacts + rs.alreadyInHub || rPrev.call_tasks?.would_create > 0) && !rDone && canWriteEnv
 
   // ── Attendance ──
   const aChoose = async (f: File | undefined) => { setAPrev(null); setADone(null); setError(''); setAName(f?.name ?? ''); setACsv(f ? await f.text() : '') }
@@ -217,6 +225,7 @@ export default function ImportPage() {
               {kPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {kPrev.headers.unrecognised.join(', ')}</div>}
               {kPrev.headers && !kPrev.headers.has_email_state_column && <div className="text-sm text-gray-700">No email subscription column: every row on this list counts as subscribed to email.</div>}
               <Blocked routes={kPrev.blocked_by} />
+              <CallTasksLine c={kPrev.call_tasks} />
               {ks && (
                 <>
                   <Tiles items={[
@@ -240,6 +249,7 @@ export default function ImportPage() {
               {kDone.nothing_written
                 ? <div>Nothing was written: every row was already in the Hub.</div>
                 : <div>Contacts created {kDone.result.contactsCreated}, attribution rows {kDone.result.attributionRows}, tags added {kDone.result.tagsAdded}, consent grants {kDone.result.consentGrants}, lead events {kDone.result.leadEvents}, cards placed {kDone.result.cardsPlaced}, already recorded {kDone.result.alreadyRecorded}, rows unchanged {kDone.result.rowsUnchanged}.</div>}
+              <CallTasksDone c={kDone.call_tasks} />
               {kDone.result.errors.length > 0 && <div className="text-red-700">Rows with an error (run the same file again to retry them): {kDone.result.errors.map((e: any) => `line ${e.line} ${e.step} (${e.code})`).join(', ')}</div>}
             </div>
           )}
@@ -257,6 +267,7 @@ export default function ImportPage() {
               <h2 className="font-semibold text-gray-900">Preview (meeting {rPrev.meeting_id})</h2>
               {rPrev.problem_text && <div className="text-sm text-red-700">{rPrev.problem_text}</div>}
               <Blocked routes={rPrev.blocked_by} />
+              <CallTasksLine c={rPrev.call_tasks} />
               {rs && (
                 <>
                   <Tiles items={[
@@ -275,6 +286,7 @@ export default function ImportPage() {
             <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
               <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Registrant sync finished</h2>
               <div>Contacts created {rDone.result.contactsCreated}, attribution rows {rDone.result.attributionRows}, ids filled {rDone.result.idsFilled}, tags added {rDone.result.tagsAdded}, lead events {rDone.result.leadEvents}, cards placed {rDone.result.cardsPlaced}, already recorded {rDone.result.alreadyRecorded}, unchanged {rDone.result.unchanged}.</div>
+              <CallTasksDone c={rDone.call_tasks} />
               {rDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {rDone.result.errors.map((e: any) => `#${e.index + 1} ${e.step} (${e.code})`).join(', ')}</div>}
             </div>
           )}
