@@ -1,0 +1,264 @@
+#!/usr/bin/env node
+// scripts/ads/ingest-tamper.cjs
+//
+// The ads ingest contract (src/lib/ads/contract.ts), the Klaviyo list import (src/lib/ads/klaviyo-import.ts) and the
+// forward-only stage move (src/lib/pipelines/live-show.ts), compiled from the REAL source with planted defects.
+// No database, no network, no secrets. Each red set is declared from the intent of the check, before any run.
+//
+//   A_DEDUPE      a row matches the oldest live contact on email (or an alt email) first, then on the last 10 digits
+//                 of a phone; a match never creates a contact; the same person twice in one file is skipped
+//   A_FIRST_TOUCH the attribution row and the hook, warm and qualifier tags are written only for a contact with no
+//                 attribution; a contact that has one gets the campaign tag only; a raced attribution (23505) adds no
+//                 first-touch tag
+//   A_CONSENT     a grant only for a subscribed row or a ticked box; never over an opt-out, a suppression or
+//                 do_not_contact; never twice; the SMS reminders box is kind service
+//   C_HOOK_AD     hookFromAdName reads H0 to H6 and W1 from NP_Live_<hook>_...; anything else is organic; adTags adds
+//                 warm:W1 for a W1 ad or ad set and gives hook:organic for an organic lead
+//   C_ATTENDED    attended is joins summed (rejoins add up) at 10 minutes or more, 10 exactly included
+//   C_STAYED      stayed_to_end is any join with no leave_time or a leave_time at or after drawing_time (a late joiner too)
+//   K_MAPPING     Klaviyo headers match ignoring case, spaces and underscores; quoted commas, CR LF and a BOM parse;
+//                 unknown headers and missing expected ones are reported; no usable email skips the row
+//   K_HOOK_UTM    hookFromUtm reads H0 to H6 or W1 from cyy_utm_content; W1 gives hook:W1 and warm:W1
+//   K_NO_ENROLL   the import calls no enroll, send or entry-event code (source scan and a recorded write); it writes
+//                 only its three tables and two RPCs; a route listening on a tag or a stage it writes blocks the write
+//   K_GIVEAWAY    giveaway_eligible is attended AND stayed_to_end
+//   K_RERUN       (no selector) the second run of the same file writes nothing
+//   S_FORWARD     (no selector) a card only moves forward; Enrolled is final
+//
+//   dedupe                     the phone fallback is dropped                                 {A_DEDUPE}
+//   first-touch                first-touch tags are added even when attribution exists       {A_FIRST_TOUCH}
+//   consent-never-downgraded   an email opt-out no longer stops a grant                       {A_CONSENT}
+//   hook-from-ad-name          W1 is not read from an ad name                                 {C_HOOK_AD}
+//   attended-threshold         exactly 10 minutes no longer counts                            {C_ATTENDED}
+//   stayed-to-end              a join must start before drawing_time to count                 {C_STAYED}
+//   klaviyo-row-mapping        headers no longer ignore spaces                                {K_MAPPING}
+//   hook-from-utm              W1 no longer adds warm:W1                                      {K_HOOK_UTM}
+//   import-never-enrolls       a route listening on a written tag no longer blocks the write  {K_NO_ENROLL}
+//   giveaway-eligible          eligible is attended OR stayed_to_end                          {K_GIVEAWAY}
+// TAMPER=1 reddens the sum (10).
+const fs = require('fs'), path = require('path'), os = require('os')
+const ts = require('typescript')
+const H = require('../agent/lib/harness.cjs')
+
+const CT = 'lib/ads/contract.ts', KI = 'lib/ads/klaviyo-import.ts', LS = 'lib/pipelines/live-show.ts'
+const FILES = [CT, KI, LS, 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
+const TAMPERS = {
+  'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
+  'first-touch': [[KI, 'const first = f.hasAttribution ? [] : firstTouchTags(', 'const first = firstTouchTags(']],
+  'consent-never-downgraded': [[KI, "    else if (revoked(f.emailMarketing)) skipped.push('email:opted_out')\n", '']],
+  'hook-from-ad-name': [[CT, 'const AD_NAME_HOOK = /^NP_Live_(H[0-6]|W1)(?:_|$)/i', 'const AD_NAME_HOOK = /^NP_Live_(H[0-6])(?:_|$)/i']],
+  'attended-threshold': [[CT, 'attended: minutes >= ATTENDED_MIN_MINUTES', 'attended: minutes > ATTENDED_MIN_MINUTES']],
+  'stayed-to-end': [[CT, '    if (!r.leave_time || b >= draw) stayed = true', '    if (a <= draw && b >= draw) stayed = true']],
+  'klaviyo-row-mapping': [[KI, ".replace(/[\\s_]+/g, '')", ".replace(/_+/g, '')"]],
+  'hook-from-utm': [[CT, "[`hook:${hook}`, ...(hook === 'W1' ? [TAGS.warmW1] : [])]", '[`hook:${hook}`]']],
+  'import-never-enrolls': [[KI, '  const keys = new Set([...tagsWritten.map((t) => `tag:${slugPart(t)}`), ...cyyStageIds.map((id) => `stage:${id}`)])',
+    '  const keys = new Set([...cyyStageIds.map((id) => `stage:${id}`)])']],
+  'giveaway-eligible': [[CT, '  return a.attended && a.stayed_to_end', '  return a.attended || a.stayed_to_end']],
+}
+const RED_OF = {
+  'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
+  'hook-from-ad-name': ['C_HOOK_AD'], 'attended-threshold': ['C_ATTENDED'], 'stayed-to-end': ['C_STAYED'],
+  'klaviyo-row-mapping': ['K_MAPPING'], 'hook-from-utm': ['K_HOOK_UTM'], 'import-never-enrolls': ['K_NO_ENROLL'], 'giveaway-eligible': ['K_GIVEAWAY'],
+}
+
+// ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
+const active = H.selectors(TAMPERS)
+for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
+const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ads-ingest-'))
+for (const rel of FILES) {
+  let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
+  for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
+    if (file !== rel) continue
+    if (!src.includes(from)) { console.error(`dead anchor: ${t} in ${file}`); process.exit(2) }
+    src = src.split(from).join(to)
+  }
+  const js = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText
+  const dest = path.join(out, rel.replace(/\.ts$/, '.js'))
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+  fs.writeFileSync(dest, js)
+}
+const load = H.install(out)
+const C = load(CT), K = load(KI), L = load(LS)
+
+const rows = []
+const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+const ORG = '00000000-0000-0000-0000-000000000001'
+const NOW = '2026-12-16T15:00:00.000Z'
+const noConsent = { emailMarketing: null, smsMarketing: null, smsService: null, suppressedEmail: false, suppressedSms: false, doNotContact: false, phoneMatches: true }
+const facts = (o = {}) => ({ contact: null, hasAttribution: false, card: null, enrolled: false, leadRecorded: false, consent: noConsent, ...o })
+const parsed = (row, line = 2, phone = null) => ({ line, phone, row: { email_state: null, ...row } })
+
+;(async () => {
+  // ── A_DEDUPE ──
+  {
+    const A = { id: 'A', email: 'a@x.com', phone: null, tags: [], created_at: '2020-01-01T00:00:00Z' }
+    const B = { id: 'B', email: 'b@x.com', phone: '+18285550101', tags: [], created_at: '2021-01-01T00:00:00Z' }
+    const Cc = { id: 'C', email: null, phone: '(828) 555-0101', tags: [], created_at: '2022-01-01T00:00:00Z' }
+    const D = { id: 'D', email: 'd@x.com', phone: null, custom_fields: { alt_emails: ['alt@x.com'] }, tags: [], created_at: '2023-01-01T00:00:00Z' }
+    const idx = K.buildIndex([D, Cc, B, A])
+    const m = (e, p) => (K.matchRow(idx, e, p) || {}).id || null
+    const cases = [m('a@x.com', null) === 'A', m('new@x.com', '828.555.0101') === 'B', m(' B@X.com ', null) === 'B', m('alt@x.com', null) === 'D',
+      m('none@x.com', null) === null, m('a@x.com', '+18285550101') === 'A', m('none@x.com', '+15555550000') === null]
+    const plan = K.planRow(parsed({ email: 'new@x.com' }, 2, '+18285550101'), ORG, facts({ contact: B }), NOW)
+    const read = K.readRows('email,cyy_mobile_phone\none@x.com,8285550111\ntwo@x.com,(828) 555-0111\nthree@x.com,\n')
+    check('A_DEDUPE', cases.every(Boolean) && plan.match === 'matched' && plan.create === null && plan.contactId === 'B'
+      && read.rows.length === 2 && eq(read.skipped, [{ line: 3, reason: 'same_person_in_file' }]),
+    { cases: cases.map((x) => (x ? 1 : 0)).join(''), create: plan.create, skipped: read.skipped })
+  }
+
+  // ── A_FIRST_TOUCH ──
+  {
+    const row = { email: 'p@x.com', cyy_utm_content: 'NP_Live_H3_cold_video', cyy_q1: 'Trusting my own decisions', cyy_q2_slug: 'ready_now' }
+    const existing = { id: 'E', email: 'p@x.com', phone: null, tags: ['sensorium'], created_at: '2020-01-01T00:00:00Z' }
+    const had = K.planRow(parsed(row), ORG, facts({ contact: existing, hasAttribution: true }), NOW)
+    const fresh = K.planRow(parsed(row), ORG, facts({ contact: existing, hasAttribution: false }), NOW)
+    const isFirst = (t) => /^(hook|warm|q1|q2):/.test(t)
+    const want = ['Choose Your Year Dec 15', 'hook:H3', 'q1:trusting-my-own-decisions', 'q2:ready-now']
+    // a raced attribution: the insert answers 23505, and no first-touch tag is added
+    const db = H.stubDb({ contacts: [{ id: 'E', tags: ['sensorium'] }] }, {
+      table: (t, ops) => (t === 'contact_attribution' && ops.some((o) => o[0] === 'insert') ? { data: null, error: { code: '23505' } } : undefined),
+    })
+    const plan = { problem: null, blockedBy: [], registeredStageId: 'S-REG', read: { rows: [parsed(row)] }, plans: [fresh] }
+    await K.writeImport(db, ORG, plan, null)
+    const upd = db.calls.find((c) => c.table === 'contacts' && c.ops.some((o) => o[0] === 'update'))
+    const written = upd ? upd.ops.find((o) => o[0] === 'update')[1][0].tags : []
+    check('A_FIRST_TOUCH', had.attribution === null && eq(had.tagsToAdd, ['Choose Your Year Dec 15']) && !had.tagsWritten.some(isFirst)
+      && fresh.attribution && fresh.attribution.source === 'klaviyo_cyy' && fresh.attribution.q2 === 'ready-now' && want.every((t) => fresh.tagsToAdd.includes(t))
+      && !written.some(isFirst) && written.includes('Choose Your Year Dec 15'),
+    { had: had.tagsToAdd, fresh: fresh.tagsToAdd, raced: written })
+  }
+
+  // ── A_CONSENT ──
+  {
+    const d = (row, f = {}) => K.decideConsent({ email: 'c@x.com', email_state: null, ...row }, { ...noConsent, ...f })
+    const g = (r) => r.grants.map((x) => `${x.channel}:${x.kind}`).join(',')
+    const cases = [
+      g(d({ email_state: 'subscribed' })) === 'email:marketing',
+      g(d({}, { emailMarketing: 'marketing_revoked' })) === '',
+      g(d({ email_state: 'unsubscribed' })) === '',
+      g(d({ email_state: 'never_subscribed' })) === '',
+      g(d({ email_state: null })) === 'email:marketing',
+      g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: true })) === 'sms:service',
+      g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: true }, { smsMarketing: 'marketing_revoked' })) === '',
+      g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: true }, { smsService: 'service_revoked' })) === '',
+      g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: false })) === '',
+      g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: true }, { phoneMatches: false })) === '',
+      g(d({}, { suppressedEmail: true })) === '',
+      g(d({}, { emailMarketing: 'marketing_granted' })) === '',
+      g(d({ cyy_sms_reminders_opt_in: true }, { doNotContact: true })) === '',
+      g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: true }, { smsService: 'marketing_grant_covers_service' })) === '',
+    ]
+    check('A_CONSENT', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── C_HOOK_AD ──
+  {
+    const h = C.hookFromAdName
+    const cases = [h('NP_Live_H3_cold_video') === 'hook:H3', h('np_live_h0_x') === 'hook:H0', h('NP_Live_W1_retarget_img') === 'hook:W1',
+      h('NP_Live_H3') === 'hook:H3', h('NP_Live_H7_x') === 'hook:organic', h(null) === 'hook:organic', h('Other ad') === 'hook:organic',
+      eq(C.adTags({ ad_name: 'NP_Live_W1_x' }), ['hook:W1', 'warm:W1']), eq(C.adTags({ ad_name: 'NP_Live_H2_x', adset_name: 'CYY_W1_retarget' }), ['hook:H2', 'warm:W1']),
+      eq(C.adTags({ ad_name: 'NP_Live_H2_x', is_organic: true }), ['hook:organic']), eq(C.adTags({ ad_name: 'NP_Live_H2_x', adset_name: 'cold' }), ['hook:H2'])]
+    check('C_HOOK_AD', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── C_ATTENDED and C_STAYED ── (drawing 12:50 ET = 17:50Z; report at 18:30Z)
+  const DRAW = '2026-12-15T17:50:00Z', END = '2026-12-15T18:30:00Z'
+  const j = (a, b) => ({ email: 'z@x.com', join_time: `2026-12-15T${a}:00Z`, leave_time: b ? `2026-12-15T${b}:00Z` : null })
+  {
+    const at = (rs) => C.attendance(rs, DRAW, END)
+    const cases = [at([j('17:00', '17:04'), j('17:10', '17:16')]).attended === true, at([j('17:00', '17:10')]).attended === true,
+      at([{ ...j('17:00', null), leave_time: '2026-12-15T17:09:54Z' }]).attended === false, at([j('18:00', null)]).attended === true,
+      Math.round(at([j('17:00', '17:04'), j('17:10', '17:16')]).minutes) === 10]
+    check('C_ATTENDED', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+  {
+    const st = (rs) => C.attendance(rs, DRAW, END).stayed_to_end
+    const cases = [st([j('17:00', '17:49')]) === false, st([j('17:00', '17:50')]) === true, st([j('17:00', null)]) === true,
+      st([j('17:55', '18:00')]) === true, st([j('17:00', '17:30'), j('17:40', '17:45')]) === false]
+    check('C_STAYED', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── K_MAPPING ──
+  {
+    const csv = '﻿Email,First Name,Last Name,CYY_Q1,cyy q1 slug,cyy_q2,CYY Q2 Slug,cyy_mobile_phone,cyy_sms_reminders_opt_in,cyy_utm_content,cyy_registered_at,cyy_signup_page,Klaviyo ID,Email Marketing Consent,Favorite Color\r\n'
+      + 'Jane@Example.com,Jane,"Doe, Jr",Trusting my own decisions,trusting_my_own_decisions,Ready now,ready_now,(828) 555-0199,TRUE,NP_Live_H3_cold_video,2026-12-03T14:05:00-05:00,https://chooseyouryear.neuroprogeny.com/,01ABC,SUBSCRIBED,blue\r\n'
+      + 'test,,,,,,,,,,,,,,\r\n'
+      + 'sam@example.com,Sam,,,,,,,no,,,,,NEVER_SUBSCRIBED,\n'
+    const r = K.readRows(csv)
+    const a = r.rows[0] && r.rows[0].row, b = r.rows[1] && r.rows[1].row
+    const none = K.readRows('Name,Phone\nx,1\n')
+    check('K_MAPPING', r.rows.length === 2 && a.email === 'jane@example.com' && a.last_name === 'Doe, Jr' && a.cyy_q1_slug === 'trusting_my_own_decisions'
+      && a.cyy_q2_slug === 'ready_now' && r.rows[0].phone === '+18285550199' && a.cyy_sms_reminders_opt_in === true && a.profile_id === '01ABC'
+      && a.email_state === 'subscribed' && b.cyy_sms_reminders_opt_in === false && b.email_state === 'never_subscribed'
+      && eq(r.skipped, [{ line: 3, reason: 'no_email' }]) && eq(r.headers.unrecognised, ['Favorite Color'])
+      && r.headers.missingExpected.includes('cyy_utm_source') && !r.headers.missingExpected.includes('cyy_q1_slug') && r.hasEmailStateColumn
+      && eq(none.headers.missingRequired, ['email']) && none.rows.length === 0,
+    { rows: r.rows.length, unrecognised: r.headers.unrecognised, missing: r.headers.missingExpected, skipped: r.skipped })
+  }
+
+  // ── K_HOOK_UTM ──
+  {
+    const u = C.hookFromUtm
+    const cases = [u('NP_Live_H3_cold') === 'H3', u('h5') === 'H5', u('W1') === 'W1', u('NP_Live_W1_x') === 'W1', u('') === 'organic', u(null) === 'organic',
+      u('H7') === 'organic', u('spring_sale') === 'organic', eq(C.hookTags('W1'), ['hook:W1', 'warm:W1']), eq(C.hookTags('H2'), ['hook:H2']), eq(C.hookTags('organic'), ['hook:organic'])]
+    check('K_HOOK_UTM', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── K_NO_ENROLL ──
+  {
+    const strip = (s) => s.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n')
+    const srcs = ['src/lib/ads/klaviyo-import.ts', 'src/app/api/intake/klaviyo/route.ts'].map((f) => strip(fs.readFileSync(path.join(H.ROOT, f), 'utf8')))
+    const code = srcs.join('\n')
+    const banned = ['route_and_enroll', "'enroll'", 'raise_entry_event', 'claim_send', 'gate_check', 'campaign_enrollments', 'sequence_enrollments',
+      'entry_events', 'hub_lead_alerts', 'form_submissions', 'lead_device_submissions', 'fetch(', 'process_entry_events', 'import-events']
+    const hits = banned.filter((b) => code.includes(b))
+    const rpcs = Array.from(code.matchAll(/\.rpc\('([a-z_]+)'/g)).map((m) => m[1]).filter((n) => !['record_consent', 'consent_state'].includes(n))
+    const writes = Array.from(code.matchAll(/from\('([a-z_]+)'\)\.(insert|update|upsert|delete)/g)).map((m) => m[1]).filter((t) => !K.WRITE_TABLES.includes(t))
+    // recorded run: a new contact and a matched one, through the real writeImport
+    const db = H.stubDb({ contacts: [{ id: 'E', tags: [] }] })
+    const p1 = K.planRow(parsed({ email: 'n@x.com', cyy_sms_reminders_opt_in: true }, 2, '+18285550123'), ORG, facts(), NOW)
+    const p2 = K.planRow(parsed({ email: 'e@x.com' }, 3), ORG, facts({ contact: { id: 'E', email: 'e@x.com', phone: null, tags: [], created_at: '2020-01-01T00:00:00Z' } }), NOW)
+    await K.writeImport(db, ORG, { problem: null, blockedBy: [], registeredStageId: 'S-REG',
+      read: { rows: [parsed({ email: 'n@x.com', cyy_sms_reminders_opt_in: true }, 2, '+18285550123'), parsed({ email: 'e@x.com' }, 3)] }, plans: [p1, p2] }, null)
+    const wroteTables = Array.from(new Set(db.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
+    const calledRpcs = Array.from(new Set(db.calls.filter((c) => c.rpc).map((c) => c.rpc)))
+    const stages = ['s-reg', 's-con']
+    const route = K.listeningRoutes(['tag:choose-your-year-dec-15', 'form:webinar'], ['Choose Your Year Dec 15', 'hook:H3'], stages)
+    const stageRoute = K.listeningRoutes(['stage:s-con'], ['x'], stages)
+    const none = K.listeningRoutes(['form:webinar', 'tag:other'], ['Choose Your Year Dec 15'], stages)
+    let refused = false
+    try { await K.writeImport(H.stubDb(), ORG, { problem: null, blockedBy: ['tag:x'], registeredStageId: 'S', read: { rows: [] }, plans: [] }, null) } catch { refused = true }
+    check('K_NO_ENROLL', !hits.length && !rpcs.length && !writes.length && wroteTables.every((t) => K.WRITE_TABLES.includes(t))
+      && calledRpcs.every((r) => K.WRITE_RPCS.includes(r)) && calledRpcs.includes('record_consent')
+      && eq(route, ['tag:choose-your-year-dec-15']) && eq(stageRoute, ['stage:s-con']) && none.length === 0 && refused,
+    { hits, rpcs, writes, wroteTables, calledRpcs, route, stageRoute, refused })
+  }
+
+  // ── K_GIVEAWAY ──
+  {
+    const g = C.giveawayEligible
+    check('K_GIVEAWAY', g({ attended: true, stayed_to_end: true }) === true && g({ attended: true, stayed_to_end: false }) === false
+      && g({ attended: false, stayed_to_end: true }) === false && g({ attended: false, stayed_to_end: false }) === false)
+  }
+
+  // ── K_RERUN ── (the second run of the same file writes nothing)
+  {
+    const p = parsed({ email: 'r@x.com', email_state: 'subscribed', cyy_sms_reminders_opt_in: true, cyy_utm_content: 'NP_Live_H4_x', cyy_q2_slug: 'just_exploring', profile_id: 'P9' }, 2, '+18285550177')
+    const first = K.planRow(p, ORG, facts(), NOW)
+    const after = { id: 'R', email: 'r@x.com', phone: '+18285550177', tags: first.create.tags, created_at: NOW }
+    const second = K.planRow(p, ORG, facts({ contact: after, hasAttribution: true, card: 'Registered', leadRecorded: true,
+      consent: { ...noConsent, emailMarketing: 'marketing_granted', smsService: 'service_granted' } }), NOW)
+    const sum = K.summarise({ rows: [p], skipped: [], unrecognisedEmailState: 0 }, [second])
+    check('K_RERUN', !K.writesNothing(first) && K.writesNothing(second) && sum.nothingToWrite === 1, { second })
+  }
+
+  // ── S_FORWARD ──
+  {
+    const f = L.forwardMove
+    check('S_FORWARD', f(null, 'Registered') === 'add' && f('Registered', 'Registered') === null && f('Attended', 'Contacted') === null
+      && f('Contacted', 'Attended') === 'move' && f('Enrolled', 'Not Now') === null && f('Discovery Held', 'Enrolled') === 'move')
+  }
+
+  H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
+})()

@@ -1,0 +1,81 @@
+// src/app/api/intake/klaviyo/route.ts
+// POST /api/intake/klaviyo  (STAFF ONLY: withStaff, roles super_admin, admin or team_member of the org)
+//
+// The Klaviyo list import for Choose Your Year Dec 15 (src/lib/ads/klaviyo-import.ts). Not public: the middleware
+// sends an anonymous caller to /login, and withStaff answers 401 or 403 itself. Needs no middleware change.
+//
+// Body: { org_id, csv, mode: 'preview' | 'write', preview_hash? }
+//   preview  reads and plans every row, writes nothing; answers the counts and a hash of the file
+//   write    plans again from the same file on the server (the client's preview is never trusted) and writes it.
+//            Requires preview_hash to equal the file's hash, so the file written is the file previewed. Refused
+//            while an active campaign route listens on what the import writes (it would enroll someone).
+// Never sends, never enrolls. Logs carry counts and codes only.
+import { NextRequest, NextResponse } from 'next/server'
+import { createHash } from 'node:crypto'
+import { withStaff, requireOrg, bad } from '@/lib/api-guard'
+import { planImport, writeImport, writesNothing, type ImportPlan } from '@/lib/ads/klaviyo-import'
+
+export const dynamic = 'force-dynamic'
+export const maxDuration = 300
+
+const MAX_CSV_CHARS = 5_000_000
+
+const PROBLEMS: Record<string, string> = {
+  missing_required_header: 'The file has no email column. Export the list from Klaviyo with the Email column.',
+  pipeline_missing: 'The Choose Your Year Dec 15 pipeline is not set up in this workspace yet (migration hub_255).',
+  tables_missing: 'The attribution tables are not set up yet (migration hub_255).',
+  attribution_unreadable: 'The attribution table could not be read. Try again.',
+}
+
+function view(plan: ImportPlan, hash: string) {
+  return {
+    hash,
+    problem: plan.problem, problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null,
+    blocked_by: plan.blockedBy,
+    headers: { unrecognised: plan.read.headers.unrecognised, missing_required: plan.read.headers.missingRequired,
+      missing_expected: plan.read.headers.missingExpected, has_email_state_column: plan.read.hasEmailStateColumn },
+    summary: plan.summary,
+    skipped: plan.read.skipped,
+    // per line, no names, emails or answers
+    rows: plan.plans.map((p) => ({ line: p.line, match: p.match, hook: p.hook, nothing: writesNothing(p),
+      create: !!p.create, attribution: !!p.attribution, tags: p.tagsWritten.length, consent: p.consent.map((g) => `${g.channel}:${g.kind}`),
+      consent_skipped: p.consentSkipped, lead_event: !!p.leadEvent, place: p.place, existing_client: p.existingClient })),
+  }
+}
+
+export const POST = withStaff(async (req: NextRequest, ctx) => {
+  const body = await req.json().catch(() => null)
+  const orgId = requireOrg(ctx, body?.org_id)
+  if (typeof orgId !== 'string') return orgId
+  const csv = typeof body?.csv === 'string' ? body.csv : ''
+  if (!csv.trim()) return bad('Choose the Klaviyo CSV file first.')
+  if (csv.length > MAX_CSV_CHARS) return bad('That file is too large for one import (5 MB).')
+  const mode = body?.mode === 'write' ? 'write' : 'preview'
+  const hash = createHash('sha256').update(csv).digest('hex')
+
+  let plan: ImportPlan
+  try {
+    plan = await planImport(ctx.db, orgId, csv)
+  } catch (e) {
+    console.error(`[klaviyo-import] plan org=${orgId} failed: ${(e as Error).message}`)
+    return NextResponse.json({ error: 'The file could not be checked against the contacts. Try again.' }, { status: 500 })
+  }
+  console.info(`[klaviyo-import] ${mode} org=${orgId} rows=${plan.summary.rowsRead} new=${plan.summary.newContacts} matched=${plan.summary.matchedContacts} unchanged=${plan.summary.nothingToWrite} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
+  if (mode === 'preview') return NextResponse.json({ ok: true, mode, ...view(plan, hash) })
+
+  if (body?.preview_hash !== hash) return bad('This is not the file you previewed. Preview it again, then import.')
+  if (plan.problem) return NextResponse.json({ error: PROBLEMS[plan.problem] ?? plan.problem, ...view(plan, hash) }, { status: 409 })
+  if (plan.blockedBy.length) {
+    return NextResponse.json({ error: 'A campaign route listens on a tag or stage this import writes, so importing would enroll people. Turn those routes off first.',
+      ...view(plan, hash) }, { status: 409 })
+  }
+  try {
+    const result = await writeImport(ctx.db, orgId, plan, ctx.userId)
+    console.info(`[klaviyo-import] wrote org=${orgId} created=${result.contactsCreated} attribution=${result.attributionRows} consent=${result.consentGrants} leads=${result.leadEvents} cards=${result.cardsPlaced} unchanged=${result.rowsUnchanged} errors=${result.errors.length}`)
+    const nothing = plan.plans.every(writesNothing)
+    return NextResponse.json({ ok: true, mode, nothing_written: nothing, result, ...view(plan, hash) })
+  } catch (e) {
+    console.error(`[klaviyo-import] write org=${orgId} failed: ${(e as Error).message}`)
+    return NextResponse.json({ error: 'The import stopped part way. Run the same file again: rows already written are skipped.' }, { status: 500 })
+  }
+})

@@ -70,6 +70,7 @@ const HARNESSES = [
   { file: 'scripts/metrics/touch-tamper.cjs', selectors: ['sharedonly', 'readbody', 'countdry', 'nodelivered', 'tilebefore', 'stlimport', 'tilelength', 'tileimport', 'alertimport', '1'] },
   { file: 'scripts/lifecycle/lifecycle-tamper.cjs', selectors: ['liveany', 'leadnostage', 'tagover', 'phasemix', 'backward', 'coachbuys', 'closeall', 'early', 'idle4', 'dryapply', 'scanimport', '1'] },
   { file: 'scripts/campaigns/broadcast-tamper.cjs', selectors: ['bc_gate', 'bc_dry', 'bc_dupe', 'bc_batch', 'bc_pause', 'bc_paused', 'bc_deny', 'bc_exclude', 'bc_counts', '1'] },
+  { file: 'scripts/ads/ingest-tamper.cjs', selectors: ['dedupe', 'first-touch', 'consent-never-downgraded', 'hook-from-ad-name', 'attended-threshold', 'stayed-to-end', 'klaviyo-row-mapping', 'hook-from-utm', 'import-never-enrolls', 'giveaway-eligible', '1'] },
   { file: 'scripts/ads/analytics-tamper.cjs', selectors: ['rowparse', 'w1first', 'baseline', 'include', 'divzero', 'leadaction', 'upsertkey', 'nygate', 'complaint', 'settings', 'tokenleak', '1'] },
 ]
 let fail = 0
