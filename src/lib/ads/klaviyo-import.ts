@@ -17,6 +17,8 @@
 // that exact key, so the write step refuses to run while any active route in the org listens on a tag the import
 // adds or on the Registered stage, the one stage it places at (listeningRoutes). New contacts get their tags in the
 // INSERT, which no trigger turns into an entry event.
+// CALL TASKS: the route adds one more "write only what is missing" step after the write (src/lib/ads/call-tasks.ts),
+// public.tasks only; a task insert raises no entry event.
 //
 // Logs carry counts, line numbers and error codes only: never a name, an email, a phone or an answer.
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -622,13 +624,15 @@ export interface WriteResult {
   cardsPlaced: number
   alreadyRecorded: number
   rowsUnchanged: number
+  /** ids of the contacts this run created (the call-task step adds them to the matched ones) */
+  createdIds: string[]
   errors: Array<{ line: number; step: string; code: string }>
 }
 
 /** Writes the plan, row by row. A row that fails one step records the error and the rest of the file continues. */
 export async function writeImport(db: SupabaseClient, orgId: string, plan: ImportPlan, actor: string | null): Promise<WriteResult> {
   const res: WriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, cardsPlaced: 0,
-    alreadyRecorded: 0, rowsUnchanged: 0, errors: [] }
+    alreadyRecorded: 0, rowsUnchanged: 0, createdIds: [], errors: [] }
   if (plan.problem || plan.blockedBy.length || !plan.registeredStageId) throw new Error('import is not allowed to write')
   const byLine = new Map<number, ParsedRow>(plan.read.rows.map((r) => [r.line, r]))
   for (const p of plan.plans) {
@@ -640,6 +644,7 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
       if (!made.id) { err('contact', { code: made.code ?? undefined }); continue }
       contactId = made.id
       res.contactsCreated++
+      res.createdIds.push(made.id)
       res.tagsAdded += p.tagsWritten.length
     }
     let firstTouch = true
