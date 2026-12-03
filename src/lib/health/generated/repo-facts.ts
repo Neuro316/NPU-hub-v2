@@ -119,6 +119,12 @@ export const REPO_FACTS: RepoFacts = {
       ok: true,
       new: 0,
       known: 0
+    },
+    {
+      id: 'G8',
+      ok: true,
+      new: 0,
+      known: 0
     }
   ],
   prefixOverlap: [
