@@ -25,6 +25,8 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { toE164 } from '@/lib/phone'
 import {
   TAGS, KLAVIYO_LIST_ID, hookFromUtm, hookTags, firstTouchTags, slugPart, klaviyoExternalId, supabaseProjectOf,
+  KLAVIYO_IGNORED_COLUMNS, TEST_UTM_SOURCE, EMAIL_CONSENT_KIND, SMS_CONSENT_KIND, CYY_CONSENT_SOURCE, CYY_EMAIL_CONSENT_TEXT,
+  CYY_SMS_CONSENT_TEXT, CYY_UNDER_BUTTON_TEXT, CYY_PRIVACY_URL, CYY_PAGE_URL, CYY_PAGE_READ_AT, KLAVIYO_CUSTOM_SOURCE,
   type Hook, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo,
 } from '@/lib/ads/contract'
 import { cyyPipeline, forwardMove, STAGE_ORDER } from '@/lib/pipelines/live-show'
@@ -39,8 +41,11 @@ export const READ_RPCS = ['consent_state'] as const
 export const IMPORT_SOURCE = 'klaviyo_cyy'
 /** contacts.source for a contact this import creates. Starts with 'import', so isImportedLead (src/lib/metrics/imported.ts) never counts it as a new arrival. */
 export const CONTACT_SOURCE = 'import_klaviyo_cyy'
-/** record_consent source. 'import' is the one source the consent ledger accepts without the exact text shown, which the export does not carry. */
-export const CONSENT_SOURCE = 'import'
+/**
+ * record_consent source: the page the person ticked the box on, with the exact box text as text_shown (inbox 005,
+ * Dec 3 2026). consent_events accepts any source when text_shown is not empty (hub_225 consent_events_check).
+ */
+export const CONSENT_SOURCE = CYY_CONSENT_SOURCE
 export const MAX_ROWS = 5000
 
 /**
@@ -80,9 +85,11 @@ export function parseCsv(text: string): string[][] {
 export type Field = Exclude<keyof KlaviyoProfileRow, never> | 'phone_number'
 
 /**
- * THE header mapping. Matched case-insensitively, ignoring spaces and underscores. ASSUMED: no real export has been
- * seen; every alias here is listed in the report. phone_number (Klaviyo's own Phone Number) is used only when
- * cyy_mobile_phone is blank.
+ * THE header mapping. Matched case-insensitively, ignoring spaces and underscores. The real export (Klaviyo's export
+ * screen, Dec 3 2026) has Email, Klaviyo ID, First Name, Last Name, Phone Number, the standard columns in
+ * KLAVIYO_IGNORED_COLUMNS, then the cyy_ properties that some profile has a value for. Every cyy_ column is optional:
+ * a missing one is empty for every row and is shown as information only. phone_number (Klaviyo's own Phone Number)
+ * is used only when cyy_mobile_phone is blank. The real list carries no email subscription column.
  */
 export const HEADER_ALIASES: Record<Field, readonly string[]> = {
   email: ['email', 'email address', 'e-mail'],
@@ -108,7 +115,7 @@ export const HEADER_ALIASES: Record<Field, readonly string[]> = {
   phone_number: ['phone number', 'phone'],
 }
 export const REQUIRED_FIELDS: readonly Field[] = ['email']
-/** Expected on this list; the preview names any that are missing. */
+/** Expected on this list; the preview names any not in this export as information ("treated as empty"), never as an error. */
 export const EXPECTED_FIELDS: readonly Field[] = ['first_name', 'last_name', 'cyy_q1', 'cyy_q1_slug', 'cyy_q2', 'cyy_q2_slug',
   'cyy_mobile_phone', 'cyy_sms_reminders_opt_in', 'cyy_utm_source', 'cyy_utm_medium', 'cyy_utm_campaign', 'cyy_utm_content',
   'cyy_utm_term', 'cyy_referrer', 'cyy_registered_at', 'cyy_signup_page']
@@ -117,7 +124,10 @@ export const normHeader = (h: string) => String(h ?? '').replace(/^﻿/, '').toL
 
 export interface HeaderMap {
   index: Partial<Record<Field, number>>
+  /** headers outside the mapped fields, the cyy_ set and Klaviyo's known standard columns */
   unrecognised: string[]
+  /** Klaviyo standard columns present and not used (ignored quietly) */
+  ignored: string[]
   missingRequired: Field[]
   missingExpected: Field[]
 }
@@ -126,15 +136,17 @@ export interface HeaderMap {
 export function mapHeaders(headers: string[]): HeaderMap {
   const lookup = new Map<string, Field>()
   ;(Object.keys(HEADER_ALIASES) as Field[]).forEach((f) => HEADER_ALIASES[f].forEach((a) => lookup.set(normHeader(a), f)))
+  const known = new Set(KLAVIYO_IGNORED_COLUMNS.map(normHeader))
   const index: Partial<Record<Field, number>> = {}
-  const unrecognised: string[] = []
+  const unrecognised: string[] = [], ignored: string[] = []
   headers.forEach((h, i) => {
     const f = lookup.get(normHeader(h))
     if (f && index[f] === undefined) index[f] = i
+    else if (known.has(normHeader(h))) ignored.push(String(h).trim())
     else if (String(h ?? '').trim() !== '') unrecognised.push(String(h).trim())
   })
   return {
-    index, unrecognised,
+    index, unrecognised, ignored,
     missingRequired: REQUIRED_FIELDS.filter((f) => index[f] === undefined),
     missingExpected: EXPECTED_FIELDS.filter((f) => index[f] === undefined),
   }
@@ -169,7 +181,7 @@ export function isoOrNull(v: string | null | undefined): string | null {
 }
 
 export interface ParsedRow { line: number; row: KlaviyoProfileRow; phone: string | null }
-export interface Skipped { line: number; reason: 'no_email' | 'same_person_in_file' | 'too_many_rows' }
+export interface Skipped { line: number; reason: 'no_email' | 'test_profile' | 'same_person_in_file' | 'too_many_rows' }
 export interface ReadResult {
   headers: HeaderMap
   rows: ParsedRow[]
@@ -193,6 +205,7 @@ export function readRows(text: string): ReadResult {
     if (k > MAX_ROWS) { out.skipped.push({ line, reason: 'too_many_rows' }); continue }
     const email = String(cell(r, 'email') ?? '').trim().toLowerCase()
     if (!isUsableEmail(email)) { out.skipped.push({ line, reason: 'no_email' }); continue }
+    if (String(cell(r, 'cyy_utm_source') ?? '').trim().toLowerCase() === TEST_UTM_SOURCE) { out.skipped.push({ line, reason: 'test_profile' }); continue }
     let email_state: KlaviyoEmailState | null = null
     if (out.hasEmailStateColumn) {
       const es = emailStateOf(cell(r, 'email_state'))
@@ -263,6 +276,8 @@ export function matchRow(idx: Map<string, ContactSnap>, email: string, phone: st
 export interface ConsentFacts {
   /** consent_state(...).reason, or null for a contact not yet created */
   emailMarketing: string | null
+  /** consent_state email service reason (optional; null when not read) */
+  emailService?: string | null
   smsMarketing: string | null
   smsService: string | null
   suppressedEmail: boolean
@@ -273,30 +288,58 @@ export interface ConsentFacts {
 }
 export type ConsentGrant = { channel: 'email' | 'sms'; kind: 'marketing' | 'service' }
 
-const revoked = (r: string | null) => String(r ?? '').endsWith('_revoked')
+const revoked = (r: string | null | undefined) => String(r ?? '').endsWith('_revoked')
 
-/** Pure: which grants to record. Unticked, absent, unsubscribed, suppressed or never subscribed records nothing. */
+/** Pure: whether consent of `kind` is already in force, from consent_state's reasons for marketing and service. */
+const alreadyGranted = (kind: 'marketing' | 'service', marketing: string | null | undefined, service: string | null | undefined) =>
+  kind === 'marketing' ? marketing === 'marketing_granted' : service === 'service_granted' || service === 'marketing_grant_covers_service'
+
+/**
+ * Pure: which grants to record. Unticked, absent, unsubscribed, suppressed or never subscribed records nothing.
+ * The kind of each channel is EMAIL_CONSENT_KIND and SMS_CONSENT_KIND (both pending Cameron). A revocation of either
+ * kind on the channel blocks the grant.
+ */
 export function decideConsent(row: KlaviyoProfileRow, f: ConsentFacts): { grants: ConsentGrant[]; skipped: string[] } {
   const grants: ConsentGrant[] = [], skipped: string[] = []
-  // email: the export's state; no subscription column means a row on this list is subscribed
+  // email: the export's state; no subscription column (the real list) means a row on this list is subscribed
   const state = row.email_state ?? 'subscribed'
   if (state === 'subscribed') {
     if (f.doNotContact) skipped.push('email:do_not_contact')
-    else if (revoked(f.emailMarketing)) skipped.push('email:opted_out')
+    else if (revoked(f.emailMarketing) || revoked(f.emailService)) skipped.push('email:opted_out')
     else if (f.suppressedEmail) skipped.push('email:suppressed')
-    else if (f.emailMarketing === 'marketing_granted') skipped.push('email:already_granted')
-    else grants.push({ channel: 'email', kind: 'marketing' })
+    else if (alreadyGranted(EMAIL_CONSENT_KIND, f.emailMarketing, f.emailService)) skipped.push('email:already_granted')
+    else grants.push({ channel: 'email', kind: EMAIL_CONSENT_KIND })
   } else skipped.push(`email:${state}`)
-  // sms: the reminders box, so kind service (ruling pending with the coordinator)
+  // sms: the reminders box
   if (row.cyy_sms_reminders_opt_in === true) {
     if (!f.phoneMatches) skipped.push('sms:phone_differs')
     else if (f.doNotContact) skipped.push('sms:do_not_contact')
     else if (revoked(f.smsMarketing) || revoked(f.smsService)) skipped.push('sms:opted_out')
     else if (f.suppressedSms) skipped.push('sms:suppressed')
-    else if (f.smsService === 'service_granted' || f.smsService === 'marketing_grant_covers_service') skipped.push('sms:already_granted')
-    else grants.push({ channel: 'sms', kind: 'service' })
+    else if (alreadyGranted(SMS_CONSENT_KIND, f.smsMarketing, f.smsService)) skipped.push('sms:already_granted')
+    else grants.push({ channel: 'sms', kind: SMS_CONSENT_KIND })
   }
   return { grants, skipped }
+}
+
+/**
+ * Pure: THE record_consent arguments for one grant: the page as the source and the exact words of the box the person
+ * ticked as text_shown. The evidence holds the list id, Klaviyo's custom_source, the page URL, the CSV line, which
+ * box, and the under-button line with the privacy link.
+ */
+export function consentArgs(g: ConsentGrant, contactId: string, line: number, row: KlaviyoProfileRow, actor: string | null): Record<string, unknown> {
+  const sms = g.channel === 'sms'
+  return {
+    p_contact: contactId, p_channel: g.channel, p_kind: g.kind, p_action: 'granted', p_basis: 'express_consent',
+    p_source: CONSENT_SOURCE, p_text_shown: sms ? CYY_SMS_CONSENT_TEXT : CYY_EMAIL_CONSENT_TEXT,
+    p_evidence: {
+      origin: IMPORT_SOURCE, list_id: KLAVIYO_LIST_ID, custom_source: KLAVIYO_CUSTOM_SOURCE, page_url: CYY_PAGE_URL, line,
+      box: sms ? 'sms_consent' : 'email_consent', property: sms ? 'cyy_sms_reminders_opt_in' : 'list_subscription',
+      under_button: CYY_UNDER_BUTTON_TEXT, privacy_url: CYY_PRIVACY_URL, text_read_at: CYY_PAGE_READ_AT,
+      email_state: row.email_state ?? 'no_column', registered_at: row.cyy_registered_at ?? null,
+    },
+    p_actor: actor,
+  }
 }
 
 // ─── The plan for one row ────────────────────────────────────────────────────────────────────────────────────────
@@ -529,14 +572,15 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
   }
 
   // consent state, matched contacts only (a new contact has none)
-  const states = new Map<string, { em: string | null; sm: string | null; ss: string | null }>()
+  const states = new Map<string, { em: string | null; es: string | null; sm: string | null; ss: string | null }>()
   for (const ch of chunks(ids, 10)) {
     await Promise.all(ch.map(async (id) => {
       const q = (channel: string, kind: string) => db.rpc('consent_state', { p_contact: id, p_channel: channel, p_kind: kind })
-      const [em, sm, ss] = await Promise.all([q('email', 'marketing'), q('sms', 'marketing'), q('sms', 'service')])
-      const err = em.error || sm.error || ss.error
+      const [em, es, sm, ss] = await Promise.all([q('email', 'marketing'), q('email', 'service'), q('sms', 'marketing'), q('sms', 'service')])
+      const err = em.error || es.error || sm.error || ss.error
       if (err) throw fail('consent_state', err)
-      states.set(id, { em: (em.data as any)?.reason ?? null, sm: (sm.data as any)?.reason ?? null, ss: (ss.data as any)?.reason ?? null })
+      states.set(id, { em: (em.data as any)?.reason ?? null, es: (es.data as any)?.reason ?? null, sm: (sm.data as any)?.reason ?? null,
+        ss: (ss.data as any)?.reason ?? null })
     }))
   }
 
@@ -549,7 +593,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
       enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: !!c && leads.has(`${c.id}|${klaviyoExternalId(p.row)}`),
       consent: {
-        emailMarketing: st?.em ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
+        emailMarketing: st?.em ?? null, emailService: st?.es ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: supEmail.has(p.row.email), suppressedSms: !!last10(p.phone) && supSms.has(last10(p.phone)),
         doNotContact: !!c?.do_not_contact, phoneMatches: !!last10(p.phone) && last10(p.phone) === last10(contactPhone),
       },
@@ -611,13 +655,7 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
     }
     const row = byLine.get(p.line)!.row
     for (const g of p.consent) {
-      const { error } = await db.rpc('record_consent', {
-        p_contact: contactId, p_channel: g.channel, p_kind: g.kind, p_action: 'granted', p_basis: 'express_consent',
-        p_source: CONSENT_SOURCE, p_text_shown: null,
-        p_evidence: { origin: IMPORT_SOURCE, list_id: KLAVIYO_LIST_ID, line: p.line, box: g.channel === 'sms' ? 'cyy_sms_reminders_opt_in' : 'list_subscription',
-          email_state: row.email_state ?? 'no_column', registered_at: row.cyy_registered_at ?? null },
-        p_actor: actor,
-      })
+      const { error } = await db.rpc('record_consent', consentArgs(g, contactId!, p.line, row, actor))
       if (error) err(`consent_${g.channel}`, error); else res.consentGrants++
     }
     if (p.leadEvent) {
