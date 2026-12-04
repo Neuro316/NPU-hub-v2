@@ -17,6 +17,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { detect, courseworkCleared, type Contact, type Found } from './detect'
 import { textAlerts, type Line, type TextAlertOut } from './text-alerts'
+import { draftFollowups, type FollowupDeps, type FollowupRunOut } from './followup'
 import { isResolvedClear, liveResolutions, resolvedClearText } from '@/lib/resolve/check'
 import { altEmails, groupPeople, last10 } from '@/lib/contacts/same-person'
 import {
@@ -34,6 +35,10 @@ const lower = (s: unknown) => String(s ?? '').trim().toLowerCase()
 const MISSING = ['42P01', 'PGRST205']
 /** cleared_reason for a situation whose contact is now known to be staff, or a duplicate of another contact. */
 export const STAFF_OR_DUPLICATE = 'staff_or_duplicate'
+/** cleared_reason when a person sent the drafted follow-up, or skipped it, from the card (q35 Part 2) */
+export const FOLLOWUP_SENT = 'followup_sent'
+export const FOLLOWUP_SKIPPED = 'followup_skipped'
+const BY_A_PERSON: Record<string, string> = { [FOLLOWUP_SENT]: 'the follow-up was sent from this card', [FOLLOWUP_SKIPPED]: 'the follow-up was skipped' }
 /** team_profiles roles that make a person staff (the same list as api-guard's STAFF_TEAM_ROLES). */
 const STAFF_TEAM_ROLES = ['super_admin', 'admin', 'team_member']
 /** org_members roles that make a platform admin staff of the Hub org the run is for. */
@@ -51,8 +56,11 @@ export interface RunDeps {
   /** the unanswered text alert's channel post; without it (and lines) the alert does not run */
   slackChannel?: (orgId: string, channel: string, text: string) => Promise<{ ok: boolean; code: string | null }>
   lines?: (orgId: string) => Promise<Line[]>
+  /** q35 Part 2: the drafting core's model and mailbox access. With it, every open card without a follow-up draft gets
+   *  one (followup.ts), right after the cards are raised. Without it nothing is drafted. Nothing is ever sent here. */
+  followups?: FollowupDeps
 }
-export interface RunOut { skipped?: string; raised: number; cleared: number; digest: string | null; counts: Record<string, number>; textAlert?: TextAlertOut }
+export interface RunOut { skipped?: string; raised: number; cleared: number; digest: string | null; counts: Record<string, number>; textAlert?: TextAlertOut; followups?: FollowupRunOut }
 
 export type Excluded = 'staff' | 'duplicate'
 export interface Eligible {
@@ -237,8 +245,9 @@ export async function clearSituation(db: SupabaseClient, now: number, row: any, 
   const { data: card } = await db.from('kanban_tasks').select('id, column_id, description').eq('id', row.task_id).maybeSingle()
   if (!card || (trashCol && (card as any).column_id === trashCol)) return
   const note = reason === STAFF_OR_DUPLICATE ? 'this contact is staff, or a duplicate of another contact'
-    : isResolvedClear(reason) ? `no reply needed (${resolvedClearText(reason)})` : reason
-  const patch: Record<string, unknown> = { description: `${(card as any).description ?? ''}\n\n${isResolvedClear(reason) ? 'Cleared' : 'Cleared on its own'}: ${note}.`.trim(), completed_at: iso(now), updated_at: iso(now) }
+    : isResolvedClear(reason) ? `no reply needed (${resolvedClearText(reason)})` : BY_A_PERSON[reason] ?? reason
+  const byPerson = isResolvedClear(reason) || !!BY_A_PERSON[reason]
+  const patch: Record<string, unknown> = { description: `${(card as any).description ?? ''}\n\n${byPerson ? 'Cleared' : 'Cleared on its own'}: ${note}.`.trim(), completed_at: iso(now), updated_at: iso(now) }
   if (doneCol) patch.column_id = doneCol
   const { error: kErr } = await db.from('kanban_tasks').update(patch).eq('id', row.task_id)
   if (kErr) console.error(`[touchpoints] card move failed: ${kErr.code ?? 'unknown'}`)
@@ -295,6 +304,9 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   // raise: never a key seen before (open or cleared), one open per contact and situation, new ones inside the lookback
   const candidates = found.filter((f) => Date.parse(f.since) >= now - LOOKBACK_DAYS * DAY && contacts.has(f.contactId) && !elig.excluded.has(f.contactId))
   out.raised += await raiseCandidates(d, candidates, stillOpen, names)
+
+  // q35 Part 2: the new cards (and any open card still without one) get their follow-up drafted now. Drafts only.
+  if (d.followups) out.followups = await draftFollowups({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl }, d.followups)
 
   out.digest = await dailyDigest(d, out)
   if (d.slackChannel && d.lines) out.textAlert = await textAlerts({ db, orgId, now, hubUrl: d.hubUrl, slackChannel: d.slackChannel, lines: d.lines }, elig)

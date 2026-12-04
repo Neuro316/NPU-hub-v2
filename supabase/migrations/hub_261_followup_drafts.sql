@@ -1,7 +1,8 @@
 -- hub_261_followup_drafts.sql
 --
--- STATUS: PROPOSED 2026-12-04. NOT APPLIED. Needs a go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back below.
+-- STATUS: APPLIED 2026-12-04 by the Hub chat: nonprod (cpasntagxhxitavivwlb) ledger version 20261204172001, then
+-- production (htfrfaxlcuyawtlztxxm) ledger version 20261204172221, each followed by NOTIFY pgrst and the read-back
+-- below, which matched on both.
 -- Hub band. hub_259 and hub_260 are proposed on other branches; no file or branch uses 261. This file touches only
 -- public.hub_drafts, which neither of them touches, so the three may be applied in any order.
 --
