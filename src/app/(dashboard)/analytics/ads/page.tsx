@@ -12,7 +12,7 @@ import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUEN
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
 
-interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null }
+interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null; clicks: number; link_over_clicks: number }
 interface Send {
   name: string; kind: string; source_id: string | null; step_id: string | null; first_sent_at: string; last_sent_at: string
   sent: number; delivered: number; open_rate: number | null; click_rate: number | null; complaints: number; complaint_rate: number | null
@@ -71,6 +71,12 @@ function Tile({ label, value, sub }: { label: string; value: string; sub?: strin
 }
 
 const TH = 'text-[10px] text-gray-500 font-medium uppercase tracking-wider text-right px-2 py-2 whitespace-nowrap'
+// Meta's own words for the two fields (marketing-api/reference/ad-account/insights, read Dec 4 2026)
+const LINK_OVER_CLICKS_HELP = 'Link clicks above clicks: Meta reported more link clicks than clicks on that many ad-days. Meta defines clicks as "The number of clicks on your ads." and inline link clicks (the link clicks here) as "The number of clicks on links to select destinations or experiences, on or off Facebook-owned properties. Inline link clicks use a fixed 1-day-click attribution window." The two are counted separately by Meta, so link CTR (link clicks over impressions) and the totals are shown as Meta reported them.'
+/** Link CTR, with a mark when Meta reported more link clicks than clicks on any ad-day of the line. */
+function LinkCtr({ l }: { l: Pick<Line, 'link_ctr' | 'link_over_clicks'> }) {
+  return <>{pct(l.link_ctr)}{l.link_over_clicks > 0 && <span className="text-[9px] text-gray-500 align-super" title={LINK_OVER_CLICKS_HELP}> link clicks above clicks, {l.link_over_clicks} {l.link_over_clicks === 1 ? 'day' : 'days'}</span>}</>
+}
 const TD = 'text-xs text-np-dark text-right px-2 py-1.5 whitespace-nowrap'
 
 function SpendCells({ l }: { l: Line }) {
@@ -78,7 +84,7 @@ function SpendCells({ l }: { l: Line }) {
     <>
       <td className={TD}>{usd(l.spend)}</td>
       <td className={TD}>{int(l.impressions)}</td>
-      <td className={TD}>{pct(l.link_ctr)}</td>
+      <td className={TD}><LinkCtr l={l} /></td>
       <td className={TD}>{usd(l.cpm)}</td>
       <td className={TD}>{pct(l.hold_rate)}</td>
       <td className={TD}>{freq(l.frequency)}</td>
@@ -228,6 +234,7 @@ export default function AdsDashboardPage() {
               </tbody>
             </table>
             <p className="text-[10px] text-gray-400 mt-2">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
+            <p className="text-[10px] text-gray-400 mt-1">{LINK_OVER_CLICKS_HELP}</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
@@ -257,7 +264,7 @@ export default function AdsDashboardPage() {
                       <td className={`${TD} text-left`}>{a.campaign_name ?? DASH}</td>
                       <td className={TD}>{usd(a.spend)}</td>
                       <td className={TD}>{int(a.impressions)}</td>
-                      <td className={TD}>{pct(a.link_ctr)}</td>
+                      <td className={TD}><LinkCtr l={a} /></td>
                       <td className={TD}>{pct(a.hold_rate)}</td>
                       <td className={TD}>{freq(a.frequency)}</td>
                       <td className={TD}>{int(a.leads_reported)}</td>

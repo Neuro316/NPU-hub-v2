@@ -150,6 +150,8 @@ export interface SpendLike {
   spend: number | string
   impressions: number | string
   link_clicks: number | string | null
+  /** Meta's clicks (all); optional so older callers need not send it */
+  clicks?: number | string | null
   leads_reported: number | string
   /** daily reach for this ad and day; null when Meta sent none */
   reach?: number | string | null
@@ -169,14 +171,26 @@ export interface Line {
   hold_rate: number | null
   /** impressions over the sum of daily reach: a lower bound on true frequency (see frequencyAtLeast) */
   frequency: number | null
+  /** Meta's clicks (all) */
+  clicks: number
+  /**
+   * Ad-day rows where Meta reported more link clicks (inline_link_clicks) than clicks (all). Meta defines them
+   * separately: clicks is "The number of clicks on your ads"; inline_link_clicks counts "clicks on links to select
+   * destinations or experiences, on or off Facebook-owned properties" with "a fixed 1-day-click attribution window"
+   * (marketing-api/reference/ad-account/insights, read Dec 4 2026). Shown as a mark beside link CTR; the totals and
+   * link CTR (link clicks over impressions) are unchanged.
+   */
+  link_over_clicks: number
 }
 
 const DAY_MS = 86_400_000
 const n0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
-const empty = () => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0 })
-type Sums = ReturnType<typeof empty> & { plays?: number | null; playImpressions?: number; reach?: number[] }
+const empty = (): Sums => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0, clicks: 0, link_over_clicks: 0 })
+type Sums = { spend: number; impressions: number; link_clicks: number; leads_reported: number; clicks?: number; link_over_clicks?: number; plays?: number | null; playImpressions?: number; reach?: number[] }
 function add(s: Sums, r: SpendLike) {
   s.spend += n0(r.spend); s.impressions += n0(r.impressions); s.link_clicks += n0(r.link_clicks); s.leads_reported += n0(r.leads_reported)
+  s.clicks = (s.clicks ?? 0) + n0(r.clicks)
+  if (r.link_clicks != null && r.link_clicks !== '' && r.clicks != null && r.clicks !== '' && n0(r.link_clicks) > n0(r.clicks)) s.link_over_clicks = (s.link_over_clicks ?? 0) + 1
   if (r.video_3s_plays != null && r.video_3s_plays !== '') {
     s.plays = (s.plays ?? 0) + n0(r.video_3s_plays); s.playImpressions = (s.playImpressions ?? 0) + n0(r.impressions)
   }
@@ -209,6 +223,7 @@ export function line(s: Sums): Line {
     cost_per_lead: ratio(s.spend, s.leads_reported),
     hold_rate: holdRate(s.plays, s.playImpressions ?? 0),
     frequency: s.reach?.length ? frequencyAtLeast(s.impressions, s.reach) : null,
+    clicks: s.clicks ?? 0, link_over_clicks: s.link_over_clicks ?? 0,
   }
 }
 

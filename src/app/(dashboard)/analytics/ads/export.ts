@@ -9,6 +9,8 @@ import { STATE_LABEL, type ScorecardEntry } from './scorecard'
 interface SpendLine {
   spend: number; impressions: number; link_ctr: number | null; hold_rate: number | null; frequency: number | null
   leads_reported: number; cost_per_lead: number | null
+  /** ad-days where Meta reported more link clicks than clicks (roi.ts Line) */
+  link_over_clicks: number
 }
 export interface ExportData {
   range: number; since: string; until: string
@@ -42,10 +44,10 @@ function meta(d: ExportData, stamp: string): Cell[][] {
   ]
 }
 
-const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
+const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Link clicks above clicks (ad-days)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
 const spendCells = (l: SpendLine | null): Cell[] => (l
-  ? [money(l.spend), l.impressions, pct(l.link_ctr), pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
-  : [null, null, null, null, null, null, null])
+  ? [money(l.spend), l.impressions, pct(l.link_ctr), l.link_over_clicks ?? 0, pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
+  : [null, null, null, null, null, null, null, null])
 
 /**
  * Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
