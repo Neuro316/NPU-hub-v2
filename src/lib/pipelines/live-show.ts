@@ -4,14 +4,17 @@
 //
 // FORWARD ONLY: a card is added at the target stage when the contact has none in this pipeline; a card already there
 // moves only to a stage that comes later in PIPELINE_STAGES order. Enrolled is final: a card at Enrolled never moves
-// again. Not Now is the last stage, so a card at Not Now does not move either (a later booking after a Not Now is a
-// question for a later file, not decided here). Other pipelines are never touched (hub_pipeline_place).
+// again. Not Now is the last stage, but it is not a dead end for a call (inbox 006 section 3 item 4): a card at Not Now
+// moves to Discovery Booked, Discovery Held or Enrolled when that event arrives, and to nothing else. Other pipelines
+// are never touched (hub_pipeline_place).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { PIPELINE_ID, PIPELINE_STAGES, type PipelineStageName } from '@/lib/ads/contract'
 import { loadPipelines, placeContact, type PipelineRef, type StageRef } from '@/lib/pipelines/positions'
 
 export const STAGE_ORDER: readonly PipelineStageName[] = PIPELINE_STAGES.map((s) => s.name)
 const FINAL: readonly PipelineStageName[] = ['Enrolled']
+/** The stages a card at Not Now may still move to. */
+export const REOPEN_FROM_NOT_NOW: readonly PipelineStageName[] = ['Discovery Booked', 'Discovery Held', 'Enrolled']
 
 export const stageRank = (name: string | null | undefined): number => STAGE_ORDER.indexOf(name as PipelineStageName)
 
@@ -23,6 +26,7 @@ export function forwardMove(current: string | null, target: PipelineStageName): 
   if (stageRank(target) === -1) return null
   if (current === null) return 'add'
   if (FINAL.includes(current as PipelineStageName)) return null
+  if (current === 'Not Now') return REOPEN_FROM_NOT_NOW.includes(target) ? 'move' : null
   const from = stageRank(current)
   if (from === -1) return null
   return stageRank(target) > from ? 'move' : null
@@ -45,7 +49,8 @@ export type MoveResult = { done: 'added' | 'moved' | 'unchanged'; reason?: strin
 
 /**
  * Moves one contact forward to `target` in Choose Your Year Dec 15. Reads the contact's current card, decides with
- * forwardMove, and writes through hub_pipeline_place (only_forward) only when there is something to do.
+ * forwardMove, and writes through hub_pipeline_place only when there is something to do: with only_forward, except for a
+ * reopen from Not Now, which sits last on the board, so the database's position check would refuse it.
  */
 export async function moveForward(db: SupabaseClient, orgId: string, contactId: string, target: PipelineStageName, source: string,
   pipelines?: PipelineRef[]): Promise<MoveResult> {
@@ -58,7 +63,7 @@ export async function moveForward(db: SupabaseClient, orgId: string, contactId: 
   const current = curId ? (cyy.pipeline.stages.find((s) => s.id === curId)?.name ?? '?') : null
   const move = forwardMove(current, target)
   if (!move) return { done: 'unchanged', reason: current === null ? 'unknown_target' : 'not_forward' }
-  const r = await placeContact(db, contactId, cyy.stages.get(target)!.id, true, source)
+  const r = await placeContact(db, contactId, cyy.stages.get(target)!.id, current !== 'Not Now', source)
   if (!r.placed) return { done: 'unchanged', reason: r.reason ?? 'not_placed' }
   return { done: move === 'add' ? 'added' : 'moved' }
 }

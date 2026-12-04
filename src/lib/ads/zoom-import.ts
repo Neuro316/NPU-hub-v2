@@ -15,6 +15,8 @@
 // file writes only contacts, contact_attribution and ad_events (ZOOM_WRITE_TABLES), calls only hub_pipeline_place
 // (ZOOM_WRITE_RPCS), and refuses to write while an active campaign route listens on any tag or stage it can write
 // (listeningRoutes). A Zoom registration carries no marketing or SMS consent, so record_consent is never called.
+// CALL TASKS: after a registrant sync write the route adds the missing call tasks (src/lib/ads/call-tasks.ts),
+// public.tasks only.
 //
 // Logs carry counts and codes only: never a name, an email or a registrant id.
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -229,14 +231,14 @@ export async function planRegistrantSync(db: SupabaseClient, orgId: string, meet
 
 export interface RegistrantWriteResult {
   contactsCreated: number; attributionRows: number; idsFilled: number; tagsAdded: number; leadEvents: number; cardsPlaced: number
-  alreadyRecorded: number; unchanged: number; errors: Array<{ index: number; step: string; code: string }>
+  alreadyRecorded: number; unchanged: number; createdIds: string[]; errors: Array<{ index: number; step: string; code: string }>
 }
 
 /** Writes the plan registrant by registrant. A failed step records the error and the rest continue. */
 export async function writeRegistrantSync(db: SupabaseClient, plan: RegistrantSyncPlan): Promise<RegistrantWriteResult> {
   if (plan.problem || plan.blockedBy.length || !plan.registeredStageId) throw new Error('registrant sync is not allowed to write')
   const res: RegistrantWriteResult = { contactsCreated: 0, attributionRows: 0, idsFilled: 0, tagsAdded: 0, leadEvents: 0, cardsPlaced: 0,
-    alreadyRecorded: 0, unchanged: 0, errors: [] }
+    alreadyRecorded: 0, unchanged: 0, createdIds: [], errors: [] }
   for (const p of plan.plans) {
     if (registrantWritesNothing(p)) { res.unchanged++; continue }
     const err = (step: string, code: string | null | undefined) => res.errors.push({ index: p.index, step, code: code ?? 'unknown' })
@@ -246,6 +248,7 @@ export async function writeRegistrantSync(db: SupabaseClient, plan: RegistrantSy
       if (!made.id) { err('contact', made.code); continue }
       contactId = made.id
       res.contactsCreated++
+      res.createdIds.push(made.id)
       res.tagsAdded += p.tagsWritten.length
     }
     let firstTouch = true
