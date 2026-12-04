@@ -13,7 +13,7 @@ import { Upload, Loader2, CheckCircle2, AlertTriangle, FileSpreadsheet, Database
 import { useWorkspace } from '@/lib/workspace-context'
 
 interface Env { kind: 'nonprod' | 'production' | 'unknown'; ref: string }
-type Tab = 'klaviyo' | 'registrants' | 'attendance'
+type Tab = 'klaviyo' | 'registrants' | 'attendance' | 'derive'
 
 const post = async (url: string, body: unknown) => {
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -49,6 +49,14 @@ const ErrorBox = ({ text }: { text: string }) => text
 const Blocked = ({ routes }: { routes: string[] }) => routes?.length
   ? <div className="text-sm text-red-700">Writing is blocked: these active campaign routes would enroll people from what this writes. Turn them off first: {routes.join(', ')}</div>
   : null
+
+/** The call tasks a write would create, or the one line saying they are off. */
+const CallTasksLine = ({ c }: { c: any }) => !c ? null : c.off
+  ? <div className="text-sm text-gray-700">{c.off}</div>
+  : <div className="text-sm text-gray-700">Call tasks this write would create: {c.would_create}{Object.keys(c.blocked ?? {}).length ? ` (no task: ${Object.entries(c.blocked).map(([k, v]) => `${k} ${v}`).join(', ')})` : ''}</div>
+const CallTasksDone = ({ c }: { c: any }) => !c ? null : c.off
+  ? <div className="text-gray-700">{c.off}</div>
+  : <div>Call tasks created {c.created}{c.errors?.length ? `, errors ${c.errors.join(', ')}` : ''}. They are on /ads/calls.</div>
 
 function Banner({ env }: { env: Env | null }) {
   if (!env) return <div className="flex items-center gap-2 text-sm rounded-md border bg-gray-50 text-gray-700 p-3"><Loader2 className="w-4 h-4 animate-spin" /> Checking which database this Hub is connected to</div>
@@ -96,6 +104,8 @@ export default function ImportPage() {
   const [aSource, setASource] = useState<'zoom' | 'csv'>('zoom')
   const [aName, setAName] = useState(''), [aCsv, setACsv] = useState('')
   const [aPrev, setAPrev] = useState<any>(null), [aDone, setADone] = useState<any>(null)
+  // Discovery bookings and purchases
+  const [dPrev, setDPrev] = useState<any>(null), [dDone, setDDone] = useState<any>(null)
 
   const orgId = currentOrg?.id
   const seeEnv = (d: any) => { if (d?.environment) setEnv(d.environment) }
@@ -126,7 +136,7 @@ export default function ImportPage() {
     if (mode === 'preview') { if (r.data?.summary) setKPrev(r.data); setKDone(null) } else if (r.ok) setKDone(r.data)
   }
   const ks = kPrev?.summary
-  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && ks.nothingToWrite < ks.newContacts + ks.matchedContacts && !kDone && canWriteEnv
+  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && (ks.nothingToWrite < ks.newContacts + ks.matchedContacts || kPrev.call_tasks?.would_create > 0) && !kDone && canWriteEnv
 
   // ── Registrants ──
   const rRun = async (write: boolean) => {
@@ -135,7 +145,7 @@ export default function ImportPage() {
     if (!write) { if (r.data?.summary) setRPrev(r.data); setRDone(null) } else if (r.ok) setRDone(r.data)
   }
   const rs = rPrev?.summary
-  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && rs.nothingToWrite < rs.newContacts + rs.alreadyInHub && !rDone && canWriteEnv
+  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && (rs.nothingToWrite < rs.newContacts + rs.alreadyInHub || rPrev.call_tasks?.would_create > 0) && !rDone && canWriteEnv
 
   // ── Attendance ──
   const aChoose = async (f: File | undefined) => { setAPrev(null); setADone(null); setError(''); setAName(f?.name ?? ''); setACsv(f ? await f.text() : '') }
@@ -157,9 +167,21 @@ export default function ImportPage() {
     URL.revokeObjectURL(a.href)
   }
 
+  // ── Discovery bookings and purchases ──
+  const dRun = async (write: boolean) => {
+    const r = await call(write ? 'd-write' : 'd-preview', '/api/intake/calls', { action: write ? 'derive_write' : 'derive_preview', preview_hash: dPrev?.hash })
+    if (!r) return
+    if (!write) { if (r.data?.summary) setDPrev(r.data); setDDone(null) } else if (r.ok || r.data?.result) setDDone(r.data)
+  }
+  const ds = dPrev?.summary
+  const dWrites = ds ? ds.booked + ds.heldReal + ds.heldInferred + ds.enrolled + ds.metadataUpdates + ds.inferredHeldRemoved + ds.cardsToMove + ds.noShowMarks : 0
+  const dCanWrite = !!dPrev && !dPrev.problem && dWrites > 0 && !dDone && canWriteEnv
+  const counted = (m: Record<string, { count: number; counted: boolean }> | undefined) =>
+    Object.entries(m ?? {}).map(([k, v]) => `${k || '(none)'} ${v.count}${v.counted ? ' (counted)' : ' (not counted)'}`).join(', ') || 'none'
+
   const runTest = async () => { setTest(null); const r = await call('test', '/api/intake/zoom', { action: 'test' }); if (r?.ok) setTest(r.data) }
 
-  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance']]
+  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance'], ['derive', '4. Discovery bookings and purchases']]
 
   return (
     <div className="max-w-4xl mx-auto p-6 space-y-6">
@@ -217,6 +239,7 @@ export default function ImportPage() {
               {kPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {kPrev.headers.unrecognised.join(', ')}</div>}
               {kPrev.headers && !kPrev.headers.has_email_state_column && <div className="text-sm text-gray-700">No email subscription column: every row on this list counts as subscribed to email.</div>}
               <Blocked routes={kPrev.blocked_by} />
+              <CallTasksLine c={kPrev.call_tasks} />
               {ks && (
                 <>
                   <Tiles items={[
@@ -240,6 +263,7 @@ export default function ImportPage() {
               {kDone.nothing_written
                 ? <div>Nothing was written: every row was already in the Hub.</div>
                 : <div>Contacts created {kDone.result.contactsCreated}, attribution rows {kDone.result.attributionRows}, tags added {kDone.result.tagsAdded}, consent grants {kDone.result.consentGrants}, lead events {kDone.result.leadEvents}, cards placed {kDone.result.cardsPlaced}, already recorded {kDone.result.alreadyRecorded}, rows unchanged {kDone.result.rowsUnchanged}.</div>}
+              <CallTasksDone c={kDone.call_tasks} />
               {kDone.result.errors.length > 0 && <div className="text-red-700">Rows with an error (run the same file again to retry them): {kDone.result.errors.map((e: any) => `line ${e.line} ${e.step} (${e.code})`).join(', ')}</div>}
             </div>
           )}
@@ -257,6 +281,7 @@ export default function ImportPage() {
               <h2 className="font-semibold text-gray-900">Preview (meeting {rPrev.meeting_id})</h2>
               {rPrev.problem_text && <div className="text-sm text-red-700">{rPrev.problem_text}</div>}
               <Blocked routes={rPrev.blocked_by} />
+              <CallTasksLine c={rPrev.call_tasks} />
               {rs && (
                 <>
                   <Tiles items={[
@@ -275,7 +300,51 @@ export default function ImportPage() {
             <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
               <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Registrant sync finished</h2>
               <div>Contacts created {rDone.result.contactsCreated}, attribution rows {rDone.result.attributionRows}, ids filled {rDone.result.idsFilled}, tags added {rDone.result.tagsAdded}, lead events {rDone.result.leadEvents}, cards placed {rDone.result.cardsPlaced}, already recorded {rDone.result.alreadyRecorded}, unchanged {rDone.result.unchanged}.</div>
+              <CallTasksDone c={rDone.call_tasks} />
               {rDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {rDone.result.errors.map((e: any) => `#${e.index + 1} ${e.step} (${e.code})`).join(', ')}</div>}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'derive' && (
+        <>
+          <div className="bg-white border rounded-lg p-4 space-y-3">
+            <p className="text-sm text-gray-600">Writes booked, held and enrolled for people with a Choose Your Year first touch, from the University bookings the Hub already syncs and from paid Phase 1 purchases, within 30 days of first touch. Held is inferred when a confirmed call is past its end and no no-show is recorded. It also runs every 30 minutes on its own. No contact is created, nothing is sent, nobody is enrolled.</p>
+            <PreviewButton busy={busy === 'd-preview'} disabled={!orgId || !!busy} onClick={() => dRun(false)} />
+          </div>
+          {dPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-4">
+              <h2 className="font-semibold text-gray-900">Preview</h2>
+              {dPrev.problem_text && <div className="text-sm text-red-700">{dPrev.problem_text}</div>}
+              {ds && (
+                <>
+                  <div className="text-xs text-gray-600 space-y-1">
+                    <div>Appointment types seen: {counted(ds.types)}</div>
+                    <div>Statuses seen: {counted(ds.statuses)}</div>
+                    <div>Discovery types counted: {dPrev.settings?.discovery_appointment_types?.join(', ') || 'none'}. Held statuses: {dPrev.settings?.held_statuses?.join(', ') || 'none (held is inferred from time)'}.</div>
+                  </div>
+                  <Tiles items={[
+                    ['Bookings read', ds.bookingsRead], ['Not a discovery call', ds.notDiscovery], ['Not a booking (released)', ds.notABooking], ['Unknown status', ds.unknownStatus],
+                    ['Matched to a first touch', ds.matched], ['No first touch', ds.unmatched], ['Inside 30 days', ds.insideWindow], ['Outside 30 days', ds.outsideWindow],
+                    ['Booked rows', ds.booked], ['Held (real status)', ds.heldReal], ['Held (inferred from time)', ds.heldInferred], ['No-show marks', ds.noShowMarks],
+                    ['Inferred held removed', ds.inferredHeldRemoved], ['Held cards that stay', ds.heldCardsStay], ['Metadata updates', ds.metadataUpdates],
+                    ['Purchases read', ds.purchasesRead], ['Paid Phase 1', ds.phase1Paid], ['Comped or refunded', ds.compsOrRefunded], ['Purchases matched', ds.purchasesMatched],
+                    ['Purchases outside 30 days', ds.purchasesOutsideWindow], ['Enrolled rows', ds.enrolled],
+                    ['Cards to move', ds.cardsToMove], ['Moves kept back by a route', ds.movesSkipped], ['No Choose Your Year card', ds.noCard], ['Already done', ds.alreadyDone],
+                  ]} />
+                  {ds.movesSkipped > 0 && <div className="text-sm text-gray-700">Moves kept back by a route are listed on <a className="underline text-blue-700" href="/ads/calls">Calls</a>.</div>}
+                  {dWrites === 0 && <div className="text-sm text-gray-700">Nothing to write.</div>}
+                </>
+              )}
+              <WriteButton busy={busy === 'd-write'} disabled={!dCanWrite || !!busy} onClick={() => dRun(true)} label={writeLabel('Write events')} />
+            </div>
+          )}
+          {dDone?.result && (
+            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
+              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Events written</h2>
+              <div>Event rows {dDone.result.events}, metadata updates {dDone.result.patched}, inferred held removed {dDone.result.deleted}, no-show tags {dDone.result.tags}, cards moved {dDone.result.cards}.</div>
+              {dDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {dDone.result.errors.map((e: any) => `${e.ref} ${e.step} (${e.code})`).join(', ')}</div>}
             </div>
           )}
         </>

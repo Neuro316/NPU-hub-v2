@@ -3,7 +3,7 @@
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
 // include list), then the column header, then the rows.
 import { toCsv, type AdLine } from '@/lib/ads/roi'
-import type { ScorecardEntry } from './scorecard'
+import { STATE_LABEL, type ScorecardEntry } from './scorecard'
 
 interface SpendLine {
   spend: number; impressions: number; link_ctr: number | null; hold_rate: number | null; frequency: number | null
@@ -31,9 +31,12 @@ export function nyNow(at = new Date()): { stamp: string; file: string } {
 }
 
 function meta(d: ExportData, stamp: string): Cell[][] {
+  const w = d.scorecard[0]
   return [
     ['Range', `${d.range} days`, 'First date', d.since, 'Last date', d.until, 'Exported', stamp],
-    ['Newest import', d.status.lastImportedAt ?? 'none', 'Include list', d.settings.campaign_name_include.join(' | ') || 'every campaign (empty list)'],
+    ['Newest import', d.status.lastImportedAt ?? 'none', 'Include list', d.settings.campaign_name_include.join(' | ') || 'every campaign (empty list)',
+      'Scorecard state', w ? `${w.label}: ${w.state === 'unavailable' ? 'unavailable' : STATE_LABEL[w.state]}` : 'none',
+      'Events as of', w && w.state !== 'unavailable' ? w.events_as_of ?? 'none' : 'none'],
   ]
 }
 
@@ -42,16 +45,19 @@ const spendCells = (l: SpendLine | null): Cell[] => (l
   ? [money(l.spend), l.impressions, pct(l.link_ctr), pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
   : [null, null, null, null, null, null, null])
 
-/** Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar). */
+/**
+ * Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
+ * follow its state: empty while waiting on import; attend rate empty until the state is ready.
+ */
 export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
   const now = nyNow(at)
   const w = d.scorecard[0]
-  const ready = w && w.state === 'ready' ? w : null
+  const live = w && w.state !== 'unavailable' && w.state !== 'waiting' ? w : null
   const scoreOf = (hook: string | null) => {
-    if (!ready) return [null, null, null, null]
-    const c = hook === null ? ready.row : ready.hooks.find((h) => h.hook === hook)
+    if (!live) return [null, null, null, null]
+    const c = hook === null ? live.row : live.hooks.find((h) => h.hook === hook)
     if (!c) return [null, null, null, null]
-    return [c.registrants, pct(c.show_rate), pct(c.registrants ? c.booked / c.registrants : null), money(c.cost_per_booked_call)]
+    return [c.registrants, live.state === 'ready' ? pct(c.show_rate) : null, pct(c.registrants ? c.booked / c.registrants : null), money(c.cost_per_booked_call)]
   }
   const lines: Cell[][] = [
     ...meta(d, now.stamp),

@@ -36,6 +36,9 @@ export async function updateSession(request: NextRequest) {
     // token. The Resend webhook is already public under /api/webhooks and refuses
     // anything without a valid Svix signature.
     pathname === '/api/intake' ||
+    // University booking events (coordinator, hub-ingest-chat-inbox 002, Dec 2 2026): exact path only. The route
+    // answers 401 unless Authorization carries HUB_INTAKE_SERVER_SECRET, compared in constant time.
+    pathname === '/api/intake/events' ||
     pathname === '/api/email/unsubscribe' ||
     // Partner page sign-ups (WNW holiday checklist): exact path only. The route allows only the declared origins,
     // drops a filled honeypot, validates, and rate-limits per address (src/lib/marketing/lead-capture.ts).

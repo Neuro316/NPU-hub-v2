@@ -22,8 +22,8 @@ import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import {
-  parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, speedToFirstCall, WEBINARS, SCORE_EVENTS,
-  type SpendLike, type HubAds, type Webinar, type Scorecard, type WebinarSpend, type DatedSpend,
+  parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
+  type SpendLike, type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
   type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
 } from '@/lib/ads/roi'
 
@@ -108,7 +108,7 @@ export type ScorecardEntry = {
   key: string; label: string; show_rate_target: number; start_at: string | null
 } & (
   | { state: 'unavailable'; reason: string }
-  | ({ state: 'waiting' | 'ready'; webinar_spend: WebinarSpend; speed: Speed } & Scorecard)
+  | ({ state: ScoreState; webinar_spend: WebinarSpend; speed: Speed } & Scorecard)
 )
 
 class Unavailable extends Error {}
@@ -149,8 +149,8 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
       const [c, a, e, k] = await Promise.all([
         read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
         read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
-          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at').in('contact_id', ch).order('contact_id').range(x, y)),
-        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at, value')
+          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at, zoom_registrant_id').in('contact_id', ch).order('contact_id').range(x, y)),
+        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id, metadata, created_at')
           .in('contact_id', ch).in('event', ['lead', ...SCORE_EVENTS]).order('id').range(x, y)),
         read<CallRow>('calls', (x, y) => db.from('call_logs').select('contact_id, started_at')
           .eq('direction', 'outbound').in('contact_id', ch).order('id').range(x, y)),
@@ -158,8 +158,10 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
       contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
     }
     const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend, ads)
-    const speed = speedToFirstCall(contacts, attribution, events, calls, new Date())
-    return { ...head, start_at: startAt, state: card.row.registrants ? 'ready' : 'waiting', webinar_spend: spend, speed, ...card }
+    const now = new Date()
+    const speed = speedToFirstCall(contacts, attribution, events, calls, now)
+    const state = scoreState(card.row.registrants, card.row.attendees, startAt, now)
+    return { ...head, start_at: startAt, state, webinar_spend: spend, speed, ...card }
   } catch (e) {
     return { ...head, start_at: startAt, state: 'unavailable', reason: e instanceof Unavailable ? e.message : 'The scorecard could not be built.' }
   }

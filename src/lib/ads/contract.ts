@@ -125,6 +125,10 @@ export interface HubCyySettings {
   time_compression_minutes: number | null
   /** The staff member who gets the call tasks, by email; resolved at run time to their team_members row. Empty until set. */
   call_assignee_email: string
+  /** Optional override of DISCOVERY_APPOINTMENT_TYPES (hub_booking_syncs.appointment_type names, trimmed, case ignored). */
+  discovery_appointment_types?: string[]
+  /** Optional override of HELD_STATUSES: booking status values that mean the call was held. */
+  held_statuses?: string[]
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -361,6 +365,93 @@ export function bookingKindToAdEvent(kind: BookingEventKind): AdEvent | null {
     default: return null
   }
 }
+
+/**
+ * POST /api/intake/events (inbox 006 section 3). Public path, its own check: Authorization: Bearer <secret in env
+ * HUB_INTAKE_SERVER_SECRET>, the secret the University already uses for POST /api/intake. Idempotent on external_id plus
+ * kind. Answers: 200 { ok: true, outcome: 'written' | 'duplicate' }, 400 { error: 'invalid', fields: [...] } (field names
+ * only), 401 { error: 'unauthorized' } (nothing written).
+ */
+export const BOOKING_EVENTS_PATH = '/api/intake/events'
+/** ad_events.source and contact_attribution.source for every row a University event writes. */
+export const BOOKING_EVENT_SOURCE = 'university'
+/** contacts.source for a booker the Hub did not know: an import source, so metrics never count it as a new arrival. */
+export const UNIVERSITY_CONTACT_SOURCE = 'import_university_cyy'
+/**
+ * ONE ID PER BOOKING, WHICHEVER PATH REPORTS IT (inbox 007 section 1 item 3): booked, held and the no-show mark of one
+ * booking carry external_id 'booking:<the University's booking id>' (hub_booking_syncs.booking_id = nr_bookings.id);
+ * enrolled carries 'payment:<payments.id>'. The events route stores what the University sends in the same form.
+ */
+export const BOOKING_ID_PREFIX = 'booking:'
+export const PAYMENT_ID_PREFIX = 'payment:'
+export const bookingExternalId = (id: string) => (id.startsWith(BOOKING_ID_PREFIX) ? id : `${BOOKING_ID_PREFIX}${id}`)
+export const paymentExternalId = (id: string) => (id.startsWith(PAYMENT_ID_PREFIX) ? id : `${PAYMENT_ID_PREFIX}${id}`)
+/** The stored external_id for an event of this kind. */
+export const storedExternalId = (kind: BookingEventKind, id: string) => (kind === 'enrolled' ? paymentExternalId(id) : bookingExternalId(id))
+
+// ─── Derived from the Hub's own data (inbox 007 and 008) ─────────────────────────────────────────────────────────
+
+/** ad_events.source of booked and held rows derived from hub_booking_syncs. */
+export const BOOKING_SYNC_SOURCE = 'booking_sync'
+/** ad_events.source of enrolled rows derived from the platform's payments. */
+export const PLATFORM_SYNC_SOURCE = 'platform_sync'
+/** Discovery call types (coordinator, hub-ingest-chat-inbox 011: production has "Discovery Call" 2, "Interesting meeting" 4,
+ * "Discussion w/ Cameron" 1; only the first is a discovery call). Overridden by hub_cyy.discovery_appointment_types. */
+export const DISCOVERY_APPOINTMENT_TYPES: readonly string[] = ['Discovery Call']
+/** Status values that mean held. None exists today (production: confirmed 5, cancelled 1, released 1). Overridden by
+ * hub_cyy.held_statuses for when the University records one. */
+export const HELD_STATUSES: readonly string[] = []
+/** A booking that stands. */
+export const CONFIRMED_STATUSES: readonly string[] = ['confirmed']
+/** A booking given up: still booked, with metadata.cancelled; never held. */
+export const CANCELLED_STATUSES: readonly string[] = ['cancelled']
+/** The platform's no-show status (the lifecycle engine's booking_no_show event fires on it, src/lib/lifecycle/scan.ts:74). */
+export const NO_SHOW_STATUSES: readonly string[] = ['no_show']
+/** Not a booking in the Hub's code (excluded with cancelled and payment_failed, src/lib/lifecycle/scan.ts:93; never
+ * counted as a booked call, docs/metrics/definitions.md:118): writes nothing. */
+export const NOT_A_BOOKING_STATUSES: readonly string[] = ['released', 'payment_failed']
+/** A confirmed booking with no end time is held once this many minutes have passed since it started. */
+export const DEFAULT_CALL_MINUTES = 60
+
+/**
+ * A Phase 1 purchase: the payment's paywall slug (payments.description without "Paywall: ") is capacity-protocol or
+ * capacity-protocol-phases-1-2-3, the same two slugs as productKind and coversPhase1 in src/lib/metrics/collect.ts:104,108,118
+ * (docs/metrics/definitions.md:84), repeated here so this file imports nothing.
+ */
+export function isPhase1Product(description: string | null | undefined): boolean {
+  const s = String(description ?? '').replace(/^Paywall:\s*/i, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return s === 'capacity-protocol' || s === 'capacity-protocol-phases-1-2-3'
+}
+
+/** A paid purchase (G3: a $0 comp is not a sale): succeeded or partially refunded, with more paid than refunded. Net in cents. */
+export function paidNetCents(p: { status: string | null; amount_cents: number | null; amount_refunded_cents: number | null }): number {
+  if (!['succeeded', 'partially_refunded'].includes(String(p.status ?? ''))) return 0
+  const net = Number(p.amount_cents ?? 0) - Number(p.amount_refunded_cents ?? 0)
+  return Number(p.amount_cents ?? 0) > 0 && net > 0 ? net : 0
+}
+
+/** The stage each kind moves the card to; rescheduled and no_show move nothing. */
+export const BOOKING_KIND_STAGE: Readonly<Record<BookingEventKind, PipelineStageName | null>> = {
+  booked: 'Discovery Booked', rescheduled: null, held: 'Discovery Held', no_show: null, enrolled: 'Enrolled',
+}
+
+// ─── Speed-to-lead call tasks (inbox 006 section 4) ──────────────────────────────────────────────────────────────
+
+/** tasks.source of a call task. The idempotency key is (contact_id, source, source_id = the pipeline's uuid): one per
+ * contact per campaign, ever, whatever its status. */
+export const CALL_TASK_SOURCE = 'campaign'
+/** ad_events.source of the contacted and not_now rows a call outcome writes. */
+export const CALL_EVENT_SOURCE = 'call_task'
+/** A call task is due this many hours after it is created. */
+export const CALL_TASK_DUE_HOURS = 24
+export const CALL_OUTCOMES = ['connected_booked', 'connected_not_now', 'voicemail', 'no_answer', 'wrong_number', 'do_not_call'] as const
+export type CallOutcome = (typeof CALL_OUTCOMES)[number]
+export const CALL_OUTCOME_LABELS: Readonly<Record<CallOutcome, string>> = {
+  connected_booked: 'Connected, booked', connected_not_now: 'Connected, not now', voicemail: 'Voicemail', no_answer: 'No answer',
+  wrong_number: 'Wrong number', do_not_call: 'Do not call',
+}
+/** Q1 answer that sorts first within a Q2 rank. */
+export const CALL_PRIORITY_Q1 = 'Trusting my own decisions'
 
 // ─── Payload 4: Participant import (Zoom participant report, by API or CSV) ──────────────────────────────────────
 

@@ -23,6 +23,7 @@ import {
   loadCyySettings, planRegistrantSync, writeRegistrantSync, planParticipantImport, writeParticipantImport, readParticipantCsv,
   fromApi, offsetOf, type PRow,
 } from '@/lib/ads/zoom-import'
+import { planCallTasks, writeCallTasks } from '@/lib/ads/call-tasks'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
@@ -78,13 +79,21 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       const view = { environment, meeting_id: meeting, hash, problem: plan.problem, problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null,
         blocked_by: plan.blockedBy, summary: plan.summary, without_email: plan.withoutEmail }
       console.info(`[zoom-intake] ${action} org=${orgId} read=${plan.summary.registrantsRead} new=${plan.summary.newContacts} matched=${plan.summary.alreadyInHub} unchanged=${plan.summary.nothingToWrite} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
-      if (action === 'registrants_preview') return NextResponse.json({ ok: true, ...view })
+      const matched = plan.plans.map((p) => p.contactId).filter((x): x is string => !!x)
+      if (action === 'registrants_preview') {
+        // a new Zoom registrant has no phone, so only matched contacts can get a call task here
+        const ct = plan.problem ? null : await planCallTasks(ctx.db, orgId, settings, matched)
+        return NextResponse.json({ ok: true, ...view, call_tasks: ct ? { off: ct.off, would_create: ct.rows.length, blocked: ct.blocked } : null })
+      }
       if (body?.preview_hash !== hash) return bad('The Zoom registrant list changed since the preview. Preview it again, then write.', view)
       if (plan.problem) return NextResponse.json({ error: view.problem_text, ...view }, { status: 409 })
       if (plan.blockedBy.length) return NextResponse.json({ error: 'A campaign route listens on a tag or stage this sync writes, so writing would enroll people. Turn those routes off first.', ...view }, { status: 409 })
       const result = await writeRegistrantSync(ctx.db, plan)
       console.info(`[zoom-intake] registrants wrote org=${orgId} created=${result.contactsCreated} filled=${result.idsFilled} leads=${result.leadEvents} cards=${result.cardsPlaced} errors=${result.errors.length}`)
-      return NextResponse.json({ ok: true, ...view, result })
+      const ct = await planCallTasks(ctx.db, orgId, settings, [...matched, ...result.createdIds])
+      const tasks = await writeCallTasks(ctx.db, ct)
+      console.info(`[zoom-intake] call tasks org=${orgId} created=${tasks.created} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
+      return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, errors: tasks.errors } })
     }
 
     // participants

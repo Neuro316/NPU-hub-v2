@@ -18,6 +18,8 @@ import { createHash } from 'node:crypto'
 import { withStaff, requireOrg, bad } from '@/lib/api-guard'
 import { planImport, writeImport, writesNothing, serverProject, type ImportPlan } from '@/lib/ads/klaviyo-import'
 import { writeGate, gateText } from '@/lib/ads/contract'
+import { loadCyySettings } from '@/lib/ads/zoom-import'
+import { planCallTasks, writeCallTasks, newContactTasks, type CallTaskPlan } from '@/lib/ads/call-tasks'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
@@ -30,6 +32,13 @@ const PROBLEMS: Record<string, string> = {
   tables_missing: 'The attribution tables are not set up yet (migration hub_255).',
   attribution_unreadable: 'The attribution table could not be read. Try again.',
 }
+
+/** The call tasks this import would create: matched contacts by the full rule, new rows with a phone and no enrollment. */
+function callView(c: CallTaskPlan, plan: ImportPlan) {
+  const fresh = c.assignee ? newContactTasks(plan.plans.filter((p) => p.create).map((p) => ({ phone: (p.create!.phone as string | null) ?? null, existingClient: p.existingClient }))) : 0
+  return { off: c.off, would_create: c.rows.length + fresh, blocked: c.blocked }
+}
+const matchedIds = (plan: ImportPlan) => plan.plans.map((p) => p.contactId).filter((x): x is string => !!x)
 
 function view(plan: ImportPlan, hash: string) {
   return {
@@ -66,7 +75,14 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     return NextResponse.json({ error: 'The file could not be checked against the contacts. Try again.' }, { status: 500 })
   }
   console.info(`[klaviyo-import] ${mode} org=${orgId} rows=${plan.summary.rowsRead} new=${plan.summary.newContacts} matched=${plan.summary.matchedContacts} unchanged=${plan.summary.nothingToWrite} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
-  if (mode === 'preview') return NextResponse.json({ ok: true, mode, ...view(plan, hash) })
+  if (mode === 'preview') {
+    let call_tasks: ReturnType<typeof callView> | null = null
+    if (!plan.problem) {
+      try { call_tasks = callView(await planCallTasks(ctx.db, orgId, await loadCyySettings(ctx.db, orgId).catch(() => null), matchedIds(plan)), plan) }
+      catch (e) { console.error(`[klaviyo-import] call tasks preview org=${orgId} failed: ${(e as Error).message}`) }
+    }
+    return NextResponse.json({ ok: true, mode, ...view(plan, hash), call_tasks })
+  }
 
   if (body?.preview_hash !== hash) return bad('This is not the file you previewed. Preview it again, then import.')
   const project = serverProject()
@@ -80,8 +96,12 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   try {
     const result = await writeImport(ctx.db, orgId, plan, ctx.userId)
     console.info(`[klaviyo-import] wrote org=${orgId} created=${result.contactsCreated} attribution=${result.attributionRows} consent=${result.consentGrants} leads=${result.leadEvents} cards=${result.cardsPlaced} unchanged=${result.rowsUnchanged} errors=${result.errors.length}`)
-    const nothing = plan.plans.every(writesNothing)
-    return NextResponse.json({ ok: true, mode, nothing_written: nothing, result, ...view(plan, hash) })
+    // one more "write only what is missing" step: the call tasks (off while hub_cyy.call_assignee_email is unset)
+    const ct = await planCallTasks(ctx.db, orgId, await loadCyySettings(ctx.db, orgId).catch(() => null), [...matchedIds(plan), ...result.createdIds])
+    const tasks = await writeCallTasks(ctx.db, ct)
+    console.info(`[klaviyo-import] call tasks org=${orgId} created=${tasks.created} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
+    const nothing = plan.plans.every(writesNothing) && !tasks.created
+    return NextResponse.json({ ok: true, mode, nothing_written: nothing, result, call_tasks: { off: ct.off, created: tasks.created, errors: tasks.errors }, ...view(plan, hash) })
   } catch (e) {
     console.error(`[klaviyo-import] write org=${orgId} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'The import stopped part way. Run the same file again: rows already written are skipped.' }, { status: 500 })
