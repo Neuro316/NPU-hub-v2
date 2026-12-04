@@ -240,6 +240,7 @@ async function clear(d: RunDeps, row: any, reason: string, doneCol: string | nul
 export async function clearSituation(db: SupabaseClient, now: number, row: any, reason: string, doneCol: string | null, trashCol: string | null) {
   const { error } = await db.from(TABLE).update({ cleared_at: iso(now), cleared_reason: reason.slice(0, 200), updated_at: iso(now) }).eq('id', row.id).is('cleared_at', null)
   if (error) throw fail('situation clear', error)
+  await rejectClearedDrafts(db, now, [row.id])
   if (!row.task_id) return
   const { data: card } = await db.from('kanban_tasks').select('id, column_id, description').eq('id', row.task_id).maybeSingle()
   if (!card || (trashCol && (card as any).column_id === trashCol)) return
@@ -250,6 +251,27 @@ export async function clearSituation(db: SupabaseClient, now: number, row: any, 
   if (doneCol) patch.column_id = doneCol
   const { error: kErr } = await db.from('kanban_tasks').update(patch).eq('id', row.task_id)
   if (kErr) console.error(`[touchpoints] card move failed: ${kErr.code ?? 'unknown'}`)
+}
+
+/** hub-ops inbox 003: a follow-up draft still waiting on a person when its card clears is rejected (hub_261's meaning:
+ *  the card cleared before anyone acted). Sent and skipped drafts are never touched. */
+export const OPEN_DRAFT = ['pending', 'needs_person']
+export async function rejectClearedDrafts(db: SupabaseClient, now: number, situationIds: string[]) {
+  if (!situationIds.length) return
+  const { error } = await db.from('hub_drafts').update({ status: 'rejected', updated_at: iso(now) })
+    .eq('source_table', TABLE).eq('kind', 'followup').in('source_id', situationIds).in('status', OPEN_DRAFT)
+  if (error) console.error(`[touchpoints] draft reject failed: ${error.code ?? 'unknown'}`)
+}
+
+/** Situations that cleared earlier while their draft stayed open (before this fix): rejected on the next run. */
+export async function sweepClearedDrafts(db: SupabaseClient, orgId: string, now: number) {
+  const { data: open } = await db.from('hub_drafts').select('source_id').eq('org_id', orgId).eq('source_table', TABLE).eq('kind', 'followup').in('status', OPEN_DRAFT)
+  const ids = Array.from(new Set(((open ?? []) as any[]).map((x) => x.source_id).filter(Boolean)))
+  if (!ids.length) return 0
+  const { data: cleared } = await db.from(TABLE).select('id').in('id', ids).not('cleared_at', 'is', null)
+  const gone = ((cleared ?? []) as any[]).map((x) => x.id)
+  await rejectClearedDrafts(db, now, gone)
+  return gone.length
 }
 
 /** The reason an open situation cleared, or null while it still holds. */
@@ -305,6 +327,7 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   out.raised += await raiseCandidates(d, candidates, stillOpen, names)
 
   // q35 Part 2: the new cards (and any open card still without one) get their follow-up drafted now. Drafts only.
+  await sweepClearedDrafts(db, orgId, now).catch(() => 0)
   if (d.followups) out.followups = await d.followups.draft({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl })
 
   out.digest = await dailyDigest(d, out)
