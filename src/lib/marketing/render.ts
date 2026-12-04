@@ -29,6 +29,11 @@ export function htmlToText(html: string): string {
 
 export const SMS_STOP_LINE = 'Reply STOP to opt out.'
 
+/** The marketing email footer, in Cameron's words (Dec 4 2026). */
+export const MARKETING_FOOTER_SENTENCE = "As part of our mission we strive to bring you more value and resources. If there is anything you're interested in learning more about, please feel free to message or email us."
+/** The postal address line under it. */
+export const MARKETING_FOOTER_ADDRESS = 'Neuro Progeny, 1082 N Main St, Waynesville, NC 28786'
+
 /**
  * Pure: the stage {{pipeline_stage}} names. The person's stage in the given pipeline (a campaign's entry pipeline);
  * with no pipeline given, their stage when they are in exactly one pipeline. Otherwise empty: nothing is guessed.
@@ -68,12 +73,14 @@ export function renderStep(i: RenderInput): Rendered {
     : plain.split(/\n{2,}/).map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('')
   let text = looksHtml ? htmlToText(plain) : plain
   if (i.kind === 'marketing') {
-    const why = `You are receiving this because you asked to hear from ${escapeHtml(i.orgName)}.`
+    // Cameron's ruling, Dec 4 2026 (coordinator-inbox 033 item 4): the sentence, then the postal address line, then
+    // the unsubscribe link. Marketing email only; service email carries no footer.
     const link = i.unsubscribeUrl
       ? `<a href="${escapeHtml(i.unsubscribeUrl)}">Unsubscribe from these emails</a>`
       : '[the unsubscribe link is added when this email is sent]'
-    html += `<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0"><p style="font-size:12px;color:#6b7280">${why} ${link}</p>`
-    text += `\n\n${why.replace(/&amp;/g, '&')} Unsubscribe: ${i.unsubscribeUrl ?? '[added when sent]'}`
+    html += `<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0"><p style="font-size:12px;color:#6b7280">`
+      + `${escapeHtml(MARKETING_FOOTER_SENTENCE)}<br>${escapeHtml(MARKETING_FOOTER_ADDRESS)}<br>${link}</p>`
+    text += `\n\n${MARKETING_FOOTER_SENTENCE}\n${MARKETING_FOOTER_ADDRESS}\nUnsubscribe: ${i.unsubscribeUrl ?? '[added when sent]'}`
   }
   return { subject, html, text: text.trim() }
 }

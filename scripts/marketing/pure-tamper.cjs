@@ -21,6 +21,8 @@
 //   connected   phone calls claim to be connected with no phone line  {K3}
 //   nocap       a bulk move over the per-run cap gets no message      {K5}
 //   optout      readiness forgets the unsubscribe requirement        {Q1}
+//   footwhy     the footer sentence loses Cameron's wording            {R8}
+//   footaddr    the marketing footer loses its postal address line    {R9}
 // TAMPER=1 runs every selector at once and must redden the union.
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that
 // was not declared; 2 unknown selector or a substitution that matched nothing;
@@ -50,8 +52,13 @@ const TAMPERS = {
   connected: [['lib/marketing/ui-logic.ts', ': i.lines < 1 ?', ': false ?']],
   nocap: [['lib/marketing/entry-events.ts', 'if (count <= ENTRY_CAP_PER_RUN) return null', 'return null']],
   optout: [['lib/marketing/ui-logic.ts', 'ok: !marketingEmail || i.unsubscribeReady,', 'ok: true,']],
+  footwhy: [['lib/marketing/render.ts', "please feel free to message or email us.\"", "or you asked to hear from us.\""]],
+  footaddr: [
+    ['lib/marketing/render.ts', '<br>${escapeHtml(MARKETING_FOOTER_ADDRESS)}', ''],
+    ['lib/marketing/render.ts', '\\n${MARKETING_FOOTER_ADDRESS}', ''],
+  ],
 }
-const RED_OF = { flagson: ['F1'], placeholder: ['P1'], svixopen: ['S3'], redirect: ['U2', 'U3', 'U4'], nostop: ['R2'], onefail: ['W4'], unsubreq: ['RS1'], noescape: ['R6'], stopmerged: ['R7'], connected: ['K3'], optout: ['Q1'], nocap: ['K5'] }
+const RED_OF = { flagson: ['F1'], placeholder: ['P1'], svixopen: ['S3'], redirect: ['U2', 'U3', 'U4'], nostop: ['R2'], onefail: ['W4'], unsubreq: ['RS1'], noescape: ['R6'], stopmerged: ['R7'], connected: ['K3'], optout: ['Q1'], nocap: ['K5'], footwhy: ['R8'], footaddr: ['R9'] }
 
 const sel = process.env.TAMPER || ''
 const active = sel === '1' ? Object.keys(TAMPERS) : sel ? sel.split(',') : []
@@ -148,6 +155,15 @@ const s4 = renderStep({ channel: 'sms', kind: 'marketing', subject: null, body: 
 // R7 asks only whether SOMETHING was appended, and compares a hostile name with a plain one,
 // so it reddens when the NAME changes the outcome and not when the wording changes (disjoint from R2)
 check('R7', (s4.text !== 'Hi Reply STOP') === (s1.text !== 'Hi Ana'), { hostile: s4.text, plain: s1.text })
+// the marketing email footer, Cameron's ruling of Dec 4 2026 (coordinator-inbox 033 item 4), written out literally
+// here so a change to the wording in render.ts reddens. R8 is the sentence; R9 is the address line, placed between the
+// sentence and the unsubscribe link, and absent from a service email (disjoint: neither reads the other's text).
+const FOOT_SENTENCE = "As part of our mission we strive to bring you more value and resources. If there is anything you're interested in learning more about, please feel free to message or email us."
+const FOOT_ADDRESS = 'Neuro Progeny, 1082 N Main St, Waynesville, NC 28786'
+check('R8', e1.text.includes(`\n\n${FOOT_SENTENCE}\n`) && e1.html.includes(FOOT_SENTENCE.replace("'", '&#39;'))
+  && !/asked to hear from/.test(e1.text + e1.html), { text: e1.text, html: e1.html })
+check('R9', e1.text.endsWith(`\n${FOOT_ADDRESS}\nUnsubscribe: https://h/u?t=1`) && e1.html.includes(`<br>${FOOT_ADDRESS}<br><a href="https://h/u?t=1">`)
+  && e1.html.indexOf(FOOT_ADDRESS) > e1.html.indexOf('<hr') && !e2.html.includes(FOOT_ADDRESS) && !e2.text.includes(FOOT_ADDRESS), { text: e1.text, html: e1.html, service: e2.html })
 // watchdog
 const t0 = new Date('2026-10-01T12:00:00Z')
 const run = (min, ok) => ({ job: 'campaign-steps', started_at: new Date(t0.getTime() - min * 60000).toISOString(), finished_at: new Date(t0.getTime() - min * 60000 + 1000).toISOString(), ok })
