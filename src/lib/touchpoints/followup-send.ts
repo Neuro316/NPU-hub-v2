@@ -19,6 +19,7 @@ import type { ModelClient } from '@/lib/agent/model'
 import { lessonFrom } from '@/lib/drafts/learn'
 import { shapeOf, TEXT_MAX } from '@/lib/drafts/rules'
 import { clearSituation, columnId, FOLLOWUP_SENT, FOLLOWUP_SKIPPED, TABLE } from './run'
+import { textSent } from './text-state'
 
 export const DRAFT_COLS = 'id, org_id, contact_id, source_id, channel, status, reason, subject, body, to_header, connection_id, gmail_thread_id, draft_shape'
 export interface Mailbox { id: string; email_address: string; status: string; scopes: string[] }
@@ -156,6 +157,8 @@ export async function actFollowup(d: SendDeps, situationId: string, action: Foll
     return { status: 502, body: { error: msg } }
   }
   await clear(FOLLOWUP_SENT)
+  // a text sent from a card left from before also answers their waiting text (its row clears, another open text draft closes)
+  if (r.channel === 'sms') await textSent(db, l.sit.org_id, l.sit.contact_id, now.getTime(), { messageId: null, text: '' })
   // an edited draft leaves one lesson sentence (texts in memory only); a failure here never fails the send
   if (r.draft_shape?.edited && d.model) {
     try {

@@ -21,6 +21,7 @@ import { closeTasks } from '@/lib/lifecycle/ledger'
 import { SITUATIONS } from '@/lib/touchpoints/rules'
 import { clearSituation, columnId, TABLE as SITUATIONS_TABLE } from '@/lib/touchpoints/run'
 import { TEXT_WAIT_KIND } from '@/lib/touchpoints/text-alerts'
+import { textNotNeeded } from '@/lib/touchpoints/text-state'
 
 import { REASONS, REASON_TEXT, RESOLUTIONS, SCOPES, covers, liveResolutions, peopleOf, reopenOne, reopenRow, resolvedClearReason, type Reason, type Scope } from './check'
 import { cardsOf } from '@/lib/contacts/same-person'
@@ -54,11 +55,13 @@ async function staffName(db: SupabaseClient, orgId: string, userId: string): Pro
   return String((p as any)?.full_name ?? '').trim() || 'A teammate'
 }
 
-/** text_waiting: the open text_waiting_1h situation is cleared (the next alert run lists nothing for them). */
-async function clearText(db: SupabaseClient, orgId: string, contactId: string, why: string, now: number): Promise<number> {
+/** text_waiting: the open text_waiting_1h situation is cleared (the next alert run lists nothing for them), and its
+ *  pending drafted reply is skipped with the not-needed lesson (hub-ops inbox 004 step 3). */
+async function clearText(db: SupabaseClient, orgId: string, contactId: string, why: string, now: number, reasonText = 'no reply needed'): Promise<number> {
   const { data, error } = await db.from(SITUATIONS_TABLE).update({ cleared_at: iso(now), cleared_reason: why.slice(0, 200), updated_at: iso(now) })
     .eq('org_id', orgId).eq('contact_id', contactId).eq('kind', TEXT_WAIT_KIND).is('cleared_at', null).select('id')
   if (error) throw new Error(`text situation clear: ${error.code ?? 'unknown'}`)
+  await textNotNeeded(db, ((data ?? []) as any[]).map((r) => r.id), reasonText, now).catch(() => 0)
   return (data ?? []).length
 }
 
@@ -86,7 +89,7 @@ async function applyResolve(db: SupabaseClient, orgId: string, contactId: string
   // what it clears is marked with this resolution's id, so Reopen can put it back
   const why = resolvedClearReason(row.id, REASON_TEXT[reason], name)
   const cleared: Record<string, number> = {}
-  if (scope === 'text_waiting' || scope === 'all') cleared.text_waiting = await clearText(db, orgId, contactId, why, now)
+  if (scope === 'text_waiting' || scope === 'all') cleared.text_waiting = await clearText(db, orgId, contactId, why, now, REASON_TEXT[reason])
   if (scope === 'touchpoint' || scope === 'all') cleared.touchpoint = await clearTouchpoints(db, orgId, contactId, why, now)
   if (scope === 'speed_to_lead' || scope === 'all') cleared.speed_to_lead = await clearSpeedToLead(db, orgId, contactId)
   const other = contactId !== person.resolvedOn
