@@ -12,7 +12,8 @@
 //   resolveContact writes the row, clears for its scope in the same call, and writes ONE contact_timeline entry
 //   (event_type contact_resolved: who, scope, the reason chip text, the note), which is how both accounts see it.
 //   liveResolutions is the ONE check the monitors call (text-alerts.ts, touchpoints/run.ts, src/lib/touch): a resolve
-//   holds until the contact sends something new (a text, a call or an email after resolved_at); that new inbound sets
+//   holds until the contact sends something new after resolved_at, on a channel that reopens its scope (check.ts
+//   REOPEN_CHANNELS: text_waiting only a text or a call; the others a text, a call or an email); that new inbound sets
 //   reopened_at with reopened_reason 'new_inbound', and the monitors raise again as normal. Reopen (manual) does the same
 //   with 'manual'. Nothing is deleted or archived, and nothing on the contact changes.
 // Until hub_250 is applied the table is missing: nothing is resolved and resolveContact answers 503.

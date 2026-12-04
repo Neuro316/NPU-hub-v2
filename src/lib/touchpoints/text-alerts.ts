@@ -3,7 +3,11 @@
 //
 //   waiting   a person's inbound text (crm_messages, either org line) with no reply since, for 60 minutes or more. A reply
 //             is the one touch rule's text or call (src/lib/touch/first-touch.ts): an outbound text the provider accepted,
-//             or an outbound call, to that person, on any line. The clock starts at the FIRST inbound after the last
+//             or an outbound call, to that person, on any line. Or (hub-ops inbox 008, Shane 2026-12-04) an email we sent
+//             them one-to-one from a connected mailbox (hub_mail_sent to any address of the person, the same-person rule;
+//             a message to more than ONE_TO_ONE_MAX recipients is a broadcast and never counts; campaign email does not
+//             go through a mailbox, so it never appears there). Cameron answered a text by email 26 minutes later and the
+//             alert fired anyway. The clock starts at the FIRST inbound after the last
 //             reply, so a new text after a reply starts a fresh clock (a new situation key).
 //   who       eligibleContacts (run.ts): never test, staff, do-not-contact, merged, archived or excluded contacts; the
 //             contacts of one person (shared email or phone) are one thread, on the primary contact.
@@ -25,6 +29,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { loadTouches } from '@/lib/touch/first-touch'
 import { conversationHref } from '@/lib/comms/conversation-link'
+import { altEmails } from '@/lib/contacts/same-person'
 import { DIGEST_HOUR_ET, LOOKBACK_DAYS, THRESHOLDS, nyDayHour, waited } from './rules'
 import { liveResolutions } from '@/lib/resolve/check'
 
@@ -34,6 +39,8 @@ export const TEXT_WAIT_MS = THRESHOLDS.text_no_reply
 /** #np-follow-ups (private). */
 export const FOLLOW_UPS_CHANNEL = 'C0CM32JD6BS'
 export const PREVIEW_MAX = 120
+/** A mailbox email to at most this many recipients is one-to-one (a colleague on cc included); more is a broadcast. */
+export const ONE_TO_ONE_MAX = 3
 const TABLE = 'hub_touchpoint_situations'
 const DAY = 86_400_000
 const CHECK_VIOLATION = '23514'
@@ -143,6 +150,7 @@ export async function findWaiting(d: TextAlertDeps, people: TextPeople): Promise
     .filter((t) => t.kind === 'text' || t.kind === 'call')
   const lastReply = new Map<string, number>()
   for (const t of touches) { const p = person(t.contactId); if (t.at <= now) lastReply.set(p, Math.max(lastReply.get(p) ?? 0, t.at)) }
+  for (const [p, at] of Array.from((await mailboxReplies(db, orgId, leads, person, from, now)).entries())) lastReply.set(p, Math.max(lastReply.get(p) ?? 0, at))
   const lines = await d.lines(orgId)
   const out: Waiting[] = []
   for (const [p, list] of Array.from(inbound.entries())) {
@@ -159,6 +167,44 @@ export async function findWaiting(d: TextAlertDeps, people: TextPeople): Promise
       since: first.created_at, line: lineName(lines, latest.to_e164 ?? convOf.get(latest.conversation_id)?.line_e164),
       who: name && name !== 'Unnamed contact' ? name : String(latest.from_e164 ?? 'Unknown number'), preview: preview(latest.body),
     })
+  }
+  return out
+}
+
+/** hub-ops inbox 008: per person, the latest one-to-one email we sent them from one of the org's connected mailboxes
+ *  (hub_mail_sent: metadata only, recipient and time). Every address of the person counts: each contact's email and its
+ *  alternate emails. A Gmail message with more than ONE_TO_ONE_MAX recipients is a broadcast and is skipped. */
+export async function mailboxReplies(db: SupabaseClient, orgId: string, contactIds: string[], person: (id: string) => string, from: string, now: number): Promise<Map<string, number>> {
+  const out = new Map<string, number>()
+  if (!contactIds.length) return out
+  const { data: boxes, error: bErr } = await db.from('hub_mail_connections').select('id').eq('org_id', orgId)
+  if (bErr) throw fail('hub_mail_connections', bErr)
+  const boxIds = ((boxes ?? []) as any[]).map((b) => b.id)
+  if (!boxIds.length) return out
+  const { data: cs, error: cErr } = await db.from('contacts').select('id, email, custom_fields').in('id', contactIds)
+  if (cErr) throw fail('contacts', cErr)
+  const ownerOf = new Map<string, string>()
+  for (const c of (cs ?? []) as any[]) {
+    for (const e of [String(c.email ?? '').trim().toLowerCase(), ...altEmails(c.custom_fields)]) if (e.includes('@')) ownerOf.set(e, person(c.id))
+  }
+  if (!ownerOf.size) return out
+  const { data: sent, error: sErr } = await db.from('hub_mail_sent').select('connection_id, gmail_message_id, to_address, sent_at')
+    .in('connection_id', boxIds).in('to_address', Array.from(ownerOf.keys())).gte('sent_at', from)
+  if (sErr) throw fail('hub_mail_sent', sErr)
+  const rows = (sent ?? []) as any[]
+  if (!rows.length) return out
+  // how many recipients each of those messages had: more than ONE_TO_ONE_MAX is a broadcast
+  const msgIds = Array.from(new Set(rows.map((r) => r.gmail_message_id)))
+  const { data: all, error: aErr } = await db.from('hub_mail_sent').select('connection_id, gmail_message_id, to_address').in('connection_id', boxIds).in('gmail_message_id', msgIds)
+  if (aErr) throw fail('hub_mail_sent recipients', aErr)
+  const count = new Map<string, Set<string>>()
+  for (const r of (all ?? []) as any[]) { const k = `${r.connection_id}|${r.gmail_message_id}`; count.set(k, (count.get(k) ?? new Set()).add(r.to_address)) }
+  for (const r of rows) {
+    if ((count.get(`${r.connection_id}|${r.gmail_message_id}`)?.size ?? 1) > ONE_TO_ONE_MAX) continue
+    const at = Date.parse(r.sent_at)
+    const p = ownerOf.get(String(r.to_address).toLowerCase())
+    if (!p || Number.isNaN(at) || at > now) continue
+    out.set(p, Math.max(out.get(p) ?? 0, at))
   }
   return out
 }
