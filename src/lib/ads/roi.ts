@@ -329,6 +329,10 @@ export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'me
 export const QUALIFIED_TAGS: readonly string[] = ['q2:ready-now', 'q2:in-the-next-few-months']
 /** The ad_events the scorecard reads. */
 export const SCORE_EVENTS = ['attended', 'booked', 'held', 'enrolled'] as const
+/** The one giveaway prize tag (contract.ts TAGS.giveawayWinnerPhase1; copied, so roi.ts keeps its one import). */
+export const GIVEAWAY_TAG = 'giveaway_winner:phase1'
+/** external_id prefix of an enrolled row the Hub derived from a platform payment (Ingest contract v5 section 13). */
+export const PAYMENT_PREFIX = 'payment:'
 const DAY_MS = 86_400_000
 
 export interface ScoreContact { id: string; email?: string | null; phone?: string | null; custom_fields?: unknown; tags?: string[] | null }
@@ -337,8 +341,20 @@ export interface ScoreAttribution {
   ad_name?: string | null; adset_name?: string | null; utm_content?: string | null
   /** when the row was written: the person's arrival in the Hub (speed to first call, second clock) */
   created_at?: string | null
+  /** set by the Zoom registrant sync */
+  zoom_registrant_id?: string | null
 }
-export interface ScoreEvent { contact_id: string; event: string; at: string; /** dollars, set on enrolled */ value?: number | string | null }
+export interface ScoreEvent {
+  contact_id: string; event: string; at: string
+  /** dollars, set on enrolled */
+  value?: number | string | null
+  /** booking:<id>, payment:<id>, zoom:<meeting id>, ... */
+  external_id?: string | null
+  /** attended: { minutes, stayed_to_end, ... }. Read for stayed_to_end only; never returned. */
+  metadata?: unknown
+  /** when the row was written (Events as of) */
+  created_at?: string | null
+}
 export interface DatedSpend extends SpendLike { date: string }
 
 export const inWebinarRow = (source: string | null | undefined): boolean => ROW_SOURCES.includes(String(source ?? ''))
@@ -352,6 +368,41 @@ export function inWindow(at: string, firstTouch: string, days: number): boolean 
 export function isQualified(attended: boolean, tags: readonly string[]): boolean {
   return attended && tags.some((t) => QUALIFIED_TAGS.includes(String(t).trim().toLowerCase()))
 }
+
+/**
+ * The row's state, so a missing import never reads as a result: waiting (no person in the row), registered (before
+ * start_at), waiting_attendance (at or after start_at, no person in the row attended) or ready.
+ */
+export type ScoreState = 'waiting' | 'registered' | 'waiting_attendance' | 'ready'
+export function scoreState(registrants: number, attendees: number, startAt: string, now: Date): ScoreState {
+  if (!(registrants > 0)) return 'waiting'
+  if (now.getTime() < Date.parse(startAt)) return 'registered'
+  if (!(attendees > 0)) return 'waiting_attendance'
+  return 'ready'
+}
+
+const amount = (v: number | string | null | undefined): number | null => {
+  if (v == null || v === '') return null
+  const x = Number(v)
+  return Number.isFinite(x) ? x : null
+}
+
+/**
+ * A person's revenue from their in-window enrolled rows. When any of them is a derived payment row (external_id
+ * payment:<id>), only those count, so one purchase written by both the University route and the derivation counts
+ * once; otherwise the other rows count. Several rows add up; one external_id counts once. null when no counted row has an amount.
+ */
+export function personRevenue(enrolled: readonly Pick<ScoreEvent, 'external_id' | 'value'>[]): number | null {
+  const derived = enrolled.filter((e) => String(e.external_id ?? '').startsWith(PAYMENT_PREFIX))
+  const use = derived.length ? derived : enrolled
+  // one external_id counts once, even when it sits on two cards of the person
+  const seen = new Set<string>()
+  const once = use.filter((e) => { const k = String(e.external_id ?? ''); if (!k) return true; if (seen.has(k)) return false; seen.add(k); return true })
+  const vals = once.map((e) => amount(e.value)).filter((v): v is number => v !== null)
+  return vals.length ? vals.reduce((a, b) => a + b, 0) : null
+}
+
+export const isGiveawayWinner = (tags: readonly string[]): boolean => tags.some((t) => String(t).trim().toLowerCase() === GIVEAWAY_TAG)
 
 /** Buyers over calls held. With no held call it is 'n/a' (not a dash, not 0%). */
 export function closeRate(buyers: number, held: number): number | 'n/a' {
@@ -401,6 +452,12 @@ export interface ScoreCols {
   outside: { booked: number; held: number; buyers: number }
   /** What we kept */
   margin: Margin
+  /** giveaway winners with no revenue: not buyers, not in close rate; their delivery is Giveaway delivery */
+  winners_left_out: number
+  /** attendees whose attended event has stayed_to_end true */
+  stayed: number
+  /** persons with a zoom_registrant_id on any card */
+  zoom_registered: number
 }
 
 // ── margin ("What we kept") ───────────────────────────────────────────────────────────────────────────────────────
@@ -425,21 +482,29 @@ export interface Margin {
   delivery: number
   /** null for organic, which has no spend */
   ad_spend: number | null
-  /** revenue minus delivery minus ad spend; can be negative */
+  /** giveaway winners with no revenue, each at phase1_cost; not in delivery */
+  giveaway_winners: number
+  giveaway_delivery: number
+  /** revenue minus delivery minus giveaway delivery minus ad spend; can be negative */
   kept: number
 }
-/** values: one per buyer inside the window (their enrolled value, or null when it has none). */
-export function margin(values: readonly (number | null)[], ads: HubAds, adSpend: number | null): Margin {
+/** values: one per buyer inside the window (their enrolled value, or null when it has none). winners: giveaway winners left out of buyers. */
+export function margin(values: readonly (number | null)[], ads: HubAds, adSpend: number | null, winners = 0): Margin {
   const cents = (x: number) => Math.round(x * 100) / 100
   const revenue = values.reduce<number>((sum, v) => sum + (v ?? 0), 0)
   const delivery = values.reduce<number>((sum, v) => sum + deliveryCost(programOf(v, ads.program_prices), ads), 0)
+  const giveaway = winners * ads.phase1_cost
   return {
     revenue: cents(revenue), no_amount: values.filter((v) => v === null).length, delivery: cents(delivery),
-    ad_spend: adSpend, kept: cents(revenue - delivery - (adSpend ?? 0)),
+    ad_spend: adSpend, giveaway_winners: winners, giveaway_delivery: cents(giveaway), kept: cents(revenue - delivery - giveaway - (adSpend ?? 0)),
   }
 }
 
-interface Person { hook: HookRow | 'organic'; value: number | null; attended: boolean; qualified: boolean; inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean> }
+interface Person {
+  hook: HookRow | 'organic'; value: number | null; attended: boolean; qualified: boolean
+  inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean>
+  winner: boolean; stayed: boolean; zoom: boolean
+}
 
 function cols(people: readonly Person[], spend: number | null, ads: HubAds): ScoreCols {
   const c = (f: (p: Person) => boolean) => people.filter(f).length
@@ -449,7 +514,8 @@ function cols(people: readonly Person[], spend: number | null, ads: HubAds): Sco
     registrants, attendees, show_rate: ratio(attendees, registrants), qualified: c((p) => p.qualified),
     booked, held, close_rate: closeRate(buyers, held), buyers,
     spend, cost_per_booked_call: spend === null ? null : ratio(spend, booked),
-    margin: margin(people.filter((p) => p.inside.enrolled).map((p) => p.value), ads, spend),
+    margin: margin(people.filter((p) => p.inside.enrolled).map((p) => p.value), ads, spend, c((p) => p.winner)),
+    winners_left_out: c((p) => p.winner), stayed: c((p) => p.stayed), zoom_registered: c((p) => p.zoom),
     outside: { booked: c((p) => !p.inside.booked && p.outside.booked), held: c((p) => !p.inside.held && p.outside.held), buyers: c((p) => !p.inside.enrolled && p.outside.enrolled) },
   }
 }
@@ -476,7 +542,28 @@ export function rowPeople(contacts: readonly ScoreContact[], attribution: readon
   return out
 }
 
-export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow | 'organic' })[] }
+/**
+ * Attended without registering: persons (same-person rule) with an attended event on a card in the pipeline and no
+ * card whose attribution source is one of ROW_SOURCES. A count only; they are not in the row or the show rate.
+ */
+export function walkIns(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[]): number {
+  const attrOf = new Map(attribution.map((a) => [a.contact_id, a]))
+  const attendedIds = new Set(events.filter((e) => e.event === 'attended').map((e) => e.contact_id))
+  let n = 0
+  for (const g of groupPeople([...contacts])) {
+    if (g.some((c) => inWebinarRow(attrOf.get(c.id)?.source))) continue
+    if (g.some((c) => attendedIds.has(c.id))) n++
+  }
+  return n
+}
+
+export interface Scorecard {
+  row: ScoreCols; hooks: (ScoreCols & { hook: HookRow | 'organic' })[]
+  /** attended without registering (row level only) */
+  walk_ins: number
+  /** newest created_at among the ad_events rows of the row's persons, or null */
+  events_as_of: string | null
+}
 
 /**
  * The eight columns for one webinar, and the same per hook (H0 to H6, W1, organic; they add up to the row for every
@@ -489,20 +576,26 @@ export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow
 export function scorecard(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
   windowDays: number, spend: WebinarSpend, ads: HubAds = HUB_ADS_DEFAULTS): Scorecard {
   const evOf = byContact(events)
+  const allAttr = new Map(attribution.map((a) => [a.contact_id, a]))
   const people: Person[] = []
+  let asOf: number | null = null
   for (const { cards: g, touches } of rowPeople(contacts, attribution)) {
     const first = touches[0]
     const evs = g.flatMap((c) => evOf.get(c.id) ?? [])
     const tags = g.flatMap((c) => c.tags ?? [])
+    for (const e of evs) { const t = Date.parse(String(e.created_at ?? '')); if (Number.isFinite(t) && (asOf === null || t > asOf)) asOf = t }
     const has = (kind: string, inside: boolean) => evs.some((e) => e.event === kind && inWindow(e.at, first.first_touch_at, windowDays) === inside)
     const attended = evs.some((e) => e.event === 'attended')
-    // a buyer's value: the sum of their enrolled values inside the window, or null when none of them has an amount
-    const paid = evs.filter((e) => e.event === 'enrolled' && inWindow(e.at, first.first_touch_at, windowDays))
-      .map((e) => (e.value == null || e.value === '' ? null : Number(e.value))).filter((v): v is number => v !== null && Number.isFinite(v))
+    const stayed = evs.some((e) => e.event === 'attended' && isObj(e.metadata) && e.metadata.stayed_to_end === true)
+    // a buyer's value: personRevenue of their enrolled rows inside the window (payment: rows first), or null
+    const value = personRevenue(evs.filter((e) => e.event === 'enrolled' && inWindow(e.at, first.first_touch_at, windowDays)))
+    // a giveaway winner with no revenue is not a buyer; their delivery is Giveaway delivery
+    const winnerFree = isGiveawayWinner(tags) && !(value !== null && value > 0)
     people.push({
-      hook: personHook(first), value: paid.length ? paid.reduce((a, b) => a + b, 0) : null, attended, qualified: isQualified(attended, tags),
-      inside: { booked: has('booked', true), held: has('held', true), enrolled: has('enrolled', true) },
-      outside: { booked: has('booked', false), held: has('held', false), enrolled: has('enrolled', false) },
+      hook: personHook(first), value, attended, qualified: isQualified(attended, tags),
+      inside: { booked: has('booked', true), held: has('held', true), enrolled: has('enrolled', true) && !winnerFree },
+      outside: { booked: has('booked', false), held: has('held', false), enrolled: has('enrolled', false) && !winnerFree },
+      winner: winnerFree, stayed, zoom: g.some((c) => !!String(allAttr.get(c.id)?.zoom_registrant_id ?? '').trim()),
     })
   }
 
@@ -511,6 +604,8 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
   return {
     row: cols(people, spend.total, ads),
     hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook], ads) })),
+    walk_ins: walkIns(contacts, attribution, events),
+    events_as_of: asOf === null ? null : new Date(asOf).toISOString(),
   }
 }
 
