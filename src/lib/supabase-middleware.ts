@@ -39,10 +39,6 @@ export async function updateSession(request: NextRequest) {
     // University booking events (coordinator, hub-ingest-chat-inbox 002, Dec 2 2026): exact path only. The route
     // answers 401 unless Authorization carries HUB_INTAKE_SERVER_SECRET, compared in constant time.
     pathname === '/api/intake/events' ||
-    // Meta lead ads webhook (coordinator, hub-ingest-chat-inbox 002, Dec 2 2026): exact path only. GET answers only the
-    // META_WEBHOOK_VERIFY_TOKEN challenge; POST answers 401 unless X-Hub-Signature-256 matches META_APP_SECRET. The
-    // staff paths under it (/api/intake/meta/subscribe, /api/intake/meta/pull) stay behind login.
-    pathname === '/api/intake/meta' ||
     pathname === '/api/email/unsubscribe' ||
     // Partner page sign-ups (WNW holiday checklist): exact path only. The route allows only the declared origins,
     // drops a filled honeypot, validates, and rate-limits per address (src/lib/marketing/lead-capture.ts).

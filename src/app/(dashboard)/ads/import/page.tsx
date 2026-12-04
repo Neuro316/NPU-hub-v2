@@ -4,7 +4,6 @@
 //   1. Klaviyo list        POST /api/intake/klaviyo   (the CSV export of list Ry8nWX)
 //   2. Zoom registrants    POST /api/intake/zoom      (registrants_preview, registrants_write)
 //   3. Zoom attendance     POST /api/intake/zoom      (participants_preview, participants_write; Zoom API or CSV)
-//   5. Meta leads          POST /api/intake/meta/pull (test, preview, write) and /api/intake/meta/subscribe (admin only)
 // Each previews first (saves nothing) and writes only after a click. Running the same input again writes nothing.
 // Nothing here sends or enrolls: no email, no text, no campaign.
 // The banner shows the Supabase project THE SERVER said it writes to. The server decides every write: production needs
@@ -14,7 +13,7 @@ import { Upload, Loader2, CheckCircle2, AlertTriangle, FileSpreadsheet, Database
 import { useWorkspace } from '@/lib/workspace-context'
 
 interface Env { kind: 'nonprod' | 'production' | 'unknown'; ref: string }
-type Tab = 'klaviyo' | 'registrants' | 'attendance' | 'derive' | 'meta'
+type Tab = 'klaviyo' | 'registrants' | 'attendance' | 'derive'
 
 const post = async (url: string, body: unknown) => {
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -107,9 +106,6 @@ export default function ImportPage() {
   const [aPrev, setAPrev] = useState<any>(null), [aDone, setADone] = useState<any>(null)
   // Discovery bookings and purchases
   const [dPrev, setDPrev] = useState<any>(null), [dDone, setDDone] = useState<any>(null)
-  // Meta leads
-  const [mTest, setMTest] = useState<any>(null), [mForms, setMForms] = useState<string[]>([]), [mSince, setMSince] = useState('')
-  const [mPrev, setMPrev] = useState<any>(null), [mDone, setMDone] = useState<any>(null), [mSub, setMSub] = useState<any>(null)
 
   const orgId = currentOrg?.id
   const seeEnv = (d: any) => { if (d?.environment) setEnv(d.environment) }
@@ -187,29 +183,9 @@ export default function ImportPage() {
   const counted = (m: Record<string, { count: number; counted: boolean }> | undefined) =>
     Object.entries(m ?? {}).map(([k, v]) => `${k || '(none)'} ${v.count}${v.counted ? ' (counted)' : ' (not counted)'}`).join(', ') || 'none'
 
-  // ── Meta leads ──
-  const mRunTest = async () => { setMTest(null); const r = await call('m-test', '/api/intake/meta/pull', { action: 'test' }); if (r?.ok) setMTest(r.data) }
-  const mRun = async (write: boolean) => {
-    const r = await call(write ? 'm-write' : 'm-preview', '/api/intake/meta/pull', { action: write ? 'write' : 'preview', form_ids: mForms, since: mSince, preview_hash: mPrev?.hash })
-    if (!r) return
-    if (!write) { if (r.data?.summary) setMPrev(r.data); setMDone(null) } else if (r.ok || r.data?.result) setMDone(r.data)
-  }
-  const mSubscribe = async () => {
-    if (!orgId) return
-    setBusy('m-sub'); setError('')
-    const res = await fetch('/api/intake/meta/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ org_id: orgId }) })
-    const data = await res.json().catch(() => ({ error: 'The server did not answer. Try again.' }))
-    setBusy('')
-    if (!res.ok) setError(data?.error || 'Something went wrong. Try again.'); else setMSub(data)
-  }
-  const ms = mPrev?.summary
-  const mCanWrite = !!mPrev && !!ms && ms.nothingToWrite < ms.leadsRead && !mDone && canWriteEnv
-  const mFormList: any[] = Array.isArray(mTest?.test?.forms) ? mTest.test.forms : []
-  const subText = (x: any) => !x ? '' : 'error' in x ? x.error : x.leadgen ? 'subscribed to leadgen' : x.app_listed ? `listed, not subscribed to leadgen (fields: ${x.fields.join(', ') || 'none'})` : 'not subscribed'
-
   const runTest = async () => { setTest(null); const r = await call('test', '/api/intake/zoom', { action: 'test' }); if (r?.ok) setTest(r.data) }
 
-  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance'], ['derive', '4. Discovery bookings and purchases'], ['meta', '5. Meta leads']]
+  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance'], ['derive', '4. Discovery bookings and purchases']]
 
   return (
     <div className="max-w-4xl mx-auto p-6 space-y-6">
@@ -383,79 +359,6 @@ export default function ImportPage() {
               <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Events written</h2>
               <div>Event rows {dDone.result.events}, metadata updates {dDone.result.patched}, inferred held removed {dDone.result.deleted}, no-show tags {dDone.result.tags}, cards moved {dDone.result.cards}.</div>
               {dDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {dDone.result.errors.map((e: any) => `${e.ref} ${e.step} (${e.code})`).join(', ')}</div>}
-            </div>
-          )}
-        </>
-      )}
-
-      {tab === 'meta' && (
-        <>
-          <div className="bg-white border rounded-lg p-4 space-y-3">
-            <p className="text-sm text-gray-600">Leads from Meta instant forms. The webhook writes them as they arrive; this tab tests the connection, subscribes the Page, and pulls any lead the webhook missed (made before the subscription, or not delivered while the Meta app is in Development mode). A lead from a form listed in hub_cyy.meta_form_ids is a Choose Your Year lead; any other form&apos;s lead is still saved, tagged meta_form:&lt;form id&gt;. Nothing is sent and nobody is enrolled.</p>
-            <div className="flex flex-wrap gap-2">
-              <button onClick={mRunTest} disabled={!orgId || !!busy} className="inline-flex items-center gap-2 px-3 py-1.5 text-sm rounded-md border bg-gray-50 hover:bg-gray-100 disabled:opacity-40">
-                {busy === 'm-test' ? <Loader2 className="w-4 h-4 animate-spin" /> : <PlugZap className="w-4 h-4" />} Test Meta connection
-              </button>
-              <button onClick={mSubscribe} disabled={!orgId || !!busy} className="inline-flex items-center gap-2 px-3 py-1.5 text-sm rounded-md border bg-gray-50 hover:bg-gray-100 disabled:opacity-40">
-                {busy === 'm-sub' && <Loader2 className="w-4 h-4 animate-spin" />} Subscribe the Page to leadgen (admins)
-              </button>
-            </div>
-            {mTest?.test && (
-              <div className="text-sm space-y-1">
-                <div>Token: {mTest.test.token}</div>
-                <div>Page: {'error' in mTest.test.page ? mTest.test.page.error : mTest.test.page.name ?? '(no name)'}</div>
-                <div>This app&apos;s subscription: {subText(mTest.test.subscription)}</div>
-                {'error' in (mTest.test.forms ?? {}) && <div>Forms: {mTest.test.forms.error}</div>}
-                {mTest.settings_problem && <div className="text-red-700">{mTest.settings_problem}</div>}
-              </div>
-            )}
-            {mSub?.subscription && <div className="text-sm">Subscribe answered {mSub.success ? 'success' : 'no success'}. This app&apos;s subscription: {subText(mSub.subscription)}.</div>}
-            {mFormList.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Forms to pull</div>
-                {mFormList.map((f: any) => (
-                  <label key={f.id} className="flex items-center gap-2 text-sm">
-                    <input type="checkbox" checked={mForms.includes(f.id)} onChange={(e) => { setMPrev(null); setMDone(null); setMForms(e.target.checked ? [...mForms, f.id] : mForms.filter((x) => x !== f.id)) }} />
-                    {f.name ?? '(no name)'} <span className="text-xs text-gray-500">{f.id}{f.status ? `, ${f.status}` : ''}</span>
-                  </label>
-                ))}
-                <label className="flex items-center gap-2 text-sm pt-1">Since <input type="date" value={mSince} onChange={(e) => { setMPrev(null); setMDone(null); setMSince(e.target.value) }} className="border rounded-md px-2 py-1 text-sm" /></label>
-              </div>
-            )}
-            <PreviewButton busy={busy === 'm-preview'} disabled={!orgId || !!busy || !mForms.length || !mSince} onClick={() => mRun(false)} label="Pull leads: preview (saves nothing)" />
-          </div>
-          {mPrev && ms && (
-            <div className="bg-white border rounded-lg p-4 space-y-4">
-              <h2 className="font-semibold text-gray-900">Preview</h2>
-              <div className="text-xs text-gray-600">Choose Your Year forms (hub_cyy.meta_form_ids): {mPrev.settings?.meta_form_ids?.join(', ') || 'none, so every form is other'}. SMS kinds set (hub_cyy.meta_form_sms_kinds): {Object.entries(mPrev.settings?.meta_form_sms_kinds ?? {}).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}.</div>
-              <Tiles items={[
-                ['Leads read', ms.leadsRead], ['New contacts', ms.newContacts], ['Matched', ms.matched], ['Already stored', ms.alreadyStored],
-                ['Choose Your Year forms', ms.cyyForms], ['Other forms', ms.otherForms], ['Attribution rows', ms.attributionRows], ['Lead events', ms.leadEvents],
-                ['Cards at Registered', ms.cardsPlaced], ['Tags held back', ms.held.tags], ['Cards held back', ms.held.cards], ['Nothing to write', ms.nothingToWrite],
-              ]} />
-              {Object.keys(ms.consentByForm ?? {}).length > 0 && (
-                <div>
-                  <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">Consent grants by form (recorded with the words the form showed)</div>
-                  {Object.entries(ms.consentByForm).map(([id, c]: [string, any]) => (
-                    <div key={id} className="text-xs text-gray-700">{c.form_name ?? id} ({id}): email marketing {c.email}, SMS service {c.sms_service}, SMS marketing {c.sms_marketing}</div>
-                  ))}
-                </div>
-              )}
-              <Counts title="Consent not recorded (form_has_no_notice: the form shows no notice; sms_kind_not_set: no entry in meta_form_sms_kinds)" counts={ms.consentSkipped} />
-              <Counts title="Hooks (from the ad name; organic when there is no ad)" counts={ms.hooks} />
-              <Counts title="Form questions not mapped (kept in qualifiers under their own key, never read as Q1 or Q2)" counts={ms.unknownQuestions} />
-              {ms.held.routes.length > 0 && <div className="text-sm text-gray-700">Held back because an active campaign route listens: {ms.held.routes.join(', ')}. The leads are still saved; they are listed on <a className="underline text-blue-700" href="/ads/calls">Calls</a>.</div>}
-              {ms.nothingToWrite === ms.leadsRead && ms.leadsRead > 0 && <div className="text-sm text-gray-700">Every lead is already stored. Writing again would write nothing.</div>}
-              {ms.leadsRead === 0 && <div className="text-sm text-gray-700">No leads on these forms since that date.</div>}
-              <WriteButton busy={busy === 'm-write'} disabled={!mCanWrite || !!busy} onClick={() => mRun(true)} label={writeLabel('Write leads')} />
-            </div>
-          )}
-          {mDone?.result && (
-            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
-              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Meta leads written</h2>
-              <div>Contacts created {mDone.result.contactsCreated}, attribution rows {mDone.result.attributionRows}, tags added {mDone.result.tagsAdded}, consent grants {mDone.result.consentGrants}, lead events {mDone.result.leadEvents}, cards placed {mDone.result.cardsPlaced}, already stored {mDone.result.alreadyStored}.</div>
-              <CallTasksDone c={mDone.call_tasks} />
-              {mDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {mDone.result.errors.map((e: any) => `lead ${e.lead} ${e.step} (${e.code})`).join(', ')}</div>}
             </div>
           )}
         </>
