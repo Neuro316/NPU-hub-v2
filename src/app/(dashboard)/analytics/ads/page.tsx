@@ -2,14 +2,15 @@
 
 // Ads dashboard (superadmin only), URL /analytics/ads. Choose Your Year, Dec 15 2026. Reads /api/analytics/ads: the
 // Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H6, W1) with Meta-reported leads,
-// the earlier and other campaigns, the import status and email health per send. Speed to first call comes next.
+// the earlier and other campaigns, the import status, the Broadcasts section and email health per send.
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
 import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, type HubAds, type AdLine } from '@/lib/ads/roi'
-import { byHookCsv, byAdCsv, download } from './export'
+import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
+import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
 
 interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null }
 interface Send {
@@ -24,6 +25,7 @@ interface Data {
   ads: AdLine[]; campaigns: CampaignSpend[]
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
+  broadcasts?: BroadcastsBlock; email_in_broadcasts?: number
 }
 
 const ERROR = '#dc2626'
@@ -124,9 +126,9 @@ export default function AdsDashboardPage() {
   const [running, setRunning] = useState(false)
   const [runMsg, setRunMsg] = useState<string | null>(null)
   const [lastFile, setLastFile] = useState<string | null>(null)
-  const exportCsv = (which: 'hook' | 'ad') => {
+  const exportCsv = (which: 'hook' | 'ad' | 'broadcasts') => {
     if (!data) return
-    const f = which === 'hook' ? byHookCsv(data) : byAdCsv(data)
+    const f = which === 'hook' ? byHookCsv(data) : which === 'ad' ? byAdCsv(data) : byBroadcastCsv(data)
     download(f.name, f.csv); setLastFile(f.name)
   }
 
@@ -162,7 +164,10 @@ export default function AdsDashboardPage() {
 
   if (allowed === false) return <div className="p-6 text-sm text-gray-500">The Ads dashboard is for superadmins.</div>
 
-  const alerts = data?.email.filter((s) => s.alert) ?? []
+  const alerts = [
+    ...(data?.email.filter((s) => s.alert).map((s) => `${s.name} (above ${pct(data!.settings.complaint_alert_rate, 1)})`) ?? []),
+    ...(data?.broadcasts?.state === 'ready' ? data.broadcasts.rows.filter((r) => r.complaint_alert).map((r) => `broadcast ${r.name} (above ${pct(r.complaint_threshold, 2)})`) : []),
+  ]
   return (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -191,7 +196,7 @@ export default function AdsDashboardPage() {
       {alerts.length > 0 && (
         <div className="rounded-xl p-3 text-xs flex items-start gap-2 border" style={{ color: ERROR, borderColor: ERROR }}>
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span>Complaint rate above {pct(data!.settings.complaint_alert_rate, 1)} on: {alerts.map((a) => a.name).join(', ')}.</span>
+          <span>Complaint rate alert on: {alerts.join(', ')}.</span>
         </div>
       )}
       {err && <p className="text-xs" style={{ color: ERROR }}>{err}</p>}
@@ -200,6 +205,8 @@ export default function AdsDashboardPage() {
       {data && (
         <>
           <WebinarScorecard entries={data.scorecard ?? []} windowDays={data.settings.attribution_window_days} />
+
+          <BroadcastsSection block={data.broadcasts} onExport={() => exportCsv('broadcasts')} lastFile={lastFile} />
 
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             <SpeedTile entry={data.scorecard?.[0]} />
@@ -310,7 +317,7 @@ export default function AdsDashboardPage() {
                 </tbody>
               </table>
             )}
-            <p className="text-[10px] text-gray-400 mt-2">Unsubscribes are not stamped on a send, so a contact counts against the last send before they unsubscribed. Choose Your Year emails go from Klaviyo and are not here.</p>
+            <p className="text-[10px] text-gray-400 mt-2">Unsubscribes are not stamped on a send, so a contact counts against the last send before they unsubscribed. Choose Your Year emails go from Klaviyo and are not here. Messages of the broadcasts listed under Broadcasts are counted there, not here{data.email_in_broadcasts ? ` (${int(data.email_in_broadcasts)} in this range)` : ''}.</p>
           </div>
           {data.truncated && <p className="text-[10px] text-gray-400">Some rows were left out of this view because the range is very large.</p>}
 

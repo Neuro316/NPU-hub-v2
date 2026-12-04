@@ -3,6 +3,7 @@
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
 // include list), then the column header, then the rows.
 import { toCsv, type AdLine } from '@/lib/ads/roi'
+import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
 
 interface SpendLine {
@@ -16,6 +17,7 @@ export interface ExportData {
   hooks: (SpendLine & { row: string })[]; totals: SpendLine
   ads: AdLine[]
   scorecard: ScorecardEntry[]
+  broadcasts?: { state: 'ready'; rows: BroadcastRow[] } | { state: 'unavailable'; reason: string }
 }
 type Cell = string | number | null
 
@@ -78,6 +80,23 @@ export function byAdCsv(d: ExportData, at = new Date()): { name: string; csv: st
     ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live ? 'live' : 'not live', a.marks.join('; ')]),
   ]
   return { name: `ads-by-ad-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
+}
+
+/**
+ * Export broadcasts: the Broadcasts section's rows. Its numbers do not follow the range switch; the first metadata
+ * line says so in place of the range.
+ */
+export function byBroadcastCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
+  const now = nyNow(at)
+  const b = d.broadcasts
+  const w = d.scorecard[0]
+  const lines: Cell[][] = [
+    ['Broadcasts', 'every broadcast, newest first; not the range switch', 'Window', `${BROADCAST_WINDOW_DAYS} days after each send`, 'Exported', now.stamp],
+    ['Scorecard state', w ? (w.state === 'unavailable' ? 'unavailable' : STATE_LABEL[w.state]) : 'none', 'Broadcasts', b ? (b.state === 'ready' ? `${b.rows.length} rows` : `unavailable: ${b.reason}`) : 'none'],
+    [...BROADCAST_CSV_HEAD],
+    ...(b && b.state === 'ready' ? broadcastCsvLines(b.rows) : []),
+  ]
+  return { name: `broadcasts-${now.file}.csv`, csv: toCsv(lines) }
 }
 
 /** Download, as src/app/(dashboard)/ehr/accounting/page.tsx does: Blob, a link, revoke the URL. */

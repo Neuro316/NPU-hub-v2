@@ -1,15 +1,17 @@
 // src/lib/ads/roi.ts
 // Ads dashboard row logic and settings (Choose Your Year, Dec 15 2026). Pure functions, no I/O, so the harness
-// (scripts/ads/analytics-tamper.cjs) tests them directly. The one import is the pure same-person rule (groupPeople).
+// (scripts/ads/analytics-tamper.cjs) tests them directly. Two imports, both pure: the same-person rule (groupPeople) and
+// the shared qualified-lead rule (isQualifiedLead, src/lib/ads/contract.ts).
 //
 // Rows: H0 to H6 and W1 are the hook rows. A spend row whose ad name has no hook is "baseline" (earlier and other
 // campaigns, shown by campaign_name, never added into the hook totals). A contact with no ad, or an ad name with no
 // hook, is "organic".
 //
-// PRIVACY: the webinar scorecard (end of this file) reads the q2 tags (q2:ready-now, q2:in-the-next-few-months) only
-// to count qualified leads inside the Hub. q1, q2, qualifiers and the q tags are never sent anywhere from this file
-// or from /api/analytics/ads: no Meta call, no audience, no export.
+// PRIVACY: the webinar scorecard (end of this file) reads contact_attribution.q2 only to count qualified leads inside
+// the Hub. q1, q2, qualifiers and the q tags are never sent anywhere from this file or from /api/analytics/ads: no
+// Meta call, no audience, no export, never in the response.
 import { groupPeople } from '@/lib/contacts/same-person'
+import { isQualifiedLead } from '@/lib/ads/contract'
 
 export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const
 export type HookRow = (typeof HOOK_ROWS)[number]
@@ -325,8 +327,6 @@ export const WEBINARS: readonly Webinar[] = [
 
 /** contact_attribution.source values that make a registrant. university and participant_import never do. */
 export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']
-/** Qualified leads (PROPOSED, waits on Cameron): attended AND one of these q2 tags (contract v2 section 8 slugs). */
-export const QUALIFIED_TAGS: readonly string[] = ['q2:ready-now', 'q2:in-the-next-few-months']
 /** The ad_events the scorecard reads. */
 export const SCORE_EVENTS = ['attended', 'booked', 'held', 'enrolled'] as const
 /** The one giveaway prize tag (contract.ts TAGS.giveawayWinnerPhase1; copied, so roi.ts keeps its one import). */
@@ -343,6 +343,8 @@ export interface ScoreAttribution {
   created_at?: string | null
   /** set by the Zoom registrant sync */
   zoom_registrant_id?: string | null
+  /** the Q2 answer as Ingest stores it (label or slug); read for the qualified count only, never returned */
+  q2?: string | null
 }
 export interface ScoreEvent {
   contact_id: string; event: string; at: string
@@ -364,9 +366,16 @@ export function inWindow(at: string, firstTouch: string, days: number): boolean 
   return Date.parse(at) <= Date.parse(firstTouch) + days * DAY_MS
 }
 
-/** PROPOSED (waits on Cameron): attended AND answered Ready now or In the next few months. */
-export function isQualified(attended: boolean, tags: readonly string[]): boolean {
-  return attended && tags.some((t) => QUALIFIED_TAGS.includes(String(t).trim().toLowerCase()))
+/**
+ * Qualified lead: the shared rule, isQualifiedLead in src/lib/ads/contract.ts (attended AND q2 ready_now or
+ * in_the_next_few_months; Cameron, Dec 4 2026). No local rule: the scorecard calls it through this one name.
+ */
+const QUAL: (attended: boolean, q2: string | null) => boolean = isQualifiedLead
+
+/** A person's q2 as Ingest reads it (contact_attribution.q2): from their earliest first touch that has one, else null. */
+export function personQ2(rows: readonly (ScoreAttribution | undefined)[]): string | null {
+  return rows.filter((a): a is ScoreAttribution => !!a && !!String(a.q2 ?? '').trim())
+    .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))[0]?.q2 ?? null
 }
 
 /**
@@ -586,13 +595,15 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
     for (const e of evs) { const t = Date.parse(String(e.created_at ?? '')); if (Number.isFinite(t) && (asOf === null || t > asOf)) asOf = t }
     const has = (kind: string, inside: boolean) => evs.some((e) => e.event === kind && inWindow(e.at, first.first_touch_at, windowDays) === inside)
     const attended = evs.some((e) => e.event === 'attended')
+    const q2 = personQ2(g.map((c) => allAttr.get(c.id)))
+    const qualified = QUAL(attended, q2)
     const stayed = evs.some((e) => e.event === 'attended' && isObj(e.metadata) && e.metadata.stayed_to_end === true)
     // a buyer's value: personRevenue of their enrolled rows inside the window (payment: rows first), or null
     const value = personRevenue(evs.filter((e) => e.event === 'enrolled' && inWindow(e.at, first.first_touch_at, windowDays)))
     // a giveaway winner with no revenue is not a buyer; their delivery is Giveaway delivery
     const winnerFree = isGiveawayWinner(tags) && !(value !== null && value > 0)
     people.push({
-      hook: personHook(first), value, attended, qualified: isQualified(attended, tags),
+      hook: personHook(first), value, attended, qualified,
       inside: { booked: has('booked', true), held: has('held', true), enrolled: has('enrolled', true) && !winnerFree },
       outside: { booked: has('booked', false), held: has('held', false), enrolled: has('enrolled', false) && !winnerFree },
       winner: winnerFree, stayed, zoom: g.some((c) => !!String(allAttr.get(c.id)?.zoom_registrant_id ?? '').trim()),
