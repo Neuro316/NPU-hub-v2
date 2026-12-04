@@ -6,10 +6,9 @@
 // The Conversions API switch is off by default; turning it on needs Cameron's go (it sends a hashed email and phone).
 import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, Save, Loader2, Send } from 'lucide-react'
-import { campaignState, perPerson, HUB_ADS_VALID, type HubAds, type CampaignState } from '@/lib/ads/roi'
+import { includeCampaign, perPerson, HUB_ADS_VALID, type HubAds } from '@/lib/ads/roi'
 
-export interface CampaignSpend { campaign_name: string | null; spend: number; state: CampaignState }
-const STATE_WORDS: Record<CampaignState, string> = { kept: 'kept', 'not included': 'left out by the include list', excluded: 'excluded' }
+export interface CampaignSpend { campaign_name: string | null; spend: number; kept: boolean }
 
 const ERROR = '#dc2626'
 const GOOD = '#16a34a'
@@ -18,7 +17,7 @@ const INPUT = 'w-full px-2 py-1 text-xs border border-gray-200 rounded-lg'
 
 interface Form {
   dataset_id: string; attribution_window_days: string; phase1_cost: string; phase2_cohort_cost: string; phase3_cohort_cost: string
-  cohort_size: string; phase1_price: string; series_price: string; complaint_pct: string; include: string; exclude: string
+  cohort_size: string; phase1_price: string; series_price: string; complaint_pct: string; include: string
   capi_enabled: boolean; capi_test_event_code: string
 }
 const toForm = (s: HubAds): Form => ({
@@ -26,7 +25,6 @@ const toForm = (s: HubAds): Form => ({
   phase1_cost: String(s.phase1_cost), phase2_cohort_cost: String(s.phase2_cohort_cost), phase3_cohort_cost: String(s.phase3_cohort_cost),
   cohort_size: String(s.cohort_size), phase1_price: String(s.program_prices.phase1), series_price: String(s.program_prices.series),
   complaint_pct: String(Math.round(s.complaint_alert_rate * 100 * 10000) / 10000), include: s.campaign_name_include.join('\n'),
-  exclude: s.campaign_name_exclude.join('\n'),
   capi_enabled: s.capi_enabled === true, capi_test_event_code: s.capi_test_event_code ?? '',
 })
 const n = (v: string) => (v.trim() === '' ? NaN : Number(v))
@@ -43,8 +41,6 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
 
   const set = (k: Exclude<keyof Form, 'capi_enabled'>) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
   const include = f.include.split('\n').map((x) => x.trim()).filter(Boolean)
-  // an empty exclude list is saved as [] on purpose and then excludes nothing
-  const exclude = f.exclude.split('\n').map((x) => x.trim()).filter(Boolean)
   const size = n(f.cohort_size)
 
   function validate(): string | null {
@@ -71,7 +67,6 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
       program_prices: { ...settings.program_prices, phase1: n(f.phase1_price), series: n(f.series_price) },
       complaint_alert_rate: n(f.complaint_pct) / 100,
       campaign_name_include: include,
-      campaign_name_exclude: exclude,
       capi_enabled: f.capi_enabled === true,
       capi_test_event_code: f.capi_test_event_code.trim(),
     }
@@ -161,20 +156,15 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
               <span className={LABEL}>Campaign include list (one per line; empty keeps every campaign)</span>
               <textarea value={f.include} onChange={set('include')} rows={4} className={INPUT} />
             </label>
-            <label className="block space-y-1">
-              <span className={LABEL}>Campaign exclude list (one per line; a name containing an entry is left out everywhere, even when the include list keeps it; empty excludes nothing)</span>
-              <textarea value={f.exclude} onChange={set('exclude')} rows={2} className={INPUT} />
-            </label>
             <p className={LABEL}>Campaigns, last 90 days</p>
             {campaigns.length === 0 ? <p className="text-xs text-gray-400">No spend imported yet.</p> : (
               <ul className="space-y-0.5 max-h-64 overflow-y-auto">
                 {campaigns.map((c) => {
-                  const state = campaignState(c.campaign_name, { campaign_name_include: include, campaign_name_exclude: exclude })
-                  const kept = state === 'kept'
+                  const kept = includeCampaign(c.campaign_name, include)
                   return (
                     <li key={c.campaign_name ?? '(none)'} className="flex justify-between gap-2 text-xs">
                       <span className={kept ? 'text-np-dark' : 'text-gray-400 line-through'}>{c.campaign_name ?? '(no campaign name)'}</span>
-                      <span className="whitespace-nowrap" style={{ color: kept ? GOOD : undefined }}>{usd(c.spend)} {STATE_WORDS[state]}</span>
+                      <span className="whitespace-nowrap" style={{ color: kept ? GOOD : undefined }}>{usd(c.spend)} {kept ? 'kept' : 'left out'}</span>
                     </li>
                   )
                 })}

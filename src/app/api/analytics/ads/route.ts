@@ -1,8 +1,7 @@
 // /api/analytics/ads: the Ads dashboard's data (src/app/(dashboard)/analytics/ads). Platform superadmins only, the
 // same gate as the Growth Dashboard (withStaff plus isSuperadmin); anyone else gets 403.
 //   GET ?range=7|30|90 (default 30): hub_ads settings, hook rows H0 to H6 and W1 with totals, the baseline by
-//     campaign_name, every campaign of the last 90 days with its spend and state (kept, not included, excluded), the
-//     spend the exclude list leaves out of the range (left_out), the import status
+//     campaign_name, every campaign of the last 90 days with its spend (before the include filter), the import status
 //     and email health per send. Reads ad_spend_daily, org_settings, job_runs, message_sends, funnel_campaigns and
 //     contacts.email_unsubscribed_at, server side. ads: one line per ad in the range (by ad table, readiness marks).
 //     Plus scorecard: one entry per WEBINARS item (src/lib/ads/roi.ts), the eight columns over the whole webinar,
@@ -26,7 +25,7 @@ import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
 } from '@/lib/ads/broadcasts'
 import {
-  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
+  parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
   type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
 } from '@/lib/ads/roi'
@@ -199,7 +198,7 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
     const spendRows = await read<DatedSpend>('spend', (a, b) => db.from('ad_spend_daily')
       .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
       .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate).order('id').range(a, b))
-    const spend = webinarSpend(spendRows, ads, lastDate)
+    const spend = webinarSpend(spendRows, ads.campaign_name_include, lastDate)
 
     const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
       .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
@@ -246,31 +245,24 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const broadcastsP = loadBroadcasts(db, settings, scorecardP.then((ws) => ws[0]?.state === 'waiting'))
 
     const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
-      .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, clicks, link_clicks, leads_reported, reach, video_3s_plays')
+      .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported, reach, video_3s_plays')
       .eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since).order('date').order('id').range(a, b))
+    const tables = spendTables(spend.rows, settings.campaign_name_include)
+    const ads = adTable(spend.rows, settings.campaign_name_include)
+
+    const all90 = await readAll<{ campaign_name: string | null; spend: number | string }>((a, b) => db.from('ad_spend_daily')
+      .select('campaign_name, spend').eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since90).order('id').range(a, b))
+    const camp = new Map<string, number>()
+    for (const r of all90.rows) { const k = r.campaign_name ?? ''; camp.set(k, (camp.get(k) ?? 0) + (Number(r.spend) || 0)) }
+    const campaigns = Array.from(camp.entries())
+      .map(([name, sp]) => ({ campaign_name: name || null, spend: Math.round(sp * 100) / 100, kept: includeCampaign(name || null, settings.campaign_name_include) }))
+      .sort((a, b) => b.spend - a.spend)
+
     const one = async (col: string, asc: boolean) => {
       const { data } = await db.from('ad_spend_daily').select(col).eq('org_id', NP_ORG).order(col, { ascending: asc }).limit(1).maybeSingle()
       return ((data as any)?.[col] ?? null) as string | null
     }
     const [lastImportedAt, oldestDate, newestDate] = await Promise.all([one('imported_at', false), one('date', true), one('date', false)])
-    const tables = spendTables(spend.rows, settings)
-    // the spend the exclude list leaves out of the selected range, for the help line and the export metadata
-    const excluded = leftOut(spend.rows, settings)
-    // live is measured against today in New York and the newest import, never against the newest date in the rows
-    const ads = adTable(spend.rows, settings, { today, lastImportedAt, now: new Date() })
-
-    // the last 90 days, every campaign: the settings panel's campaign list and the no-leads flag (fix 4), which reads
-    // only the actions list of raw (landing_page_view), on the server; raw itself is never returned
-    const all90 = await readAll<DatedSpend & { actions?: unknown }>((a, b) => db.from('ad_spend_daily')
-      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported, actions:raw->actions')
-      .eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since90).order('id').range(a, b))
-    const noLeads = noLeadFlags(all90.rows, settings, today)
-    const camp = new Map<string, number>()
-    for (const r of all90.rows) { const k = r.campaign_name ?? ''; camp.set(k, (camp.get(k) ?? 0) + (Number(r.spend) || 0)) }
-    const campaigns = Array.from(camp.entries())
-      .map(([name, sp]) => ({ campaign_name: name || null, spend: Math.round(sp * 100) / 100, state: campaignState(name || null, settings) }))
-      .sort((a, b) => b.spend - a.spend)
-
     const { data: runs } = await db.from('job_runs').select('started_at, finished_at, ok, rows_touched, error, detail')
       .eq('job', JOB).order('started_at', { ascending: false }).limit(50)
     const lastRun = (runs ?? [])[0] ?? null
@@ -283,7 +275,7 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
       broadcasts: { ...broadcasts, campaign_ids: undefined, window_days: BROADCAST_WINDOW_DAYS }, email_in_broadcasts: email.inBroadcasts,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
-      ads, campaigns, left_out: excluded, no_leads: noLeads,
+      ads, campaigns,
       status: {
         lastImportedAt, oldestDate, newestDate, lastRun,
         backfillReached: marker?.detail?.backfill_reached ?? null,

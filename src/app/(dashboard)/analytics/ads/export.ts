@@ -1,22 +1,18 @@
 // The two CSV exports on the Ads page, for the Friday report ("the numbers quoted from the dashboard and the file name
 // of the export"). Built in the browser from the data already on the page; escaping is csvCell/toCsv in roi.ts.
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
-// include and exclude lists, the spend the exclude list left out of the range), then the column header, then the rows.
-import { toCsv, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
+// include list), then the column header, then the rows.
+import { toCsv, type AdLine } from '@/lib/ads/roi'
 import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
 
 interface SpendLine {
   spend: number; impressions: number; link_ctr: number | null; hold_rate: number | null; frequency: number | null
   leads_reported: number; cost_per_lead: number | null
-  /** ad-days where Meta reported more link clicks than clicks (roi.ts Line) */
-  link_over_clicks: number
 }
 export interface ExportData {
   range: number; since: string; until: string
-  settings: { campaign_name_include: string[]; campaign_name_exclude: string[] }
-  left_out: { amount: number; campaigns: number }
-  no_leads: NoLeadFlag[]
+  settings: { campaign_name_include: string[] }
   status: { lastImportedAt: string | null }
   hooks: (SpendLine & { row: string })[]; totals: SpendLine
   ads: AdLine[]
@@ -42,16 +38,14 @@ function meta(d: ExportData, stamp: string): Cell[][] {
     ['Range', `${d.range} days`, 'First date', d.since, 'Last date', d.until, 'Exported', stamp],
     ['Newest import', d.status.lastImportedAt ?? 'none', 'Include list', d.settings.campaign_name_include.join(' | ') || 'every campaign (empty list)',
       'Scorecard state', w ? `${w.label}: ${w.state === 'unavailable' ? 'unavailable' : STATE_LABEL[w.state]}` : 'none',
-      'Events as of', w && w.state !== 'unavailable' ? w.events_as_of ?? 'none' : 'none',
-      'Exclude list', d.settings.campaign_name_exclude.join(' | ') || 'nothing excluded (empty list)',
-      'Left out', `$${d.left_out.amount.toFixed(2)} in ${d.left_out.campaigns} campaigns matching the exclude list`],
+      'Events as of', w && w.state !== 'unavailable' ? w.events_as_of ?? 'none' : 'none'],
   ]
 }
 
-const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Link clicks above clicks (ad-days)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
+const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
 const spendCells = (l: SpendLine | null): Cell[] => (l
-  ? [money(l.spend), l.impressions, pct(l.link_ctr), l.link_over_clicks ?? 0, pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
-  : [null, null, null, null, null, null, null, null])
+  ? [money(l.spend), l.impressions, pct(l.link_ctr), pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
+  : [null, null, null, null, null, null, null])
 
 /**
  * Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
@@ -82,9 +76,8 @@ export function byAdCsv(d: ExportData, at = new Date()): { name: string; csv: st
   const now = nyNow(at)
   const lines: Cell[][] = [
     ...meta(d, now.stamp),
-    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness', 'No leads recorded since'],
-    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live, a.marks.join('; '),
-      d.no_leads.find((f) => (f.campaign_name ?? '') === (a.campaign_name ?? ''))?.since ?? null]),
+    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness'],
+    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live ? 'live' : 'not live', a.marks.join('; ')]),
   ]
   return { name: `ads-by-ad-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }
