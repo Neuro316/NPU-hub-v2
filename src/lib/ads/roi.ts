@@ -58,6 +58,10 @@ export interface HubAds {
   program_prices: { phase1: number; series: number; [k: string]: unknown }
   complaint_alert_rate: number
   campaign_name_include: string[]
+  /** Conversions API switch (src/lib/ads/capi.ts). Off by default; turning it on needs Cameron's go. */
+  capi_enabled: boolean
+  /** When not empty, sends go to Meta's Test Events and never consume the queue. */
+  capi_test_event_code: string
   [k: string]: unknown
 }
 
@@ -72,6 +76,8 @@ export const HUB_ADS_DEFAULTS: HubAds = {
   program_prices: { phase1: 3297, series: 5747 },
   complaint_alert_rate: 0.001,
   campaign_name_include: [],
+  capi_enabled: false,
+  capi_test_event_code: '',
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -109,6 +115,9 @@ export function parseHubAds(value: unknown): HubAds {
     campaign_name_include: Array.isArray(v.campaign_name_include)
       ? v.campaign_name_include.filter((x): x is string => typeof x === 'string')
       : [...d.campaign_name_include],
+    // only a real true turns the Conversions API on
+    capi_enabled: v.capi_enabled === true,
+    capi_test_event_code: typeof v.capi_test_event_code === 'string' ? v.capi_test_event_code.trim() : d.capi_test_event_code,
   }
 }
 
@@ -140,6 +149,10 @@ export interface SpendLike {
   impressions: number | string
   link_clicks: number | string | null
   leads_reported: number | string
+  /** daily reach for this ad and day; null when Meta sent none */
+  reach?: number | string | null
+  /** 3 second video plays; null when the ad recorded none (an image ad) */
+  video_3s_plays?: number | string | null
 }
 
 export interface Line {
@@ -150,22 +163,49 @@ export interface Line {
   link_ctr: number | null
   cpm: number | null
   cost_per_lead: number | null
+  /** 3 second plays over the impressions of the rows that recorded plays; null when no row recorded any */
+  hold_rate: number | null
+  /** impressions over the sum of daily reach: a lower bound on true frequency (see frequencyAtLeast) */
+  frequency: number | null
 }
 
 const n0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
 const empty = () => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0 })
-type Sums = ReturnType<typeof empty>
+type Sums = ReturnType<typeof empty> & { plays?: number | null; playImpressions?: number; reach?: number[] }
 function add(s: Sums, r: SpendLike) {
   s.spend += n0(r.spend); s.impressions += n0(r.impressions); s.link_clicks += n0(r.link_clicks); s.leads_reported += n0(r.leads_reported)
+  if (r.video_3s_plays != null && r.video_3s_plays !== '') {
+    s.plays = (s.plays ?? 0) + n0(r.video_3s_plays); s.playImpressions = (s.playImpressions ?? 0) + n0(r.impressions)
+  }
+  if (r.reach != null && r.reach !== '') (s.reach ??= []).push(n0(r.reach))
 }
-/** The ratios for a line: cost per lead (Meta-reported), link CTR, CPM. */
+
+/** Hold rate: 3 second plays over impressions. null (a dash) when no video plays were recorded. */
+export function holdRate(plays: number | null | undefined, impressions: number): number | null {
+  if (plays == null) return null
+  return ratio(plays, impressions)
+}
+
+/**
+ * Frequency (at least): impressions over the SUM of daily reach. Daily reach does not add up across days (a person
+ * reached on two days is counted twice), so the sum overstates people reached and this understates true frequency.
+ * The range's own reach would need a Meta call; the page never makes one.
+ */
+export function frequencyAtLeast(impressions: number, dailyReach: readonly number[]): number | null {
+  const reached = dailyReach.reduce((sum, r) => sum + r, 0)
+  return ratio(impressions, reached)
+}
+
+/** The ratios for a line: cost per lead (Meta-reported), link CTR, CPM, hold rate, frequency (at least). */
 export function line(s: Sums): Line {
   const spend = Math.round(s.spend * 100) / 100
   return {
-    ...s, spend,
+    spend, impressions: s.impressions, link_clicks: s.link_clicks, leads_reported: s.leads_reported,
     link_ctr: ratio(s.link_clicks, s.impressions),
     cpm: ratio(s.spend * 1000, s.impressions),
     cost_per_lead: ratio(s.spend, s.leads_reported),
+    hold_rate: holdRate(s.plays, s.playImpressions ?? 0),
+    frequency: s.reach?.length ? frequencyAtLeast(s.impressions, s.reach) : null,
   }
 }
 
@@ -203,6 +243,69 @@ export function spendTables(rows: readonly SpendLike[], includeList: readonly st
   }
 }
 
+// ── by ad, readiness marks ────────────────────────────────────────────────────────────────────────────────────────
+// Build Plan section 6: "early read at 1,000 impressions on CTR and hold rate; decide on bookings only after about 20
+// leads or $150 spent per ad" and "a fatigued ad is flagged at frequency above 3 with rising cost". The marks say a
+// read is possible; they never say Kill or Scale.
+
+export const EARLY_READ_IMPRESSIONS = 1000
+export const DECISION_LEADS = 20
+export const DECISION_SPEND = 150
+export const FATIGUE_FREQUENCY = 3
+
+export function readiness(l: Pick<Line, 'impressions' | 'leads_reported' | 'spend' | 'frequency'>): string[] {
+  const out: string[] = []
+  if (l.impressions >= EARLY_READ_IMPRESSIONS) out.push('Early read')
+  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND) out.push('Decision ready')
+  if (l.frequency !== null && l.frequency > FATIGUE_FREQUENCY) out.push('Fatigue watch')
+  return out
+}
+
+export interface AdLine extends Line {
+  ad_id: string; ad_name: string | null; row: HookRow | 'baseline'; adset_name: string | null; campaign_name: string | null
+  first_day: string; last_day: string; live: boolean; marks: string[]
+}
+
+/**
+ * One line per ad with spend in the rows (already limited to the range), passing the include list, sorted by spend.
+ * live: spend on either of the last two days in the table (the newest date any row has, and the day before).
+ */
+export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], include: readonly string[]): AdLine[] {
+  const kept = rows.filter((r) => includeCampaign(r.campaign_name, include))
+  const newest = kept.reduce((m, r) => (r.date > m ? r.date : m), '')
+  const prev = newest ? new Date(Date.parse(`${newest}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10) : ''
+  const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string; live: boolean }>()
+  for (const r of kept) {
+    let a = by.get(r.ad_id)
+    if (!a) { a = { last: r, sums: empty(), first: '', lastDay: '', live: false }; by.set(r.ad_id, a) }
+    add(a.sums, r)
+    if (r.date >= a.last.date) a.last = r
+    if (n0(r.spend) > 0) {
+      if (!a.first || r.date < a.first) a.first = r.date
+      if (r.date > a.lastDay) a.lastDay = r.date
+      if (r.date === newest || r.date === prev) a.live = true
+    }
+  }
+  return Array.from(by.entries()).filter(([, a]) => a.sums.spend > 0).map(([ad_id, a]) => {
+    const l = line(a.sums)
+    const row = rowOf(a.last.ad_name, a.last.adset_name, 'spend')
+    return {
+      ...l, ad_id, ad_name: a.last.ad_name, row: row === 'organic' ? 'baseline' : row, adset_name: a.last.adset_name,
+      campaign_name: a.last.campaign_name, first_day: a.first, last_day: a.lastDay, live: a.live, marks: readiness(l),
+    }
+  }).sort((x, y) => y.spend - x.spend)
+}
+
+// ── CSV (built in the browser, the way src/app/(dashboard)/ehr/accounting/page.tsx does) ──────────────────────────
+
+/** One cell: quoted, with quotes doubled, when it holds a comma, a quote or a line break. null is empty. */
+export function csvCell(v: string | number | null | undefined): string {
+  const s = v == null ? '' : String(v)
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+export const toCsv = (lines: readonly (readonly (string | number | null | undefined)[])[]): string =>
+  lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n'
+
 // ── webinar scorecard ─────────────────────────────────────────────────────────────────────────────────────────────
 // One row per webinar (Cameron's scorecard, Operating System doc item 6; rulings in hub-analytics-chat-inbox 005).
 // A later webinar is one more WEBINARS entry.
@@ -232,8 +335,10 @@ export interface ScoreContact { id: string; email?: string | null; phone?: strin
 export interface ScoreAttribution {
   contact_id: string; source: string; first_touch_at: string
   ad_name?: string | null; adset_name?: string | null; utm_content?: string | null
+  /** when the row was written: the person's arrival in the Hub (speed to first call, second clock) */
+  created_at?: string | null
 }
-export interface ScoreEvent { contact_id: string; event: string; at: string }
+export interface ScoreEvent { contact_id: string; event: string; at: string; /** dollars, set on enrolled */ value?: number | string | null }
 export interface DatedSpend extends SpendLike { date: string }
 
 export const inWebinarRow = (source: string | null | undefined): boolean => ROW_SOURCES.includes(String(source ?? ''))
@@ -294,11 +399,49 @@ export interface ScoreCols {
   cost_per_booked_call: number | null
   /** booked, held and buyers that fell outside the window (a person counted inside is not counted here) */
   outside: { booked: number; held: number; buyers: number }
+  /** What we kept */
+  margin: Margin
 }
 
-interface Person { hook: HookRow | 'organic'; attended: boolean; qualified: boolean; inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean> }
+// ── margin ("What we kept") ───────────────────────────────────────────────────────────────────────────────────────
+// Ruling 5 (Cameron, Nov 30 2026): "Phase 1 $550 per enrollment; Phase 2 $1,250 fixed per cohort; Phase 3 $3,000
+// fixed per cohort; cohort size default 5." Every buyer costs phase1_cost; a series buyer also costs (phase2 plus
+// phase3 cohort cost) divided by cohort_size. All four numbers come from hub_ads (parseHubAds).
 
-function cols(people: readonly Person[], spend: number | null): ScoreCols {
+export type Program = 'phase1' | 'series'
+/** Series when the value is at or above the midpoint of the Phase 1 and series prices; otherwise (and for null) Phase 1. */
+export function programOf(value: number | null, prices: HubAds['program_prices']): Program {
+  return value !== null && value >= (prices.phase1 + prices.series) / 2 ? 'series' : 'phase1'
+}
+export function deliveryCost(program: Program, ads: HubAds): number {
+  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0
+  return ads.phase1_cost + later
+}
+
+export interface Margin {
+  revenue: number
+  /** buyers whose enrolled value is null: they add nothing to revenue and are costed as Phase 1 */
+  no_amount: number
+  delivery: number
+  /** null for organic, which has no spend */
+  ad_spend: number | null
+  /** revenue minus delivery minus ad spend; can be negative */
+  kept: number
+}
+/** values: one per buyer inside the window (their enrolled value, or null when it has none). */
+export function margin(values: readonly (number | null)[], ads: HubAds, adSpend: number | null): Margin {
+  const cents = (x: number) => Math.round(x * 100) / 100
+  const revenue = values.reduce<number>((sum, v) => sum + (v ?? 0), 0)
+  const delivery = values.reduce<number>((sum, v) => sum + deliveryCost(programOf(v, ads.program_prices), ads), 0)
+  return {
+    revenue: cents(revenue), no_amount: values.filter((v) => v === null).length, delivery: cents(delivery),
+    ad_spend: adSpend, kept: cents(revenue - delivery - (adSpend ?? 0)),
+  }
+}
+
+interface Person { hook: HookRow | 'organic'; value: number | null; attended: boolean; qualified: boolean; inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean> }
+
+function cols(people: readonly Person[], spend: number | null, ads: HubAds): ScoreCols {
   const c = (f: (p: Person) => boolean) => people.filter(f).length
   const registrants = people.length, attendees = c((p) => p.attended), booked = c((p) => p.inside.booked)
   const held = c((p) => p.inside.held), buyers = c((p) => p.inside.enrolled)
@@ -306,8 +449,31 @@ function cols(people: readonly Person[], spend: number | null): ScoreCols {
     registrants, attendees, show_rate: ratio(attendees, registrants), qualified: c((p) => p.qualified),
     booked, held, close_rate: closeRate(buyers, held), buyers,
     spend, cost_per_booked_call: spend === null ? null : ratio(spend, booked),
+    margin: margin(people.filter((p) => p.inside.enrolled).map((p) => p.value), ads, spend),
     outside: { booked: c((p) => !p.inside.booked && p.outside.booked), held: c((p) => !p.inside.held && p.outside.held), buyers: c((p) => !p.inside.enrolled && p.outside.enrolled) },
   }
+}
+
+const byContact = <T extends { contact_id: string }>(rows: readonly T[]): Map<string, T[]> => {
+  const m = new Map<string, T[]>()
+  for (const r of rows) { const l = m.get(r.contact_id); if (l) l.push(r); else m.set(r.contact_id, [r]) }
+  return m
+}
+
+/**
+ * The persons of a webinar row: contacts grouped with the same-person rule (groupPeople, on these rows only), kept
+ * when one of their cards has an attribution row from ROW_SOURCES. touches are those rows, earliest first touch first.
+ */
+export function rowPeople(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[]): { cards: ScoreContact[]; touches: ScoreAttribution[] }[] {
+  const attrOf = new Map(attribution.map((a) => [a.contact_id, a]))
+  const groups = groupPeople([...contacts])
+  const out: { cards: ScoreContact[]; touches: ScoreAttribution[] }[] = []
+  for (const g of groups) {
+    const touches = g.map((c) => attrOf.get(c.id)).filter((a): a is ScoreAttribution => !!a && inWebinarRow(a.source))
+      .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))
+    if (touches.length) out.push({ cards: g, touches })
+  }
+  return out
 }
 
 export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow | 'organic' })[] }
@@ -321,24 +487,20 @@ export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow
  * events and their tags all their cards' tags.
  */
 export function scorecard(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
-  windowDays: number, spend: WebinarSpend): Scorecard {
-  const attrOf = new Map(attribution.map((a) => [a.contact_id, a]))
-  const evOf = new Map<string, ScoreEvent[]>()
-  for (const e of events) evOf.set(e.contact_id, [...(evOf.get(e.contact_id) ?? []), e])
-  const groups = groupPeople([...contacts])
-
+  windowDays: number, spend: WebinarSpend, ads: HubAds = HUB_ADS_DEFAULTS): Scorecard {
+  const evOf = byContact(events)
   const people: Person[] = []
-  for (const g of groups) {
-    const touches = g.map((c) => attrOf.get(c.id)).filter((a): a is ScoreAttribution => !!a && inWebinarRow(a.source))
-      .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))
-    if (!touches.length) continue
+  for (const { cards: g, touches } of rowPeople(contacts, attribution)) {
     const first = touches[0]
     const evs = g.flatMap((c) => evOf.get(c.id) ?? [])
     const tags = g.flatMap((c) => c.tags ?? [])
     const has = (kind: string, inside: boolean) => evs.some((e) => e.event === kind && inWindow(e.at, first.first_touch_at, windowDays) === inside)
     const attended = evs.some((e) => e.event === 'attended')
+    // a buyer's value: the sum of their enrolled values inside the window, or null when none of them has an amount
+    const paid = evs.filter((e) => e.event === 'enrolled' && inWindow(e.at, first.first_touch_at, windowDays))
+      .map((e) => (e.value == null || e.value === '' ? null : Number(e.value))).filter((v): v is number => v !== null && Number.isFinite(v))
     people.push({
-      hook: personHook(first), attended, qualified: isQualified(attended, tags),
+      hook: personHook(first), value: paid.length ? paid.reduce((a, b) => a + b, 0) : null, attended, qualified: isQualified(attended, tags),
       inside: { booked: has('booked', true), held: has('held', true), enrolled: has('enrolled', true) },
       outside: { booked: has('booked', false), held: has('held', false), enrolled: has('enrolled', false) },
     })
@@ -347,7 +509,76 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
   const byHook = new Map<HookRow | 'organic', Person[]>([...HOOK_ROWS, 'organic' as const].map((h) => [h, []]))
   for (const p of people) byHook.get(p.hook)!.push(p)
   return {
-    row: cols(people, spend.total),
-    hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook]) })),
+    row: cols(people, spend.total, ads),
+    hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook], ads) })),
   }
+}
+
+// ── speed to first call ───────────────────────────────────────────────────────────────────────────────────────────
+// Ruling, hub-analytics-chat-inbox 002: attempt within 24 hours for v1, labeled "called within 24 h". Two clocks,
+// because Dec 15 sign-ups sit in Klaviyo and reach the Hub by import days later.
+
+export const SPEED_EXCLUDE_TAGS: readonly string[] = ['do_not_call', 'existing_client']
+const H24_MS = 24 * 3_600_000
+const digits10 = (p: unknown) => { const d = String(p ?? '').replace(/\D/g, ''); return d.length >= 10 }
+
+export interface CallRow { contact_id: string; started_at: string }
+export interface SpeedClock {
+  /** median minutes to the first outbound call attempt; a person not yet called counts the minutes waited so far */
+  median_minutes: number | null
+  /** share of persons whose first attempt came within 24 hours of the clock start (the boundary counts) */
+  within_24h: number | null
+  called: number
+}
+export interface Speed {
+  persons: number
+  left_out: { total: number; do_not_call: number; existing_client: number; no_phone: number }
+  from_signup: SpeedClock
+  from_arrival: SpeedClock
+}
+
+export function median(xs: readonly number[]): number | null {
+  if (!xs.length) return null
+  const v = [...xs].sort((a, b) => a - b), m = Math.floor(v.length / 2)
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2
+}
+
+/** One clock: minutes from start to the first call at or after it (or to now when there is none), and whether within 24 h. */
+export function clockResult(start: number, callTimes: readonly number[], now: number): { minutes: number; within: boolean; called: boolean } {
+  const first = callTimes.filter((t) => t >= start).reduce<number | null>((m, t) => (m === null || t < m ? t : m), null)
+  const minutes = Math.max(0, Math.round(((first ?? now) - start) / 60_000))
+  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }
+}
+
+/** Speed to first call for a webinar row. Leaves out persons tagged do_not_call or existing_client, and anyone with no phone. */
+export function speedToFirstCall(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
+  calls: readonly CallRow[], now: Date): Speed {
+  const evOf = byContact(events), callOf = byContact(calls)
+  const left = { total: 0, do_not_call: 0, existing_client: 0, no_phone: 0 }
+  const signup: { minutes: number; within: boolean; called: boolean }[] = [], arrival: typeof signup = []
+  for (const { cards, touches } of rowPeople(contacts, attribution)) {
+    const tags = new Set(cards.flatMap((c) => c.tags ?? []).map((t) => String(t).trim().toLowerCase()))
+    const dnc = tags.has('do_not_call'), existing = tags.has('existing_client'), noPhone = !cards.some((c) => digits10(c.phone))
+    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone
+    if (excluded) {
+      left.total++
+      if (dnc) left.do_not_call++
+      if (existing) left.existing_client++
+      if (noPhone) left.no_phone++
+      continue
+    }
+    const leadTimes = cards.flatMap((c) => evOf.get(c.id) ?? []).filter((e) => e.event === 'lead').map((e) => Date.parse(e.at)).filter(Number.isFinite)
+    const signupAt = leadTimes.length ? Math.min(...leadTimes) : Date.parse(touches[0].first_touch_at)
+    const arrivals = touches.map((a) => Date.parse(String(a.created_at ?? ''))).filter(Number.isFinite)
+    const arrivalAt = arrivals.length ? Math.min(...arrivals) : signupAt
+    const times = cards.flatMap((c) => callOf.get(c.id) ?? []).map((c) => Date.parse(c.started_at)).filter(Number.isFinite)
+    signup.push(clockResult(signupAt, times, now.getTime()))
+    arrival.push(clockResult(arrivalAt, times, now.getTime()))
+  }
+  const clock = (xs: typeof signup): SpeedClock => ({
+    median_minutes: median(xs.map((x) => x.minutes)),
+    within_24h: xs.length ? xs.filter((x) => x.within).length / xs.length : null,
+    called: xs.filter((x) => x.called).length,
+  })
+  return { persons: signup.length, left_out: left, from_signup: clock(signup), from_arrival: clock(arrival) }
 }
