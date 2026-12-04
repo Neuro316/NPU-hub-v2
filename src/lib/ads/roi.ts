@@ -48,47 +48,6 @@ export function includeCampaign(campaignName: string | null | undefined, include
   return list.some((x) => name.includes(x))
 }
 
-/**
- * hub_ads.campaign_name_exclude (hub-analytics inbox 007, fix 3): true when the campaign name contains any entry,
- * matched the way the include list matches (case ignored, entries trimmed, blank entries dropped). An empty list
- * excludes nothing; a null name is never excluded.
- */
-export function excludeCampaign(campaignName: string | null | undefined, excludeList: readonly string[]): boolean {
-  const entries = excludeList.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
-  if (!entries.length || campaignName == null) return false
-  const lowered = campaignName.trim().toLowerCase()
-  return entries.some((x) => lowered.includes(x))
-}
-
-export interface CampaignLists { campaign_name_include: readonly string[]; campaign_name_exclude: readonly string[] }
-
-/**
- * THE rule for whether a campaign's spend counts anywhere on the Ads page (tiles, Spend by hook, Earlier and other
- * campaigns, By ad, webinar spend, What we kept, readiness marks, the no-leads flag and every export): it passes the
- * include list and matches no exclude entry. Exclude wins over include.
- */
-export function countsCampaign(campaignName: string | null | undefined, lists: CampaignLists): boolean {
-  return includeCampaign(campaignName, lists.campaign_name_include) && !excludeCampaign(campaignName, lists.campaign_name_exclude)
-}
-
-export type CampaignState = 'kept' | 'not included' | 'excluded'
-/** For the settings panel: excluded (the exclude list wins), else left out by the include list, else kept. */
-export function campaignState(campaignName: string | null | undefined, lists: CampaignLists): CampaignState {
-  if (excludeCampaign(campaignName, lists.campaign_name_exclude)) return 'excluded'
-  return includeCampaign(campaignName, lists.campaign_name_include) ? 'kept' : 'not included'
-}
-
-/** "Left out: $<amount> in <n> campaigns matching the exclude list", over the rows given (the selected range). */
-export function leftOut(rows: readonly Pick<SpendLike, 'campaign_name' | 'spend'>[], lists: CampaignLists): { amount: number; campaigns: number } {
-  let amount = 0
-  const names = new Set<string>()
-  for (const r of rows) {
-    if (!excludeCampaign(r.campaign_name, lists.campaign_name_exclude)) continue
-    amount += n0(r.spend); names.add(r.campaign_name ?? '')
-  }
-  return { amount: Math.round(amount * 100) / 100, campaigns: names.size }
-}
-
 // ── settings ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface HubAds {
@@ -101,8 +60,6 @@ export interface HubAds {
   program_prices: { phase1: number; series: number; [k: string]: unknown }
   complaint_alert_rate: number
   campaign_name_include: string[]
-  /** campaigns left out of every table, total and export (fix 3); default the Sensorium marketplace boosts */
-  campaign_name_exclude: string[]
   /** Conversions API switch (src/lib/ads/capi.ts). Off by default; turning it on needs Cameron's go. */
   capi_enabled: boolean
   /** When not empty, sends go to Meta's Test Events and never consume the queue. */
@@ -121,7 +78,6 @@ export const HUB_ADS_DEFAULTS: HubAds = {
   program_prices: { phase1: 3297, series: 5747 },
   complaint_alert_rate: 0.001,
   campaign_name_include: [],
-  campaign_name_exclude: ['Marketplace listing boosted'],
   capi_enabled: false,
   capi_test_event_code: '',
 }
@@ -161,10 +117,6 @@ export function parseHubAds(value: unknown): HubAds {
     campaign_name_include: Array.isArray(v.campaign_name_include)
       ? v.campaign_name_include.filter((x): x is string => typeof x === 'string')
       : [...d.campaign_name_include],
-    // a missing key gets the default; a list saved on purpose, even an empty one, is kept as saved
-    campaign_name_exclude: Array.isArray(v.campaign_name_exclude)
-      ? v.campaign_name_exclude.filter((x): x is string => typeof x === 'string')
-      : [...d.campaign_name_exclude],
     // only a real true turns the Conversions API on
     capi_enabled: v.capi_enabled === true,
     capi_test_event_code: typeof v.capi_test_event_code === 'string' ? v.capi_test_event_code.trim() : d.capi_test_event_code,
@@ -198,8 +150,6 @@ export interface SpendLike {
   spend: number | string
   impressions: number | string
   link_clicks: number | string | null
-  /** Meta's clicks (all); optional so older callers need not send it */
-  clicks?: number | string | null
   leads_reported: number | string
   /** daily reach for this ad and day; null when Meta sent none */
   reach?: number | string | null
@@ -219,26 +169,13 @@ export interface Line {
   hold_rate: number | null
   /** impressions over the sum of daily reach: a lower bound on true frequency (see frequencyAtLeast) */
   frequency: number | null
-  /** Meta's clicks (all) */
-  clicks: number
-  /**
-   * Ad-day rows where Meta reported more link clicks (inline_link_clicks) than clicks (all). Meta defines them
-   * separately: clicks is "The number of clicks on your ads"; inline_link_clicks counts "clicks on links to select
-   * destinations or experiences, on or off Facebook-owned properties" with "a fixed 1-day-click attribution window"
-   * (marketing-api/reference/ad-account/insights, read Dec 4 2026). Shown as a mark beside link CTR; the totals and
-   * link CTR (link clicks over impressions) are unchanged.
-   */
-  link_over_clicks: number
 }
 
-const DAY_MS = 86_400_000
 const n0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
-const empty = (): Sums => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0, clicks: 0, link_over_clicks: 0 })
-type Sums = { spend: number; impressions: number; link_clicks: number; leads_reported: number; clicks?: number; link_over_clicks?: number; plays?: number | null; playImpressions?: number; reach?: number[] }
+const empty = () => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0 })
+type Sums = ReturnType<typeof empty> & { plays?: number | null; playImpressions?: number; reach?: number[] }
 function add(s: Sums, r: SpendLike) {
   s.spend += n0(r.spend); s.impressions += n0(r.impressions); s.link_clicks += n0(r.link_clicks); s.leads_reported += n0(r.leads_reported)
-  s.clicks = (s.clicks ?? 0) + n0(r.clicks)
-  if (r.link_clicks != null && r.link_clicks !== '' && r.clicks != null && r.clicks !== '' && n0(r.link_clicks) > n0(r.clicks)) s.link_over_clicks = (s.link_over_clicks ?? 0) + 1
   if (r.video_3s_plays != null && r.video_3s_plays !== '') {
     s.plays = (s.plays ?? 0) + n0(r.video_3s_plays); s.playImpressions = (s.playImpressions ?? 0) + n0(r.impressions)
   }
@@ -271,7 +208,6 @@ export function line(s: Sums): Line {
     cost_per_lead: ratio(s.spend, s.leads_reported),
     hold_rate: holdRate(s.plays, s.playImpressions ?? 0),
     frequency: s.reach?.length ? frequencyAtLeast(s.impressions, s.reach) : null,
-    clicks: s.clicks ?? 0, link_over_clicks: s.link_over_clicks ?? 0,
   }
 }
 
@@ -284,14 +220,14 @@ export interface SpendTables {
 
 /**
  * Hook rows H0 to H6 then W1 (always all eight, zeros when there is no spend), the hook totals, and the baseline by
- * campaign_name (sorted by spend), from spend rows that count (countsCampaign). Baseline is never in the hook totals.
+ * campaign_name (sorted by spend), from spend rows that pass the include list. Baseline is never in the hook totals.
  */
-export function spendTables(rows: readonly SpendLike[], lists: CampaignLists): SpendTables {
+export function spendTables(rows: readonly SpendLike[], includeList: readonly string[]): SpendTables {
   const hooks = new Map<HookRow, Sums>(HOOK_ROWS.map((h) => [h, empty()]))
   const base = new Map<string, Sums>()
   const tot = empty(), baseTot = empty()
   for (const r of rows) {
-    if (!countsCampaign(r.campaign_name, lists)) continue
+    if (!includeCampaign(r.campaign_name, includeList)) continue
     const row = rowOf(r.ad_name, r.adset_name, 'spend')
     if (row === 'baseline' || row === 'organic') {
       const k = r.campaign_name ?? '(no campaign name)'
@@ -329,54 +265,27 @@ export function readiness(l: Pick<Line, 'impressions' | 'leads_reported' | 'spen
 
 export interface AdLine extends Line {
   ad_id: string; ad_name: string | null; row: HookRow | 'baseline'; adset_name: string | null; campaign_name: string | null
-  first_day: string; last_day: string; live: LiveState; marks: string[]
-}
-
-// ── live (hub-analytics inbox 007, fix 1) ─────────────────────────────────────────────────────────────────────────
-// Ruled: "live means spend on today or yesterday in New York time. If the newest imported_at is older than 36 hours,
-// show "no recent import" instead of live or not live." today comes from the caller (the route passes the New York
-// date at request time, the harness a fixed one), never from the rows.
-
-export const STALE_IMPORT_HOURS = 36
-export type LiveState = 'live' | 'not live' | 'no recent import'
-export interface LiveClock {
-  /** the New York date at request time, YYYY-MM-DD */
-  today: string
-  /** the newest imported_at in ad_spend_daily, or null when nothing was ever imported */
-  lastImportedAt: string | null
-  now: Date
-}
-
-/** The newest import is recent when it is at most 36 hours before now; exactly 36 hours is still recent. */
-export function importRecent(lastImportedAt: string | null, now: Date): boolean {
-  const at = lastImportedAt ? Date.parse(lastImportedAt) : NaN
-  if (!Number.isFinite(at)) return false
-  return now.getTime() - at <= STALE_IMPORT_HOURS * 3_600_000
-}
-
-/** live: the ad's last day with spend is today or yesterday (New York); no recent import overrides both. */
-export function liveState(lastSpendDay: string, clock: LiveClock): LiveState {
-  if (!importRecent(clock.lastImportedAt, clock.now)) return 'no recent import'
-  const ref = clock.today
-  const yesterday = new Date(Date.parse(`${ref}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10)
-  return !!lastSpendDay && lastSpendDay >= yesterday ? 'live' : 'not live'
+  first_day: string; last_day: string; live: boolean; marks: string[]
 }
 
 /**
- * One line per ad with spend in the rows (already limited to the range) that count (countsCampaign), sorted by spend.
- * live: see liveState.
+ * One line per ad with spend in the rows (already limited to the range), passing the include list, sorted by spend.
+ * live: spend on either of the last two days in the table (the newest date any row has, and the day before).
  */
-export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], lists: CampaignLists, clock: LiveClock): AdLine[] {
-  const kept = rows.filter((r) => countsCampaign(r.campaign_name, lists))
-  const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string }>()
+export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], include: readonly string[]): AdLine[] {
+  const kept = rows.filter((r) => includeCampaign(r.campaign_name, include))
+  const newest = kept.reduce((m, r) => (r.date > m ? r.date : m), '')
+  const prev = newest ? new Date(Date.parse(`${newest}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10) : ''
+  const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string; live: boolean }>()
   for (const r of kept) {
     let a = by.get(r.ad_id)
-    if (!a) { a = { last: r, sums: empty(), first: '', lastDay: '' }; by.set(r.ad_id, a) }
+    if (!a) { a = { last: r, sums: empty(), first: '', lastDay: '', live: false }; by.set(r.ad_id, a) }
     add(a.sums, r)
     if (r.date >= a.last.date) a.last = r
     if (n0(r.spend) > 0) {
       if (!a.first || r.date < a.first) a.first = r.date
       if (r.date > a.lastDay) a.lastDay = r.date
+      if (r.date === newest || r.date === prev) a.live = true
     }
   }
   return Array.from(by.entries()).filter(([, a]) => a.sums.spend > 0).map(([ad_id, a]) => {
@@ -384,73 +293,9 @@ export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], lists
     const row = rowOf(a.last.ad_name, a.last.adset_name, 'spend')
     return {
       ...l, ad_id, ad_name: a.last.ad_name, row: row === 'organic' ? 'baseline' : row, adset_name: a.last.adset_name,
-      campaign_name: a.last.campaign_name, first_day: a.first, last_day: a.lastDay, live: liveState(a.lastDay, clock), marks: readiness(l),
+      campaign_name: a.last.campaign_name, first_day: a.first, last_day: a.lastDay, live: a.live, marks: readiness(l),
     }
   }).sort((x, y) => y.spend - x.spend)
-}
-
-// ── no leads recorded (hub-analytics inbox 007, fix 4) ─────────────────────────────────────────────────────────────
-// Ruled: flag "a campaign [with] 50 or more landing page views and zero Meta-reported leads over its last 3 days with
-// spend". Landing page views are the landing_page_view action in the row's raw insights (raw->actions); a row
-// without that action counts 0. Only rows that count (countsCampaign) are read.
-
-export const NOLEAD_VIEWS = 50
-export const NOLEAD_DAYS = 3
-/** the banner shows a flagged campaign whose last day with spend is today or within this many days before it */
-export const NOLEAD_RECENT_DAYS = 7
-export const LANDING_PAGE_VIEW_ACTION = 'landing_page_view'
-
-/** landing_page_view from a raw actions list; 0 when the list or the action is missing. */
-export function landingPageViews(actions: unknown): number {
-  if (!Array.isArray(actions)) return 0
-  const a = actions.find((x) => x && typeof x === 'object' && (x as { action_type?: unknown }).action_type === LANDING_PAGE_VIEW_ACTION)
-  return a ? Math.max(0, n0((a as { value?: unknown }).value)) : 0
-}
-
-export interface NoLeadFlag {
-  campaign_name: string | null
-  /** the day after the campaign's last day with leads, or its first day with spend when it never had one */
-  since: string
-  last_spend_day: string
-  /** landing page views over the last 3 days with spend */
-  views: number
-  /** last day with spend is today or within NOLEAD_RECENT_DAYS before it: shown in the page banner */
-  banner: boolean
-}
-
-/**
- * Per campaign: its last NOLEAD_DAYS dates with spend above 0. Flagged when those days together hold NOLEAD_VIEWS or
- * more landing page views and 0 Meta-reported leads. Fewer than NOLEAD_DAYS days with spend is never flagged.
- */
-export function noLeadFlags(rows: readonly (DatedSpend & { actions?: unknown })[], lists: CampaignLists, today: string): NoLeadFlag[] {
-  const byCampaign = new Map<string, { name: string | null; days: Map<string, { spend: number; leads: number; views: number }> }>()
-  for (const r of rows) {
-    if (!countsCampaign(r.campaign_name, lists)) continue
-    const k = r.campaign_name ?? ''
-    let c = byCampaign.get(k)
-    if (!c) { c = { name: r.campaign_name ?? null, days: new Map() }; byCampaign.set(k, c) }
-    const d = c.days.get(r.date) ?? { spend: 0, leads: 0, views: 0 }
-    d.spend += n0(r.spend); d.leads += n0(r.leads_reported); d.views += landingPageViews(r.actions)
-    c.days.set(r.date, d)
-  }
-  const recentFrom = new Date(Date.parse(`${today}T00:00:00Z`) - NOLEAD_RECENT_DAYS * DAY_MS).toISOString().slice(0, 10)
-  const out: NoLeadFlag[] = []
-  byCampaign.forEach((c) => {
-    const all = Array.from(c.days.entries()).sort((a, b) => (a[0] < b[0] ? 1 : -1))
-    const spent = all.filter(([, d]) => d.spend > 0)
-    if (spent.length < NOLEAD_DAYS) return
-    const last = spent.slice(0, NOLEAD_DAYS)
-    const views = last.reduce((t, [, d]) => t + d.views, 0)
-    const leads = last.reduce((t, [, d]) => t + d.leads, 0)
-    if (!(views >= NOLEAD_VIEWS && leads === 0)) return
-    const lastLead = all.find(([, d]) => d.leads > 0)?.[0]
-    const since = lastLead
-      ? new Date(Date.parse(`${lastLead}T00:00:00Z`) + DAY_MS).toISOString().slice(0, 10)
-      : spent[spent.length - 1][0]
-    const lastSpend = spent[0][0]
-    out.push({ campaign_name: c.name, since, last_spend_day: lastSpend, views, banner: lastSpend >= recentFrom })
-  })
-  return out.sort((a, b) => (a.last_spend_day < b.last_spend_day ? 1 : -1))
 }
 
 // ── CSV (built in the browser, the way src/app/(dashboard)/ehr/accounting/page.tsx does) ──────────────────────────
@@ -488,6 +333,7 @@ export const SCORE_EVENTS = ['attended', 'booked', 'held', 'enrolled'] as const
 export const GIVEAWAY_TAG = 'giveaway_winner:phase1'
 /** external_id prefix of an enrolled row the Hub derived from a platform payment (Ingest contract v5 section 13). */
 export const PAYMENT_PREFIX = 'payment:'
+const DAY_MS = 86_400_000
 
 export interface ScoreContact { id: string; email?: string | null; phone?: string | null; custom_fields?: unknown; tags?: string[] | null }
 export interface ScoreAttribution {
@@ -583,15 +429,15 @@ export function personHook(a: Pick<ScoreAttribution, 'ad_name' | 'adset_name' | 
 export interface WebinarSpend { total: number; byHook: Record<HookRow, number> }
 
 /**
- * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H6 or W1, dated on or before lastDate (the
+ * Webinar spend: rows that pass the include list, whose rowOf is H0 to H6 or W1, dated on or before lastDate (the
  * New York date of the webinar's start_at). Baseline-named rows are never in it. Independent of the page's range.
  */
-export function webinarSpend(rows: readonly DatedSpend[], lists: CampaignLists, lastDate: string): WebinarSpend {
+export function webinarSpend(rows: readonly DatedSpend[], include: readonly string[], lastDate: string): WebinarSpend {
   const byHook = Object.fromEntries(HOOK_ROWS.map((h) => [h, 0])) as Record<HookRow, number>
   let total = 0
   for (const r of rows) {
     const row = rowOf(r.ad_name, r.adset_name, 'spend')
-    if (!(r.date <= lastDate && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue
+    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue
     total += n0(r.spend)
     if (row in byHook) byHook[row as HookRow] += n0(r.spend)
   }
