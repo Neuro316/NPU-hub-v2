@@ -6,7 +6,7 @@
 // A resolve is for the PERSON: every card of the person (THE duplicate rule, src/lib/contacts/same-person.ts, the same
 // grouping the monitors use) has its own row, the check asks the whole group, and a reopen reopens the whole group.
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { REVIEW_COLUMN, TABLE as SITUATIONS, columnId } from '@/lib/touchpoints/board'
+import { REVIEW_COLUMN, TABLE as SITUATIONS, columnId } from '@/lib/touchpoints/run'
 import { cardsOf, loadSamePerson, samePersonMap, type SamePerson } from '@/lib/contacts/same-person'
 
 export const RESOLUTIONS = 'hub_contact_resolutions'

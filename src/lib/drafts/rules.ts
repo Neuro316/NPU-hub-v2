@@ -108,19 +108,15 @@ export const DEFAULT_SIGNER = 'Cameron'
 /** The one care line every reply draft carries (ruling 13: it replaces the topic rules). */
 export const CAREFUL_LINE = 'Be warm and careful. Do not promise refunds, prices or outcomes, give medical or legal advice, or state amounts or dosages. If someone may be in crisis, include 988 and 911.'
 export const SIGN_OFF = signOff(DEFAULT_SIGNER)
-/** q35 Part 2: a follow-up that goes out as a text. At most TEXT_MAX characters, kept by validateText. */
-export const TEXT_MAX = 480
-export const textRule = (signer: string) => `This is a TEXT MESSAGE (SMS), not an email: two or three short sentences, under 320 characters, plain text, no subject, no links unless one is given below, and no sign-off block. End with " - ${signer}".`
-/** The fixed style block, for the mailbox owner who signs. Cameron's wording is unchanged. A text (q35 Part 2) ends with
- *  the text rule in place of the email sign-off. */
-export const styleFor = (signer: string, channel: 'email' | 'sms' = 'email') => [
+/** The fixed style block, for the mailbox owner who signs. Cameron's wording is unchanged. */
+export const styleFor = (signer: string) => [
   signer === DEFAULT_SIGNER ? 'Write as Cameron Allen, founder of Neuro Progeny, to one person. Warm, direct and plain.'
     : `Write as ${signer} of the Neuro Progeny team, to one person. Warm, direct and plain.`,
   'Plain words, short paragraphs, one idea per sentence, ninth grade reading level.',
   'Never use an em dash or an en dash. Use a comma, a full stop or a colon.',
   CAREFUL_LINE,
   `Answer only what was asked. If you do not know a fact (a date, a link, a time), say ${signer} will confirm it rather than inventing it.`,
-  channel === 'sms' ? textRule(signer) : `End with exactly this sign-off on its own lines:\n${signOff(signer)}`,
+  `End with exactly this sign-off on its own lines:\n${signOff(signer)}`,
 ].join('\n')
 export const STYLE = styleFor(DEFAULT_SIGNER)
 
@@ -156,19 +152,6 @@ export function validateCompose(raw: unknown, fallbackSubject: string, signer: s
   const text = signer === DEFAULT_SIGNER ? body : body.replace(/Warmly,[ \t]*\n[ \t]*Cameron[ \t]*$/i, signOff(signer))
   const signed = new RegExp(`\\b${signer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(text.split('\n').slice(-3).join(' '))
   return { ok: true, draft: { subject, body: signed ? text : `${text}\n\n${signOff(signer)}` } }
-}
-
-/** q35 Part 2: the model's JSON for a text follow-up, kept only when it is a usable text. No subject; an email sign-off
- *  block the model added anyway is removed; the signer's name is added at the end when missing. */
-export function validateText(raw: unknown, signer: string = DEFAULT_SIGNER): ComposeOut {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, skip: 'invalid' }
-  const r = raw as Record<string, unknown>
-  let body = typeof r.body === 'string' ? r.body.replace(DASH, ',').replace(/\r\n/g, '\n').trim() : ''
-  body = body.replace(/\n*\s*(Warmly|Best|Thanks|Cheers),?[ \t]*\n[ \t]*\S+[ \t]*$/i, '').replace(/\n{2,}/g, '\n').trim()
-  if (body.length < 10) return { ok: false, skip: 'invalid' }
-  if (!new RegExp(`\\b${signer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(body.slice(-40))) body = `${body} - ${signer}`
-  if (body.length > TEXT_MAX) return { ok: false, skip: 'invalid' }
-  return { ok: true, draft: { subject: '', body } }
 }
 
 /** A reply to two or more people (ruling 14) greets the group: a greeting line that names no group becomes "Hi all,". */

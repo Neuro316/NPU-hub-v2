@@ -5,7 +5,6 @@ import { cardBadges } from '@/lib/notify/board'
 import { PRIORITY_CONFIG } from '@/lib/types/tasks'
 import { getUserColor, getUserInitials, type ColorOverrides } from '@/lib/user-colors'
 import { Clock, MessageSquare, Link2, Zap, AlertTriangle, ListChecks, Lock, FileText, User } from 'lucide-react'
-import { FollowupDraft } from './followup-draft'
 
 interface TaskCardProps {
   /** the card's column is closed (Done or Trash): no Overdue or Stuck badge */
@@ -190,11 +189,6 @@ export function TaskCard({ task, colorOverrides, onClick, onDragStart, closed }:
             </span>
           ))}
         </div>
-      )}
-
-      {/* q35 Part 2: a Follow-ups to review card carries its drafted follow-up, with Approve and send, Edit and Skip */}
-      {task.source === 'touchpoint' && !closed && typeof task.custom_fields?.situation_id === 'string' && (
-        <FollowupDraft situationId={task.custom_fields.situation_id} />
       )}
 
       {/* Footer: hours, due date, comments, links */}
