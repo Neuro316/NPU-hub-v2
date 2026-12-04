@@ -9,8 +9,13 @@ import { ownerEquivalent } from '@/lib/mail/access'
 import { loadVisible, accessTokenFor, refreshTokenFor, type MailConnectionRow } from '@/lib/mail/google'
 import { getThreadFull, parseFrom } from '@/lib/mail/gmail'
 import type { StaffContext } from '@/lib/api-guard'
+import { sanitizeEmailHtml } from '@/lib/mail/email-html'
 
-export interface ThreadMessage { id: string; from_name: string | null; from_address: string | null; to: string | null; date: string | null; subject: string | null; body: string; is_this: boolean }
+export interface ThreadMessage {
+  id: string; from_name: string | null; from_address: string | null; to: string | null; date: string | null; subject: string | null; body: string; is_this: boolean
+  /** the HTML part, sanitized (email-html.ts): html without the quoted history, html_full with it; null for a plain-text message */
+  html: string | null; html_full: string | null; has_quote: boolean
+}
 export type ThreadView =
   | { ok: true; messages: ThreadMessage[] }
   | { ok: false; status: 404; error: string }
@@ -18,7 +23,7 @@ export type ThreadView =
   | { ok: false; status: 502; error: string }
 
 /** Reads one thread of one mailbox, in memory. */
-export type ThreadReader = (connectionId: string, threadId: string) => Promise<Array<{ id: string; from: string | null; to: string | null; date: string | null; subject: string | null; body: string }>>
+export type ThreadReader = (connectionId: string, threadId: string) => Promise<Array<{ id: string; from: string | null; to: string | null; date: string | null; subject: string | null; body: string; html?: string | null }>>
 
 export const liveThreadReader = (db: SupabaseClient): ThreadReader => async (connectionId, threadId) =>
   getThreadFull(await accessTokenFor(await refreshTokenFor(db, connectionId)), threadId)
@@ -45,7 +50,11 @@ export async function threadForViewer(ctx: Pick<StaffContext, 'db' | 'userId' | 
     ok: true,
     messages: thread.map((x) => {
       const f = parseFrom(x.from ?? undefined)
-      return { id: x.id, from_name: f.name, from_address: f.address, to: x.to, date: x.date, subject: x.subject, body: x.body, is_this: x.id === msg.gmail_message_id }
+      // the HTML part, rebuilt from an allowlist before it leaves the server (no script, no remote image, no handler)
+      const cut = x.html ? sanitizeEmailHtml(x.html, { quotes: 'drop' }) : null
+      const full = x.html && cut?.hasQuote ? sanitizeEmailHtml(x.html, { quotes: 'keep' }).html : cut?.html ?? null
+      return { id: x.id, from_name: f.name, from_address: f.address, to: x.to, date: x.date, subject: x.subject, body: x.body, is_this: x.id === msg.gmail_message_id,
+        html: cut?.html || null, html_full: full || null, has_quote: !!cut?.hasQuote }
     }),
   }
 }
