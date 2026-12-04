@@ -4,7 +4,7 @@
 //   dismissed        its Gmail draft was deleted and no reply was sent (the 5-minute check, or the learning loop)
 //   no_reply_needed  a person said so, with a reason (the pane and the list card)
 // An outcome always goes with status 'done', so it leaves Needs review and shows in All with its pill. Reopen clears it
-// and records reopened_at (hub_258, when applied), so the check never closes the message again with a reply sent before
+// and records reopened_at (hub_258), so the check never closes the message again with a reply sent before
 // the Reopen.
 // No reply needed NEVER sends, never deletes or changes a Gmail draft and never calls Gmail: it writes the message row
 // and one contact timeline entry, nothing else. Nothing here reads, stores or logs a subject or a body.
@@ -97,7 +97,7 @@ export async function clearOutcome(db: SupabaseClient, messageId: string, now: D
   const cleared = { outcome: null, outcome_at: null, outcome_by: null, outcome_reason: null, outcome_note: null, replied_from: null, replied_gmail_message_id: null }
   const write = (patch: Record<string, unknown>) => db.from('hub_mail_messages').update(patch).eq('id', messageId).eq('status', 'done')
   let { error } = await write({ ...cleared, reopened_at: now.toISOString() })
-  // reopened_at is hub_258: until it is applied the outcome is still cleared, so Reopen keeps working
+  // reopened_at is hub_258 (applied 2026-12-03). Without it (a rollback) the outcome is still cleared, so Reopen keeps working
   if (outcomeMissing(error)) ({ error } = await write(cleared))
   if (error && !outcomeMissing(error)) console.error(`[mail/outcome] reopen not recorded: ${error.code ?? 'unknown'}`)
 }

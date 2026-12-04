@@ -1,7 +1,7 @@
 -- hub_258_mail_reopened_at.sql
 --
--- STATUS: PROPOSED 2026-12-03. NOT APPLIED. Needs a go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), then NOTIFY pgrst and a read-back.
+-- STATUS: APPLIED 2026-12-03 by the Hub chat: nonprod (cpasntagxhxitavivwlb) ledger version 20261204035913, then
+-- production (htfrfaxlcuyawtlztxxm) ledger version 20261204035948, each followed by NOTIFY pgrst and a read-back.
 -- Hub band. hub_257 is applied (2026-12-03); no file or branch uses 258.
 --
 -- PURPOSE: Running List q49, follow-up to hub_257. One column on hub_mail_messages:
@@ -9,8 +9,8 @@
 --                 reopened_at, so a message someone reopens is not closed again, five minutes later, by the reply that
 --                 was already in its thread.
 --   It was added to the hub_257 file after hub_257 had been applied, so it never reached either database.
---   Until this is applied the q49 code runs without it (it reads and writes the column only when present). The one
---   gap meanwhile: Reopen on a Replied message holds only until the next check, which marks it Replied again.
+--   The q49 code still runs without it (it reads and writes the column only when present), so a rollback only brings
+--   back one gap: Reopen on a Replied message would hold only until the next check, which marks it Replied again.
 --
 -- ACCESS: unchanged. hub_mail_messages stays service role only (RLS on, no policies, no anon or authenticated grants).
 --

@@ -13,7 +13,7 @@
 // Each outcome writes one contact timeline entry (codes only). Nothing here reads a body: hub_mail_sent and Gmail's
 // metadata headers are the only sources, and only codes and counts are returned or logged.
 // Before hub_257 is applied the first read fails on the missing column and the check reports not_ready, writing nothing.
-// reopened_at is hub_258: until it is applied the read runs without it (a reopened Replied message may close again).
+// reopened_at is hub_258 (applied 2026-12-03). Without it (a rollback) the read runs without it, and a reopened Replied message may close again.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { parseFrom, getMessageMeta } from '@/lib/mail/gmail'
 import { accessTokenFor, refreshTokenFor } from '@/lib/mail/google'
