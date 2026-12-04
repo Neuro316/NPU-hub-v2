@@ -8,7 +8,7 @@ import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
-import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, type HubAds, type AdLine } from '@/lib/ads/roi'
+import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, type HubAds, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
 
@@ -22,7 +22,7 @@ interface Run { started_at: string; finished_at: string | null; ok: boolean | nu
 interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
-  ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }
+  ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }; no_leads: NoLeadFlag[]
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
   broadcasts?: BroadcastsBlock; email_in_broadcasts?: number
@@ -58,6 +58,12 @@ function SpeedTile({ entry }: { entry: ScorecardEntry | undefined }) {
         )}
     </div>
   )
+}
+
+/** "No leads recorded since <date>" beside a flagged campaign's line (fix 4); nothing for any other campaign. */
+function NoLeadMark({ flags, campaign }: { flags: NoLeadFlag[]; campaign: string | null }) {
+  const f = flags.find((x) => (x.campaign_name ?? '') === (campaign ?? ''))
+  return f ? <span className="block text-[10px] font-semibold" style={{ color: ERROR }}>No leads recorded since {day(f.since)}</span> : null
 }
 
 function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -170,6 +176,7 @@ export default function AdsDashboardPage() {
 
   if (allowed === false) return <div className="p-6 text-sm text-gray-500">The Ads dashboard is for superadmins.</div>
 
+  const noLeadBanner = (data?.no_leads ?? []).filter((f) => f.banner)
   const alerts = [
     ...(data?.email.filter((s) => s.alert).map((s) => `${s.name} (above ${pct(data!.settings.complaint_alert_rate, 1)})`) ?? []),
     ...(data?.broadcasts?.state === 'ready' ? data.broadcasts.rows.filter((r) => r.complaint_alert).map((r) => `broadcast ${r.name} (above ${pct(r.complaint_threshold, 2)})`) : []),
@@ -199,10 +206,13 @@ export default function AdsDashboardPage() {
       </div>
       {runMsg && <p className="text-[11px] text-gray-600">{runMsg}</p>}
 
-      {alerts.length > 0 && (
+      {(alerts.length > 0 || noLeadBanner.length > 0) && (
         <div className="rounded-xl p-3 text-xs flex items-start gap-2 border" style={{ color: ERROR, borderColor: ERROR }}>
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span>Complaint rate alert on: {alerts.join(', ')}.</span>
+          <div className="space-y-0.5">
+            {alerts.length > 0 && <p>Complaint rate alert on: {alerts.join(', ')}.</p>}
+            {noLeadBanner.map((f) => <p key={f.campaign_name ?? ''}>{f.campaign_name ?? '(no campaign name)'}: landing page views but no leads recorded since {day(f.since)}. Check the pixel&apos;s Lead event.</p>)}
+          </div>
         </div>
       )}
       {err && <p className="text-xs" style={{ color: ERROR }}>{err}</p>}
@@ -262,7 +272,7 @@ export default function AdsDashboardPage() {
                       <td className={`${TD} text-left`}>{a.ad_name ?? a.ad_id}</td>
                       <td className={`${TD} text-left`}>{a.row}</td>
                       <td className={`${TD} text-left`}>{a.adset_name ?? DASH}</td>
-                      <td className={`${TD} text-left`}>{a.campaign_name ?? DASH}</td>
+                      <td className={`${TD} text-left`}>{a.campaign_name ?? DASH}<NoLeadMark flags={data.no_leads} campaign={a.campaign_name} /></td>
                       <td className={TD}>{usd(a.spend)}</td>
                       <td className={TD}>{int(a.impressions)}</td>
                       <td className={TD}><LinkCtr l={a} /></td>
@@ -288,12 +298,13 @@ export default function AdsDashboardPage() {
                 <thead><SpendHead first="Campaign" /></thead>
                 <tbody>
                   {data.baseline.map((b) => (
-                    <tr key={b.campaign_name} className="border-b border-gray-50"><td className={`${TD} text-left`}>{b.campaign_name}</td><SpendCells l={b} /></tr>
+                    <tr key={b.campaign_name} className="border-b border-gray-50"><td className={`${TD} text-left`}>{b.campaign_name}<NoLeadMark flags={data.no_leads} campaign={b.campaign_name === '(no campaign name)' ? null : b.campaign_name} /></td><SpendCells l={b} /></tr>
                   ))}
                   <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total (not in the hook total)</td><SpendCells l={data.baselineTotal} /></tr>
                 </tbody>
               </table>
             )}
+            <p className="text-[10px] text-gray-400 mt-2">No leads recorded since: a campaign whose last {NOLEAD_DAYS} days with spend hold {NOLEAD_VIEWS} or more landing page views and no Meta-reported lead, read over the last 90 days. The date is the day after its last day with a lead, or its first day with spend if it never had one. The banner names only those that spent in the last {NOLEAD_RECENT_DAYS} days.</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">

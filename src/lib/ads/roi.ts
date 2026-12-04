@@ -389,6 +389,70 @@ export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], lists
   }).sort((x, y) => y.spend - x.spend)
 }
 
+// ── no leads recorded (hub-analytics inbox 007, fix 4) ─────────────────────────────────────────────────────────────
+// Ruled: flag "a campaign [with] 50 or more landing page views and zero Meta-reported leads over its last 3 days with
+// spend". Landing page views are the landing_page_view action in the row's raw insights (raw->actions); a row
+// without that action counts 0. Only rows that count (countsCampaign) are read.
+
+export const NOLEAD_VIEWS = 50
+export const NOLEAD_DAYS = 3
+/** the banner shows a flagged campaign whose last day with spend is today or within this many days before it */
+export const NOLEAD_RECENT_DAYS = 7
+export const LANDING_PAGE_VIEW_ACTION = 'landing_page_view'
+
+/** landing_page_view from a raw actions list; 0 when the list or the action is missing. */
+export function landingPageViews(actions: unknown): number {
+  if (!Array.isArray(actions)) return 0
+  const a = actions.find((x) => x && typeof x === 'object' && (x as { action_type?: unknown }).action_type === LANDING_PAGE_VIEW_ACTION)
+  return a ? Math.max(0, n0((a as { value?: unknown }).value)) : 0
+}
+
+export interface NoLeadFlag {
+  campaign_name: string | null
+  /** the day after the campaign's last day with leads, or its first day with spend when it never had one */
+  since: string
+  last_spend_day: string
+  /** landing page views over the last 3 days with spend */
+  views: number
+  /** last day with spend is today or within NOLEAD_RECENT_DAYS before it: shown in the page banner */
+  banner: boolean
+}
+
+/**
+ * Per campaign: its last NOLEAD_DAYS dates with spend above 0. Flagged when those days together hold NOLEAD_VIEWS or
+ * more landing page views and 0 Meta-reported leads. Fewer than NOLEAD_DAYS days with spend is never flagged.
+ */
+export function noLeadFlags(rows: readonly (DatedSpend & { actions?: unknown })[], lists: CampaignLists, today: string): NoLeadFlag[] {
+  const byCampaign = new Map<string, { name: string | null; days: Map<string, { spend: number; leads: number; views: number }> }>()
+  for (const r of rows) {
+    if (!countsCampaign(r.campaign_name, lists)) continue
+    const k = r.campaign_name ?? ''
+    let c = byCampaign.get(k)
+    if (!c) { c = { name: r.campaign_name ?? null, days: new Map() }; byCampaign.set(k, c) }
+    const d = c.days.get(r.date) ?? { spend: 0, leads: 0, views: 0 }
+    d.spend += n0(r.spend); d.leads += n0(r.leads_reported); d.views += landingPageViews(r.actions)
+    c.days.set(r.date, d)
+  }
+  const recentFrom = new Date(Date.parse(`${today}T00:00:00Z`) - NOLEAD_RECENT_DAYS * DAY_MS).toISOString().slice(0, 10)
+  const out: NoLeadFlag[] = []
+  byCampaign.forEach((c) => {
+    const all = Array.from(c.days.entries()).sort((a, b) => (a[0] < b[0] ? 1 : -1))
+    const spent = all.filter(([, d]) => d.spend > 0)
+    if (spent.length < NOLEAD_DAYS) return
+    const last = spent.slice(0, NOLEAD_DAYS)
+    const views = last.reduce((t, [, d]) => t + d.views, 0)
+    const leads = last.reduce((t, [, d]) => t + d.leads, 0)
+    if (!(views >= NOLEAD_VIEWS && leads === 0)) return
+    const lastLead = all.find(([, d]) => d.leads > 0)?.[0]
+    const since = lastLead
+      ? new Date(Date.parse(`${lastLead}T00:00:00Z`) + DAY_MS).toISOString().slice(0, 10)
+      : spent[spent.length - 1][0]
+    const lastSpend = spent[0][0]
+    out.push({ campaign_name: c.name, since, last_spend_day: lastSpend, views, banner: lastSpend >= recentFrom })
+  })
+  return out.sort((a, b) => (a.last_spend_day < b.last_spend_day ? 1 : -1))
+}
+
 // ── CSV (built in the browser, the way src/app/(dashboard)/ehr/accounting/page.tsx does) ──────────────────────────
 
 /** One cell: quoted, with quotes doubled, when it holds a comma, a quote or a line break. null is empty. */

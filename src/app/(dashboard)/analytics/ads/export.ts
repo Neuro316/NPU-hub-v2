@@ -2,7 +2,7 @@
 // of the export"). Built in the browser from the data already on the page; escaping is csvCell/toCsv in roi.ts.
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
 // include and exclude lists, the spend the exclude list left out of the range), then the column header, then the rows.
-import { toCsv, type AdLine } from '@/lib/ads/roi'
+import { toCsv, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
 import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
 
@@ -16,6 +16,7 @@ export interface ExportData {
   range: number; since: string; until: string
   settings: { campaign_name_include: string[]; campaign_name_exclude: string[] }
   left_out: { amount: number; campaigns: number }
+  no_leads: NoLeadFlag[]
   status: { lastImportedAt: string | null }
   hooks: (SpendLine & { row: string })[]; totals: SpendLine
   ads: AdLine[]
@@ -81,8 +82,9 @@ export function byAdCsv(d: ExportData, at = new Date()): { name: string; csv: st
   const now = nyNow(at)
   const lines: Cell[][] = [
     ...meta(d, now.stamp),
-    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness'],
-    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live, a.marks.join('; ')]),
+    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness', 'No leads recorded since'],
+    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live, a.marks.join('; '),
+      d.no_leads.find((f) => (f.campaign_name ?? '') === (a.campaign_name ?? ''))?.since ?? null]),
   ]
   return { name: `ads-by-ad-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }
