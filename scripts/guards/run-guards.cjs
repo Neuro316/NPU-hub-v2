@@ -17,6 +17,8 @@
 //   G6 platform-migrations.txt missing a migration the sibling checkout has (stale snapshot)
 //   G7 Hub code writing contacts.pipeline_id / contacts.pipeline_stage. Pipeline membership and stage live in
 //      contact_pipeline_positions only (hub_229); the legacy columns are read-only for the Hub.
+//   G8 a Hub migration numbered after hub_256 that creates, replaces or drops hub_contact_facts or one of the
+//      consent helpers its set-based body restates, without hub_contact_facts_drift( in the same file (LOCKED.md).
 //
 // Code that predates this build is listed in scripts/guards/baseline.json by name, so
 // the guards fail on NEW violations. The baseline is a list of known findings, reported
@@ -175,7 +177,29 @@ function g7(tree) {
   return Array.from(out).sort()
 }
 
-const GUARDS = { G1: g1, G2: g2, G3: g3, G4: g4, G5: g5, G6: g6, G7: g7 }
+// ── G8 ───────────────────────────────────────────────────────────────────────
+// hub_256 made hub_contact_facts a set-based restatement of the per-contact consent helpers. A later change to any of
+// them, or to hub_contact_facts itself, must run hub_contact_facts_drift for every org in its read-back (LOCKED.md).
+// Statements are read with -- comments removed (rollback steps are often kept as comments); the drift call may sit
+// anywhere in the file, comments included, because the read-back is written as comments.
+const G8_FUNCS = ['hub_contact_facts', 'hub_current_client_reasons', 'hub_email_marketing_allowed', 'hub_texting_allowed',
+  'hub_contact_has_real_dnc', 'hub_contact_is_blocked_test_record', 'consent_state', 'hub_resolve_contact', 'hub_contact_family']
+const G8_DEF = new RegExp(`\\b(?:create\\s+(?:or\\s+replace\\s+)?function|drop\\s+function(?:\\s+if\\s+exists)?)\\s+(?:"?public"?\\s*\\.\\s*)?"?(${G8_FUNCS.join('|')})"?\\s*\\(`, 'gi')
+function g8(tree) {
+  const out = new Set()
+  for (const [f, src] of Object.entries(tree)) {
+    const m = /^supabase\/migrations\/(?:hub_)?(\d{3})_[^/]*\.sql$/.exec(f)
+    if (!m || Number(m[1]) <= 256) continue
+    if (src.includes('hub_contact_facts_drift(')) continue
+    const code = src.replace(/--[^\n]*/g, '')
+    G8_DEF.lastIndex = 0
+    let d
+    while ((d = G8_DEF.exec(code))) if (TAMPER !== 'G8') out.add(`${f}: changes public.${d[1].toLowerCase()} without hub_contact_facts_drift( in the file`)
+  }
+  return Array.from(out).sort()
+}
+
+const GUARDS = { G1: g1, G2: g2, G3: g3, G4: g4, G5: g5, G6: g6, G7: g7, G8: g8 }
 
 // ── self-test: one planted defect per guard, and a clean tree ────────────────
 const CLEAN = {
@@ -208,6 +232,13 @@ const PLANTED = {
   G7: [{ 'src/lib/legacy.ts': "await db.from('contacts').update({ pipeline_stage: 'Won', updated_at: now }).eq('id', id)\nupdates.pipeline_id = key",
          'src/lib/routes.ts': "await db.from('nr_booking_pipeline_routes').insert({ pipeline_id: key, stage_name: s })" },
        ['src/lib/legacy.ts: writes contacts.pipeline_id', 'src/lib/legacy.ts: writes contacts.pipeline_stage']],
+  // a later migration replacing a helper with no drift read-back is the finding; hub_256 itself, a later file that
+  // carries the drift call, and a helper named only in a comment must stay silent
+  G8: [{ 'supabase/migrations/hub_257_a.sql': 'create or replace function public.hub_texting_allowed(p_contact uuid) returns jsonb',
+         'supabase/migrations/hub_256_b.sql': 'create or replace function public.hub_contact_facts(p_org uuid)',
+         'supabase/migrations/hub_258_c.sql': 'drop function public.consent_state(uuid, text, text);\n-- select count(*) from public.hub_contact_facts_drift(org);',
+         'supabase/migrations/hub_259_d.sql': '-- rollback: drop function public.hub_contact_family(uuid);\ncreate table public.z (id int);' },
+       ['supabase/migrations/hub_257_a.sql: changes public.hub_texting_allowed without hub_contact_facts_drift( in the file']],
 }
 let selfFail = 0
 for (const [g, fn] of Object.entries(GUARDS)) {

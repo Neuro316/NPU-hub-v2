@@ -12,10 +12,11 @@ import { renderStep } from '@/lib/marketing/render'
 import { senderProblem } from '@/lib/marketing/policy'
 import { mintUnsubscribeToken } from '@/lib/marketing/tokens'
 import { PLACEHOLDER, emailIdempotencyKey } from '@/lib/marketing/engine'
+import { BOOKING_TOKEN, applyLinks } from '@/lib/marketing/links'
 import {
-  audienceFor, broadcastDedupeKey, complaintPause, countersFrom, dryRunCounts, phaseOf, releaseProblem, releaseSize, summarize,
+  BOOKING_TAG_ANY, audienceFor, broadcastDedupeKey, complaintPause, countersFrom, dryRunCounts, phaseOf, releaseProblem, releaseSize, summarize,
 } from './rules'
-import { CHUNK_SIZE, type Broadcast, type BroadcastStore, type Gate, type Phase, type SendRow, type StepCopy } from './types'
+import { CHUNK_SIZE, TIME_BUDGET_MS, type Broadcast, type BroadcastStore, type Gate, type Phase, type SendRow, type StepCopy } from './types'
 
 export interface RunDeps {
   store: BroadcastStore
@@ -63,6 +64,17 @@ export async function startDryRun(deps: RunDeps, b: Broadcast): Promise<Outcome>
   return { ok: true, run, released }
 }
 
+// ─── links ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Resolved once per chunk: {{discovery_booking_url}} from the org setting, as engine.ts resolves it. */
+interface LinkSet { links: Record<string, string>; problem: string | null }
+
+async function resolveLinks(deps: RunDeps, b: Broadcast, step: StepCopy): Promise<LinkSet> {
+  if (!new RegExp(BOOKING_TAG_ANY.source).test(`${step.subject ?? ''}\n${step.body ?? ''}`)) return { links: {}, problem: null }
+  const url = await deps.store.bookingUrl(b.org_id)
+  return url ? { links: { [BOOKING_TOKEN]: url }, problem: null } : { links: {}, problem: 'booking_url_unset' }
+}
+
 // ─── one message ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 interface SendOneResult {
@@ -79,7 +91,7 @@ interface SendOneResult {
  * Gate, claim, render, provider: the order engine.ts runOne uses. `forceDry` records an allowed message as a dry
  * run whatever mode the gate chose. `onClaimed` stamps the caller's row before anything else happens.
  */
-async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, contactId: string, dedupeKey: string, forceDry: boolean,
+async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, links: LinkSet, contactId: string, dedupeKey: string, forceDry: boolean,
   onClaimed: (sendId: string, status: SendRow['status']) => Promise<boolean>): Promise<SendOneResult> {
   const { store } = deps
   const now = deps.now()
@@ -116,10 +128,17 @@ async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, contactId: s
     const [contact, orgName] = await Promise.all([store.contact(who), store.orgName(b.org_id)])
     const token = mintUnsubscribeToken(sid)
     const unsubscribeUrl = token ? `${deps.appUrl.replace(/\/+$/, '')}/api/email/unsubscribe?t=${token}` : null
-    const r = renderStep({ channel: 'email', kind: 'marketing', subject: step.subject, body: step.body || '',
+    const r = renderStep({ channel: 'email', kind: 'marketing', subject: applyLinks(step.subject ?? '', links.links) || null, body: applyLinks(step.body || '', links.links),
       contact: { first_name: contact?.first_name ?? '', last_name: contact?.last_name ?? '', email: contact?.email ?? '', phone: contact?.phone ?? '' } as any,
       orgName, unsubscribeUrl, assetUrl: null })
     await store.storeRendered(sid, r.subject || null, r.html)
+    // a booking link that did not resolve, or a booking tag left unfilled, is never sent with a blank link, live or
+    // dry run (the way engine.ts records an unresolved link)
+    const linkProblem = links.problem ?? (new RegExp(BOOKING_TAG_ANY.source).test(`${r.subject}\n${r.text}`) ? 'booking_tag_unfilled' : null)
+    if (linkProblem) {
+      await store.markSend(sid, { status: 'skipped', skip_reason: linkProblem })
+      return { outcome: `skipped_${linkProblem}`, status: 'skipped', sendId: sid, ours: true, gate: g }
+    }
     if (PLACEHOLDER.test(`${r.subject}\n${r.text}`)) {
       await store.markSend(sid, { status: 'skipped', skip_reason: 'unfilled_placeholder' })
       return { outcome: 'skipped_unfilled_placeholder', status: 'skipped', sendId: sid, ours: true, gate: g }
@@ -153,26 +172,45 @@ async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, contactId: s
 
 // ─── chunks ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Works at most CHUNK_SIZE due rows of one broadcast, then refreshes counters, checks complaints and finishing. */
-export async function processChunk(deps: RunDeps, broadcastId: string): Promise<Outcome> {
+export interface ChunkOptions {
+  /** epoch ms the time budget counts from; one tick shares it across broadcasts. Default: this call's start. */
+  startedAt?: number
+  /** the cron tick passes 'send': it never works a dry run, and with that a broadcast nobody has started */
+  requirePhase?: Phase
+}
+
+const budgetLeft = (deps: RunDeps, startedAt: number) => deps.now().getTime() - startedAt < TIME_BUDGET_MS
+
+/**
+ * Works at most CHUNK_SIZE due rows of one broadcast, then refreshes counters, checks complaints and finishing.
+ * Stops starting new rows once TIME_BUDGET_MS has passed (budget_stopped); rows it did not reach stay released and
+ * unclaimed, so the next call takes them, and none is worked twice.
+ */
+export async function processChunk(deps: RunDeps, broadcastId: string, opts: ChunkOptions = {}): Promise<Outcome> {
   const { store } = deps
+  const startedAt = opts.startedAt ?? deps.now().getTime()
   const b = await store.getBroadcast(broadcastId)
   if (!b) return { ok: false, problem: 'not_found' }
   const phase = phaseOf(b.status)
   if (!phase) return { ok: false, problem: `not_running_${b.status}` }
+  if (opts.requirePhase && phase !== opts.requirePhase) return { ok: false, problem: `not_running_${b.status}` }
   if (b.status === 'paused') return { ok: false, problem: 'paused', remaining: summarize(await store.tally(b.id), phase).openReleased }
   if (!b.campaign_id) return { ok: false, problem: 'no_backing_campaign' }
   const step = await store.getStep(b)
   if (!step) return { ok: false, problem: 'no_backing_step' }
   const run = b.dry_run_result?.run ?? 0
+  const links = await resolveLinks(deps, b, step)
 
   const rows = await store.dueRows(b.id, phase, deps.now(), CHUNK_SIZE)
   const outcomes: Record<string, number> = {}
+  let worked = 0, budgetStopped = false
   for (const row of rows) {
+    if (!budgetLeft(deps, startedAt)) { budgetStopped = true; break }
+    worked++
     if (row.message_send_id) continue
     const key = broadcastDedupeKey(b.id, phase, run, row.contact_id)
     try {
-      const r = await sendOne(deps, b, step, row.contact_id, key, phase === 'dry',
+      const r = await sendOne(deps, b, step, links, row.contact_id, key, phase === 'dry',
         (sendId, status) => store.updateRow(row.id, { message_send_id: sendId, status, retry_at: null }, true))
       if (r.status === 'denied' || r.status === 'deferred') {
         await store.updateRow(row.id, { status: r.status, retry_at: r.status === 'deferred' ? r.retryAt ?? null : null }, true)
@@ -188,7 +226,7 @@ export async function processChunk(deps: RunDeps, broadcastId: string): Promise<
   }
 
   const after = await afterChunk(deps, b.id, phase)
-  return { ok: true, processed: rows.length, outcomes, ...after }
+  return { ok: true, processed: worked, outcomes, ...(budgetStopped ? { budget_stopped: true } : {}), ...after }
 }
 
 /** Counters, the complaint pause, and the end of a dry run or of sending. */
@@ -292,13 +330,22 @@ export async function testSend(deps: RunDeps, b: Broadcast, contactId: string): 
   const step = await deps.store.getStep(b)
   if (!step) return { ok: false, problem: 'no_backing_step' }
   const key = `broadcast:${b.id}:test:${deps.now().getTime()}:contact:${contactId}`
-  const r = await sendOne(deps, b, step, contactId, key, false, async () => true)
+  const r = await sendOne(deps, b, step, await resolveLinks(deps, b, step), contactId, key, false, async () => true)
   return { ok: true, outcome: r.outcome, status: r.status, send_id: r.sendId, mode: r.gate?.mode ?? null }
 }
 
-/** For a cron route, once one is ruled: one chunk of every broadcast that is sending. Not wired to any cron. */
+/**
+ * The cron tick (src/app/api/cron/broadcasts): one chunk of every broadcast that is sending, within one shared time
+ * budget. It never releases a batch and never starts a broadcast: it only works rows a staff member already released,
+ * and deferred rows whose retry time has come. A paused broadcast, a dry run and a draft are not touched. The
+ * complaint check runs after each chunk, as it does for the staff route.
+ */
 export async function processAllSending(deps: RunDeps): Promise<Record<string, Outcome>> {
   const out: Record<string, Outcome> = {}
-  for (const id of await deps.store.listBroadcastIds('sending')) out[id] = await processChunk(deps, id)
+  const startedAt = deps.now().getTime()
+  for (const id of await deps.store.listBroadcastIds('sending')) {
+    if (!budgetLeft(deps, startedAt)) { out[id] = { ok: false, problem: 'time_budget' }; continue }
+    out[id] = await processChunk(deps, id, { startedAt, requirePhase: 'send' })
+  }
   return out
 }

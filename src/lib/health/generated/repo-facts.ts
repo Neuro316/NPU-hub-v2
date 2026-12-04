@@ -74,6 +74,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_253_cyy_broadcasts',
     'hub_254_ads_spend',
     'hub_255_ads_ingest',
+    'hub_256_contact_facts_perf',
     'shipit_projects'
   ],
   guards: [
@@ -115,6 +116,12 @@ export const REPO_FACTS: RepoFacts = {
     },
     {
       id: 'G7',
+      ok: true,
+      new: 0,
+      known: 0
+    },
+    {
+      id: 'G8',
       ok: true,
       new: 0,
       known: 0
@@ -161,6 +168,7 @@ export const REPO_FACTS: RepoFacts = {
     '252',
     '253',
     '254',
-    '255'
+    '255',
+    '256'
   ]
 }
