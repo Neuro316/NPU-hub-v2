@@ -390,12 +390,15 @@ const amount = (v: number | string | null | undefined): number | null => {
 /**
  * A person's revenue from their in-window enrolled rows. When any of them is a derived payment row (external_id
  * payment:<id>), only those count, so one purchase written by both the University route and the derivation counts
- * once; otherwise the other rows count. Several rows add up. null when no counted row has an amount.
+ * once; otherwise the other rows count. Several rows add up; one external_id counts once. null when no counted row has an amount.
  */
 export function personRevenue(enrolled: readonly Pick<ScoreEvent, 'external_id' | 'value'>[]): number | null {
   const derived = enrolled.filter((e) => String(e.external_id ?? '').startsWith(PAYMENT_PREFIX))
   const use = derived.length ? derived : enrolled
-  const vals = use.map((e) => amount(e.value)).filter((v): v is number => v !== null)
+  // one external_id counts once, even when it sits on two cards of the person
+  const seen = new Set<string>()
+  const once = use.filter((e) => { const k = String(e.external_id ?? ''); if (!k) return true; if (seen.has(k)) return false; seen.add(k); return true })
+  const vals = once.map((e) => amount(e.value)).filter((v): v is number => v !== null)
   return vals.length ? vals.reduce((a, b) => a + b, 0) : null
 }
 

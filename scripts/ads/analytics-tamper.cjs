@@ -57,7 +57,7 @@
 //   S_PRESTATE   before start_at with registrants the state is registered (also when an attended row exists); no
 //                person is waiting
 //   S_REVDUP     one purchase written as payment:<id> and as the University's id counts once (3297, not 6594); two
-//                payment: rows add up; with no payment: row the other rows add up
+//                payment: rows add up; with no payment: row the other rows add up; one payment: id counts once
 //   S_WINNER     a giveaway_winner:phase1 person with no amount is not a buyer and not in close rate (1 buyer over 2
 //                held is 0.5); Giveaway delivery is 550 and the winner is counted as left out
 //   S_STAYED     stayed to end counts only attended rows whose metadata has stayed_to_end true
@@ -500,6 +500,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['one buyer', twice.buyers, 1],
       ['two payment: rows add up', two.margin.revenue, 3297],
       ['no payment: row, the others add up', plain.margin.revenue, 1500],
+      ['one payment: id on two cards counts once', roi.personRevenue([{ external_id: 'payment:p9', value: 3297 }, { external_id: 'payment:p9', value: 3297 }]), 3297],
     ])
   }
 
