@@ -34,7 +34,8 @@
 --   hub_contacts_entry_events (hub_212; statement level) would raise tag:email-dec9-hX only if an active route
 --     listened for it (none does; asserted below) and exits at once under the flag.
 -- hub_contacts_legacy_pipeline_write (hub_229) fires only on pipeline_id or pipeline_stage. trg_pipeline_timeline was
--- dropped by hub_229 and wrote only on a stage change. trg_contact_identity is BEFORE INSERT.
+-- dropped by hub_229 (absent on both) and wrote only on a stage change. trg_contact_identity is BEFORE INSERT.
+-- trg_outreach_score (BEFORE, UPDATE OF the four outreach score columns) sets outreach_total_score only and does not fire on a tags-only update.
 -- SIDE EFFECT, stated: trg_updated_at bumps contacts.updated_at on every tagged row, so those contacts sort first in
 -- the CRM contacts list (default sort updated_at) until others are edited. Nothing in src reads updated_at as a sync
 -- watermark for contacts.
@@ -78,7 +79,7 @@ begin
     from pg_trigger t
    where t.tgrelid = 'public.contacts'::regclass and not t.tgisinternal and t.tgenabled <> 'D' and (t.tgtype & 16) <> 0
      and t.tgname not in ('trg_contact_tag_change', 'hub_contacts_entry_events', 'hub_contacts_legacy_pipeline_write',
-                          'trg_updated_at', 'trg_pipeline_timeline');
+                          'trg_updated_at', 'trg_pipeline_timeline', 'trg_outreach_score');
   if v_bad is not null then raise exception 'cyy_dec9_hook_split: contacts has an UPDATE trigger this file has not read: %', v_bad; end if;
 
   -- no campaign route listens for these tags
