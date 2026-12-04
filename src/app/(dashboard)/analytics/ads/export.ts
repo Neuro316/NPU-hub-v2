@@ -1,0 +1,82 @@
+// The two CSV exports on the Ads page, for the Friday report ("the numbers quoted from the dashboard and the file name
+// of the export"). Built in the browser from the data already on the page; escaping is csvCell/toCsv in roi.ts.
+// Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
+// include list), then the column header, then the rows.
+import { toCsv, type AdLine } from '@/lib/ads/roi'
+import type { ScorecardEntry } from './scorecard'
+
+interface SpendLine {
+  spend: number; impressions: number; link_ctr: number | null; hold_rate: number | null; frequency: number | null
+  leads_reported: number; cost_per_lead: number | null
+}
+export interface ExportData {
+  range: number; since: string; until: string
+  settings: { campaign_name_include: string[] }
+  status: { lastImportedAt: string | null }
+  hooks: (SpendLine & { row: string })[]; totals: SpendLine
+  ads: AdLine[]
+  scorecard: ScorecardEntry[]
+}
+type Cell = string | number | null
+
+const money = (v: number | null | undefined): Cell => (v == null ? null : Math.round(v * 100) / 100)
+const pct = (v: number | null | undefined): Cell => (v == null ? null : Math.round(v * 10000) / 100)
+const dec = (v: number | null | undefined): Cell => (v == null ? null : Math.round(v * 100) / 100)
+
+/** Now in New York: the stamp for the metadata line and the YYYYMMDD-HHmm for the file name. */
+export function nyNow(at = new Date()): { stamp: string; file: string } {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(at).map((x) => [x.type, x.value]))
+  return { stamp: `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} New York`, file: `${p.year}${p.month}${p.day}-${p.hour}${p.minute}` }
+}
+
+function meta(d: ExportData, stamp: string): Cell[][] {
+  return [
+    ['Range', `${d.range} days`, 'First date', d.since, 'Last date', d.until, 'Exported', stamp],
+    ['Newest import', d.status.lastImportedAt ?? 'none', 'Include list', d.settings.campaign_name_include.join(' | ') || 'every campaign (empty list)'],
+  ]
+}
+
+const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
+const spendCells = (l: SpendLine | null): Cell[] => (l
+  ? [money(l.spend), l.impressions, pct(l.link_ctr), pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
+  : [null, null, null, null, null, null, null])
+
+/** Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar). */
+export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
+  const now = nyNow(at)
+  const w = d.scorecard[0]
+  const ready = w && w.state === 'ready' ? w : null
+  const scoreOf = (hook: string | null) => {
+    if (!ready) return [null, null, null, null]
+    const c = hook === null ? ready.row : ready.hooks.find((h) => h.hook === hook)
+    if (!c) return [null, null, null, null]
+    return [c.registrants, pct(c.show_rate), pct(c.registrants ? c.booked / c.registrants : null), money(c.cost_per_booked_call)]
+  }
+  const lines: Cell[][] = [
+    ...meta(d, now.stamp),
+    ['Hook', ...SPEND_HEAD, `Registrants (${w?.label ?? 'webinar'}, whole webinar)`, 'Attend rate (%)', 'Booked rate (%)', 'Cost per booked call ($)'],
+    ...d.hooks.map((h) => [h.row, ...spendCells(h), ...scoreOf(h.row)]),
+    ['organic', ...spendCells(null), ...scoreOf('organic')],
+    ['Total', ...spendCells(d.totals), ...scoreOf(null)],
+  ]
+  return { name: `ads-by-hook-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
+}
+
+/** Export by ad: the By ad table as shown, with the readiness marks. */
+export function byAdCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
+  const now = nyNow(at)
+  const lines: Cell[][] = [
+    ...meta(d, now.stamp),
+    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness'],
+    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live ? 'live' : 'not live', a.marks.join('; ')]),
+  ]
+  return { name: `ads-by-ad-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
+}
+
+/** Download, as src/app/(dashboard)/ehr/accounting/page.tsx does: Blob, a link, revoke the URL. */
+export function download(name: string, csv: string) {
+  const b = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+  const u = URL.createObjectURL(b)
+  const a = document.createElement('a'); a.href = u; a.download = name; a.click(); URL.revokeObjectURL(u)
+}

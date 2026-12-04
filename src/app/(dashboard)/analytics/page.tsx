@@ -480,6 +480,7 @@ export default function GrowthDashboardPage() {
           </p>
         </div>
         <div className="flex items-center gap-1.5 flex-wrap">
+          <Link href="/analytics/ads" className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50">Ads dashboard</Link>
           {([['week', 'This week'], ['month', 'This month'], ['last30', 'Last 30'], ['last90', 'Last 90'], ['custom', 'Custom']] as [Preset, string][]).map(([p, l]) => (
             <button key={p} onClick={() => setPreset(p)} className={`px-2.5 py-1 text-[11px] rounded-lg border ${preset === p ? 'bg-np-blue text-white border-np-blue' : 'border-gray-200 text-gray-600 hover:bg-gray-50'}`}>{l}</button>
           ))}

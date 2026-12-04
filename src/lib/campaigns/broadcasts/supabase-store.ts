@@ -6,6 +6,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { getFlags } from '@/lib/marketing/flags'
 import { getSendPolicy } from '@/lib/marketing/policy'
+import { discoveryBookingUrl } from '@/lib/marketing/checkout-link'
 import type {
   Broadcast, BroadcastStatus, BroadcastStore, ClaimArgs, Gate, LinkedSend, Phase, SendRow, StepCopy, TallyRow,
 } from './types'
@@ -40,6 +41,8 @@ export function supabaseBroadcastStore(db: SupabaseClient): BroadcastStore {
       if (error) throw fail('broadcast update', error)
       return (data?.length ?? 0) === 1
     },
+    // the same function and arguments src/lib/marketing/engine.ts uses for {{discovery_booking_url}}
+    async bookingUrl(orgId) { return discoveryBookingUrl(db, orgId) },
     async getStep(b): Promise<StepCopy | null> {
       const id = stepIdFromRef(b.body_ref)
       if (!id || !b.campaign_id) return null

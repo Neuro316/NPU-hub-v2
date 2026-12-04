@@ -34,6 +34,23 @@
 //                webinar 1 - Copy")
 //   S_HOOKSUM    the hook rows plus organic add up to the webinar row for every count (a person with no hook is in
 //                organic)
+//   Friday report (roi.ts readiness, frequencyAtLeast, csvCell):
+//   R_MARKS      1,000 impressions is an early read (999 is not); 19 leads with $150 is decision ready, 19 leads with
+//                $149.99 is not, 20 leads with $0 is; frequency 3 is not fatigue watch, 3.01 is
+//   R_FREQ       frequency (at least) is impressions over the SUM of daily reach (two days: 1200 / (300 + 100) = 3),
+//                also through the by ad table
+//   R_CSV        a cell with a comma, a quote or a line break round-trips through a CSV parser
+//   P_SPEED      a first call exactly 24 hours after sign-up is within 24 h; a person not yet called counts the
+//                minutes waited so far in the median
+//   M_MARGIN     one Phase 1 buyer plus one series buyer cost 550 plus 550 plus 850 to deliver (cohort costs divided
+//                by cohort size); a buyer with no amount adds no revenue, is costed as Phase 1 and is counted
+//   Conversions API (src/lib/ads/capi.ts, fake fetch, fake table):
+//   C_OFF        with capi_enabled false, or dataset_id empty, no row is read for sending and fetch is never called
+//   C_HASH       email is trimmed and lowercased before SHA-256; phone becomes digits with country code
+//   C_CLEAN      a contact carrying q2 tags, booking answers and a name yields a payload with only the hashed email
+//                and phone (and value and USD for Purchase)
+//   C_MARK       sent_to_meta_at is set only after Meta accepts the batch, and never with a test event code
+//   P_SPEEDWHO   persons tagged do_not_call or existing_client, or with no phone, are left out and counted as such
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -53,7 +70,17 @@
 //   closerate   close rate with no held call is 0                      {S_CLOSERATE}
 //   webspend    webinar spend keeps only the include test              {S_WEBSPEND}
 //   hooksum     a person with no hook is dropped, not put in organic   {S_HOOKSUM}
-// TAMPER=1 reddens the union (18).
+//   marks       decision ready needs leads AND spend                   {R_MARKS}
+//   freq        frequency divides by the largest daily reach           {R_FREQ}
+//   csv         cells are written unescaped                            {R_CSV}
+//   capioff     the capi_enabled check is gone                         {C_OFF}
+//   capihash    the email is hashed without trim and lowercase         {C_HASH}
+//   capiclean   the contact's own fields are copied into user_data     {C_CLEAN}
+//   capimark    rows are marked whatever Meta answers, test or not     {C_MARK}
+//   margin      the cohort cost is not divided by cohort size          {M_MARGIN}
+//   speed       the 24 hour boundary drops out                         {P_SPEED}
+//   speedwho    the do_not_call and existing_client exclusion is gone  {P_SPEEDWHO}
+// TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
 // compiled untampered with H.compile and this harness compiles its own two files into it, tampers applied, with
@@ -63,7 +90,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts'
+const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-6]$/', 'const H_TOKEN = /^h[0-6]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -84,19 +111,31 @@ const TAMPERS = {
   closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
   webspend: [[ROI, "    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!includeCampaign(r.campaign_name, include)) continue\n']],
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
+  marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
+  freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
+  capioff: [[CAPI, "  if (!ads.capi_enabled) return 'capi_enabled is off'\n", '']],
+  capihash: [[CAPI, "  const e = String(email ?? '').trim().toLowerCase()\n", "  const e = String(email ?? '')\n"]],
+  capiclean: [[CAPI, '  const user_data: Record<string, string[]> = {}\n', '  const user_data: Record<string, any> = { ...(contact as any) }\n']],
+  capimark: [[CAPI, '    if (ok && !test) {\n', '    if (true) {\n']],
+  margin: [[ROI, "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0\n", "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) : 0\n"]],
+  speed: [[ROI, '  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }\n', '  return { minutes, within: first !== null && first - start < H24_MS, called: first !== null }\n']],
+  speedwho: [[ROI, '    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone\n', '    const excluded = noPhone\n']],
+  csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
 }
 const RED_OF = {
   rowparse: ['A_HOOK'], w1first: ['A_W1'], baseline: ['A_BASELINE'], include: ['A_INCLUDE'], divzero: ['A_RATIO'],
   leadaction: ['A_LEADS'], upsertkey: ['A_UPSERT'], nygate: ['A_NYGATE'], complaint: ['A_COMPLAINT'], settings: ['A_SETTINGS'],
   tokenleak: ['A_SECRET'], window: ['S_WINDOW'], once: ['S_ONCE'], rowsource: ['S_ROWSOURCE'], qualified: ['S_QUALIFIED'],
   closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
+  marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'], margin: ['M_MARGIN'],
+  capioff: ['C_OFF'], capihash: ['C_HASH'], capiclean: ['C_CLEAN'], capimark: ['C_MARK'],
 }
 
 const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, SP]) {
+for (const rel of [ROI, SP, CAPI]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -112,6 +151,7 @@ for (const t of active) if (hits[t] < TAMPERS[t].length) { console.error(`dead a
 const load = H.install(out)
 const roi = load(ROI)
 const spend = load(SP)
+const capi = load(CAPI)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -265,6 +305,52 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     ['no access_token value', /access_token=(?!\[token\])/.test(text), false],
   ])
 
+  // ── Friday report: readiness marks, frequency, CSV ──
+  {
+    const { readiness, frequencyAtLeast, adTable } = roi
+    const mk = (impressions, leads_reported, spend, frequency = null) => readiness({ impressions, leads_reported, spend, frequency })
+    run('R_MARKS', [
+      ['1,000 impressions is an early read', mk(1000, 0, 0), ['Early read']],
+      ['999 is not', mk(999, 0, 0), []],
+      ['19 leads with $150 is decision ready', mk(0, 19, 150), ['Decision ready']],
+      ['19 leads with $149.99 is not', mk(0, 19, 149.99), []],
+      ['20 leads with $0 is', mk(0, 20, 0), ['Decision ready']],
+      ['frequency 3 is not fatigue', mk(0, 0, 0, 3), []],
+      ['frequency 3.01 is fatigue watch', mk(0, 0, 0, 3.01), ['Fatigue watch']],
+    ])
+    const day = (date, reach) => ({ date, ad_id: 'AD1', campaign_name: 'C', adset_name: 'S', ad_name: 'NP_Live_W1_video', spend: 10, impressions: 600, link_clicks: 0, leads_reported: 0, reach, video_3s_plays: null })
+    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], ['c'])
+    run('R_FREQ', [
+      ['two days, 1200 over 300 plus 100', frequencyAtLeast(1200, [300, 100]), 3],
+      ['by ad table', ads[0] && ads[0].frequency, 3],
+    ])
+    const { csvCell, toCsv } = roi
+    // a minimal RFC 4180 reader, to prove what was written reads back as it was
+    const parse = (text) => {
+      const out = [[]]; let cell = '', q = false
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]
+        if (q) { if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++ } else if (ch === '"') q = false; else cell += ch }
+        else if (ch === '"') q = true
+        else if (ch === ',') { out[out.length - 1].push(cell); cell = '' }
+        else if (ch === '\r' && text[i + 1] === '\n') { out[out.length - 1].push(cell); cell = ''; out.push([]); i++ }
+        else cell += ch
+      }
+      if (cell || out[out.length - 1].length) out[out.length - 1].push(cell)
+      if (!out[out.length - 1].length) out.pop()
+      return out
+    }
+    const name = 'NP_Live_H3_cold, "big" hook\nsecond line'
+    const back = parse(toCsv([['Ad name', 'Spend'], [name, 12.5], ['plain', null]]))
+    run('R_CSV', [
+      ['ad name round-trips', back[1] && back[1][0], name],
+      ['the row keeps two cells', back[1] && back[1].length, 2],
+      ['three lines', back.length, 3],
+      ['a plain cell is not quoted', csvCell('plain'), 'plain'],
+      ['null is empty', csvCell(null), ''],
+    ])
+  }
+
   // ── webinar scorecard: hand-written rows ──
   const { scorecard, inWindow, inWebinarRow, isQualified, closeRate, webinarSpend } = roi
   const NOSPEND = webinarSpend([], [], '2026-12-15')
@@ -354,6 +440,127 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['nine hook rows', card.hooks.length, 9],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
+    ])
+  }
+
+  // ── Conversions API ──
+  {
+    const crypto = require('crypto')
+    const hash = (x) => crypto.createHash('sha256').update(x, 'utf8').digest('hex')
+    const { sendConversions, buildEvent, normEmail, normPhone } = capi
+    const ADS = { ...roi.HUB_ADS_DEFAULTS, dataset_id: '123456789', capi_enabled: true }
+    const QNOW = new Date('2026-12-20T15:00:00Z')
+    const queue = [
+      { id: 'E1', contact_id: 'K1', event: 'booked', at: '2026-12-18T15:00:00Z', value: null },
+      { id: 'E2', contact_id: 'K1', event: 'enrolled', at: '2026-12-19T15:00:00Z', value: 3297 },
+    ]
+    const setup = (status, body) => {
+      const posts = [], updates = [], reads = []
+      const db = H.stubDb({}, {
+        table: (name, ops) => {
+          const up = ops.find((o) => o[0] === 'update')
+          if (up) { updates.push({ name, set: up[1][0], ids: (ops.find((o) => o[0] === 'in') || [])[1] }); return { error: null } }
+          reads.push(name)
+          if (name === 'ad_events') return { data: queue, error: null }
+          if (name === 'contacts') return { data: [{ id: 'K1', email: 'pat@example.com', phone: '8284215174' }], error: null }
+          return { data: [], error: null }
+        },
+      })
+      const fetchImpl = async (url, init) => { posts.push({ url, body: JSON.parse(init.body) }); return { status, json: async () => body } }
+      return { db, posts, updates, reads, fetchImpl, sleep: () => Promise.resolve() }
+    }
+
+    const off = setup(200, { events_received: 2 })
+    const r1 = await sendConversions(off.db, { ...ADS, capi_enabled: false }, { now: QNOW, fetchImpl: off.fetchImpl, sleep: off.sleep })
+    const r2 = await sendConversions(off.db, { ...ADS, dataset_id: '  ' }, { now: QNOW, fetchImpl: off.fetchImpl, sleep: off.sleep })
+    run('C_OFF', [
+      ['switch off: skipped', r1.detail.skipped, 'capi_enabled is off'],
+      ['no dataset: skipped', r2.detail.skipped, 'dataset_id is empty'],
+      ['fetch never called', off.posts.length, 0],
+      ['no table read', off.reads.length, 0],
+    ])
+
+    const ev = buildEvent({ id: 'E9', contact_id: 'K', event: 'booked', at: '2026-12-18T15:00:00Z' }, { id: 'K', email: '  Pat.Smith@Example.COM ', phone: '(828) 421-5174' })
+    run('C_HASH', [
+      ['email normalised', normEmail('  Pat.Smith@Example.COM '), 'pat.smith@example.com'],
+      ['email hash', ev.user_data && ev.user_data.em && ev.user_data.em[0], hash('pat.smith@example.com')],
+      ['phone normalised', normPhone('(828) 421-5174'), '18284215174'],
+      ['phone hash', ev.user_data && ev.user_data.ph && ev.user_data.ph[0], hash('18284215174')],
+    ])
+
+    const nosy = { id: 'K', email: 'pat@example.com', phone: '8284215174', first_name: 'Pat', tags: ['q2:ready-now', 'q1:better-sleep-and-energy'],
+      booking_answers: { goal: 'sleep better' }, q2: 'ready_now', qualifiers: { q2: 'Ready now' }, metadata: { note: 'x' } }
+    const buy = buildEvent({ id: 'E7', contact_id: 'K', event: 'enrolled', at: '2026-12-18T15:00:00Z', value: '5747' }, nosy)
+    const sch = buildEvent({ id: 'E8', contact_id: 'K', event: 'booked', at: '2026-12-18T15:00:00Z' }, nosy)
+    const text = JSON.stringify([buy, sch])
+    run('C_CLEAN', [
+      ['purchase keys', Object.keys(buy).sort(), ['action_source', 'custom_data', 'event_id', 'event_name', 'event_time', 'user_data']],
+      ['schedule keys', Object.keys(sch).sort(), ['action_source', 'event_id', 'event_name', 'event_time', 'user_data']],
+      ['user_data keys', Object.keys(buy.user_data).sort(), ['em', 'ph']],
+      ['custom_data', buy.custom_data, { value: 5747, currency: 'USD' }],
+      ['no q tag, answer, name or plain email', /ready|sleep|Pat|pat@|q2|q1|booking|metadata/.test(text), false],
+      ['event names', [buy.event_name, sch.event_name, buy.event_id], ['Purchase', 'Schedule', 'E7']],
+    ])
+
+    const refused = setup(400, { error: { message: 'Invalid parameter', type: 'OAuthException', code: 100 } })
+    const rr = await sendConversions(refused.db, ADS, { now: QNOW, fetchImpl: refused.fetchImpl, sleep: refused.sleep })
+    const tested = setup(200, { events_received: 2 })
+    const rt = await sendConversions(tested.db, { ...ADS, capi_test_event_code: 'TEST123' }, { now: QNOW, fetchImpl: tested.fetchImpl, sleep: tested.sleep })
+    const live = setup(200, { events_received: 2 })
+    await sendConversions(live.db, ADS, { now: QNOW, fetchImpl: live.fetchImpl, sleep: live.sleep })
+    run('C_MARK', [
+      ['refused batch: nothing marked', refused.updates.length, 0],
+      ['refused batch: code recorded', rr.detail.meta_error && rr.detail.meta_error.code, 100],
+      ['test code: sent with the code', tested.posts[0] && tested.posts[0].body.test_event_code, 'TEST123'],
+      ['test code: nothing marked', tested.updates.length, 0],
+      ['test result says test', rt.detail.test, true],
+      ['accepted: both rows marked', live.updates.length === 1 && JSON.stringify(live.updates[0].ids[1]), JSON.stringify(['E1', 'E2'])],
+      ['accepted: only sent_to_meta_at written', live.updates[0] && Object.keys(live.updates[0].set), ['sent_to_meta_at']],
+      ['token not in the URL', live.posts.every((p) => !p.url.includes('TESTTOKEN')), true],
+    ])
+  }
+
+  // ── margin ──
+  {
+    const { margin, HUB_ADS_DEFAULTS: D, webinarSpend: ws } = roi
+    const enr = (id, value) => ({ contact_id: id, event: 'enrolled', at: T0, value })
+    const cs = [person('m1'), person('m2'), person('m3')]
+    const spendW1 = { total: 1000, byHook: { ...ws([], [], '2026-12-15').byHook, W1: 1000 } }
+    const card = scorecard(cs, [attr('m1', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m2', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m3')],
+      [enr('m1', 3297), enr('m2', '5747'), enr('m3', null)], 30, spendW1, D)
+    const m = margin([3297, 5747], D, 1000)
+    run('M_MARGIN', [
+      ['Phase 1 plus series delivery', m.delivery, 1950],
+      ['kept', m.kept, 3297 + 5747 - 1950 - 1000],
+      ['row delivery, a null amount costed as Phase 1', card.row.margin.delivery, 2500],
+      ['row revenue', card.row.margin.revenue, 9044],
+      ['no amount counted', card.row.margin.no_amount, 1],
+      ['W1 hook kept', card.hooks.find((h) => h.hook === 'W1').margin.kept, 9044 - 1950 - 1000],
+      ['organic has no ad spend', card.hooks.find((h) => h.hook === 'organic').margin.ad_spend, null],
+    ])
+  }
+
+  // ── speed to first call ──
+  {
+    const { speedToFirstCall } = roi
+    const T = Date.parse(T0), at = (min) => new Date(T + min * 60_000).toISOString()
+    const ph = (id, n, extra = {}) => person(id, { phone: `+1 828 555 ${String(1000 + n)}`, ...extra })
+    const cs = [ph('sa', 1), ph('sb', 2), ph('sc', 3)]
+    const at3 = [attr('sa'), attr('sb'), attr('sc')]
+    const leads = [ev('sa', 'lead'), ev('sb', 'lead'), ev('sc', 'lead')]
+    const calls = [{ contact_id: 'sa', started_at: at(1440) }, { contact_id: 'sc', started_at: at(30) }, { contact_id: 'sc', started_at: at(-5) }]
+    const sp = speedToFirstCall(cs, at3, leads, calls, new Date(T + 600 * 60_000))
+    run('P_SPEED', [
+      ['exactly 24 hours counts as within: 2 of 3', sp.from_signup.within_24h, 2 / 3],
+      ['median includes the still-waiting person (1440, 600, 30)', sp.from_signup.median_minutes, 600],
+      ['called', sp.from_signup.called, 2],
+    ])
+
+    const who = [ph('w1', 11, { tags: ['do_not_call'] }), ph('w2', 12, { tags: ['existing_client'] }), person('w3'), ph('w4', 14)]
+    const sw = speedToFirstCall(who, who.map((c) => attr(c.id)), [], [], new Date(T + 60_000))
+    run('P_SPEEDWHO', [
+      ['persons timed', sw.persons, 1],
+      ['left out', sw.left_out, { total: 3, do_not_call: 1, existing_client: 1, no_phone: 1 }],
     ])
   }
 
