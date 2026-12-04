@@ -12,9 +12,14 @@ interface Cols {
   outside: { booked: number; held: number; buyers: number }
 }
 interface Spend { total: number; byHook: Record<string, number> }
+interface Clock { median_minutes: number | null; within_24h: number | null; called: number }
+export interface Speed {
+  persons: number; left_out: { total: number; do_not_call: number; existing_client: number; no_phone: number }
+  from_signup: Clock; from_arrival: Clock
+}
 export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null } & (
   | { state: 'unavailable'; reason: string }
-  | { state: 'waiting' | 'ready'; webinar_spend: Spend; row: Cols; hooks: (Cols & { hook: string })[] }
+  | { state: 'waiting' | 'ready'; webinar_spend: Spend; speed: Speed; row: Cols; hooks: (Cols & { hook: string })[] }
 )
 
 const DASH = '-'

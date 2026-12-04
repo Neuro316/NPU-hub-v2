@@ -40,6 +40,9 @@
 //   R_FREQ       frequency (at least) is impressions over the SUM of daily reach (two days: 1200 / (300 + 100) = 3),
 //                also through the by ad table
 //   R_CSV        a cell with a comma, a quote or a line break round-trips through a CSV parser
+//   P_SPEED      a first call exactly 24 hours after sign-up is within 24 h; a person not yet called counts the
+//                minutes waited so far in the median
+//   P_SPEEDWHO   persons tagged do_not_call or existing_client, or with no phone, are left out and counted as such
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -62,6 +65,8 @@
 //   marks       decision ready needs leads AND spend                   {R_MARKS}
 //   freq        frequency divides by the largest daily reach           {R_FREQ}
 //   csv         cells are written unescaped                            {R_CSV}
+//   speed       the 24 hour boundary drops out                         {P_SPEED}
+//   speedwho    the do_not_call and existing_client exclusion is gone  {P_SPEEDWHO}
 // TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
@@ -95,6 +100,8 @@ const TAMPERS = {
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
   marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
   freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
+  speed: [[ROI, '  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }\n', '  return { minutes, within: first !== null && first - start < H24_MS, called: first !== null }\n']],
+  speedwho: [[ROI, '    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone\n', '    const excluded = noPhone\n']],
   csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
 }
 const RED_OF = {
@@ -102,7 +109,7 @@ const RED_OF = {
   leadaction: ['A_LEADS'], upsertkey: ['A_UPSERT'], nygate: ['A_NYGATE'], complaint: ['A_COMPLAINT'], settings: ['A_SETTINGS'],
   tokenleak: ['A_SECRET'], window: ['S_WINDOW'], once: ['S_ONCE'], rowsource: ['S_ROWSOURCE'], qualified: ['S_QUALIFIED'],
   closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
-  marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'],
+  marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -413,6 +420,30 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['nine hook rows', card.hooks.length, 9],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
+    ])
+  }
+
+  // ── speed to first call ──
+  {
+    const { speedToFirstCall } = roi
+    const T = Date.parse(T0), at = (min) => new Date(T + min * 60_000).toISOString()
+    const ph = (id, n, extra = {}) => person(id, { phone: `+1 828 555 ${String(1000 + n)}`, ...extra })
+    const cs = [ph('sa', 1), ph('sb', 2), ph('sc', 3)]
+    const at3 = [attr('sa'), attr('sb'), attr('sc')]
+    const leads = [ev('sa', 'lead'), ev('sb', 'lead'), ev('sc', 'lead')]
+    const calls = [{ contact_id: 'sa', started_at: at(1440) }, { contact_id: 'sc', started_at: at(30) }, { contact_id: 'sc', started_at: at(-5) }]
+    const sp = speedToFirstCall(cs, at3, leads, calls, new Date(T + 600 * 60_000))
+    run('P_SPEED', [
+      ['exactly 24 hours counts as within: 2 of 3', sp.from_signup.within_24h, 2 / 3],
+      ['median includes the still-waiting person (1440, 600, 30)', sp.from_signup.median_minutes, 600],
+      ['called', sp.from_signup.called, 2],
+    ])
+
+    const who = [ph('w1', 11, { tags: ['do_not_call'] }), ph('w2', 12, { tags: ['existing_client'] }), person('w3'), ph('w4', 14)]
+    const sw = speedToFirstCall(who, who.map((c) => attr(c.id)), [], [], new Date(T + 60_000))
+    run('P_SPEEDWHO', [
+      ['persons timed', sw.persons, 1],
+      ['left out', sw.left_out, { total: 3, do_not_call: 1, existing_client: 1, no_phone: 1 }],
     ])
   }
 

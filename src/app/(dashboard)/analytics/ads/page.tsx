@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
-import { WebinarScorecard, type ScorecardEntry } from './scorecard'
+import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
 import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, type HubAds, type AdLine } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, download } from './export'
 
@@ -33,6 +33,29 @@ const pct = (v: number | null | undefined, d = 2) => (v == null ? DASH : `${(v *
 const freq = (v: number | null | undefined) => (v == null ? DASH : v.toFixed(2))
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : DASH)
 const day = (d: string | null) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : DASH)
+
+/** Minutes under 2 hours, hours under 2 days, days after that. */
+const duration = (m: number | null) => (m == null ? DASH : m < 120 ? `${Math.round(m)} min` : m < 2880 ? `${(m / 60).toFixed(1)} h` : `${(m / 1440).toFixed(1)} days`)
+
+function SpeedTile({ entry }: { entry: ScorecardEntry | undefined }) {
+  const ok = entry && entry.state !== 'unavailable'
+  const sp: Speed | null = ok ? entry.speed : null
+  const waiting = !entry || entry.state === 'waiting' || !sp || sp.persons + sp.left_out.total === 0
+  return (
+    <div className="bg-white border border-gray-100 rounded-xl p-4">
+      <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider">Speed to first call{entry ? `, ${entry.label}` : ''}</p>
+      {entry?.state === 'unavailable' ? <p className="text-xs mt-1" style={{ color: ERROR }}>Unavailable: {entry.reason}</p>
+        : waiting || !sp ? <p className="text-sm text-gray-400 italic mt-1">waiting on import</p> : (
+          <>
+            <p className="text-xl font-bold text-np-dark mt-1">{duration(sp.from_signup.median_minutes)} <span className="text-[11px] font-normal text-gray-500">median from sign-up</span></p>
+            <p className="text-[11px] text-np-dark">{pct(sp.from_signup.within_24h, 0)} called within 24 h</p>
+            <p className="text-[10px] text-gray-500 mt-1">From arrival in the Hub: {duration(sp.from_arrival.median_minutes)} median, {pct(sp.from_arrival.within_24h, 0)} called within 24 h</p>
+            <p className="text-[10px] text-gray-400 mt-1">{sp.persons} persons; a person not yet called counts the time waited so far. Left out: {sp.left_out.total} ({sp.left_out.do_not_call} do_not_call, {sp.left_out.existing_client} existing_client, {sp.left_out.no_phone} with no phone).</p>
+          </>
+        )}
+    </div>
+  )
+}
 
 function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
@@ -176,13 +199,13 @@ export default function AdsDashboardPage() {
         <>
           <WebinarScorecard entries={data.scorecard ?? []} windowDays={data.settings.attribution_window_days} />
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+            <SpeedTile entry={data.scorecard?.[0]} />
             <Tile label="Spend" value={usd(data.totals.spend)} sub={`Hook ads, ${day(data.since)} to ${day(data.until)}`} />
             <Tile label="Meta-reported leads" value={int(data.totals.leads_reported)} />
             <Tile label="Cost per lead (Meta-reported)" value={usd(data.totals.cost_per_lead)} />
             <Tile label="Link CTR" value={pct(data.totals.link_ctr)} />
           </div>
-          <p className="text-[11px] text-gray-500">Speed to first call comes next.</p>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
             <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">Spend by hook</p>

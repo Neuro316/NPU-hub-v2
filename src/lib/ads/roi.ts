@@ -326,6 +326,8 @@ export interface ScoreContact { id: string; email?: string | null; phone?: strin
 export interface ScoreAttribution {
   contact_id: string; source: string; first_touch_at: string
   ad_name?: string | null; adset_name?: string | null; utm_content?: string | null
+  /** when the row was written: the person's arrival in the Hub (speed to first call, second clock) */
+  created_at?: string | null
 }
 export interface ScoreEvent { contact_id: string; event: string; at: string }
 export interface DatedSpend extends SpendLike { date: string }
@@ -404,6 +406,28 @@ function cols(people: readonly Person[], spend: number | null): ScoreCols {
   }
 }
 
+const byContact = <T extends { contact_id: string }>(rows: readonly T[]): Map<string, T[]> => {
+  const m = new Map<string, T[]>()
+  for (const r of rows) { const l = m.get(r.contact_id); if (l) l.push(r); else m.set(r.contact_id, [r]) }
+  return m
+}
+
+/**
+ * The persons of a webinar row: contacts grouped with the same-person rule (groupPeople, on these rows only), kept
+ * when one of their cards has an attribution row from ROW_SOURCES. touches are those rows, earliest first touch first.
+ */
+export function rowPeople(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[]): { cards: ScoreContact[]; touches: ScoreAttribution[] }[] {
+  const attrOf = new Map(attribution.map((a) => [a.contact_id, a]))
+  const groups = groupPeople([...contacts])
+  const out: { cards: ScoreContact[]; touches: ScoreAttribution[] }[] = []
+  for (const g of groups) {
+    const touches = g.map((c) => attrOf.get(c.id)).filter((a): a is ScoreAttribution => !!a && inWebinarRow(a.source))
+      .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))
+    if (touches.length) out.push({ cards: g, touches })
+  }
+  return out
+}
+
 export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow | 'organic' })[] }
 
 /**
@@ -416,16 +440,9 @@ export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow
  */
 export function scorecard(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
   windowDays: number, spend: WebinarSpend): Scorecard {
-  const attrOf = new Map(attribution.map((a) => [a.contact_id, a]))
-  const evOf = new Map<string, ScoreEvent[]>()
-  for (const e of events) evOf.set(e.contact_id, [...(evOf.get(e.contact_id) ?? []), e])
-  const groups = groupPeople([...contacts])
-
+  const evOf = byContact(events)
   const people: Person[] = []
-  for (const g of groups) {
-    const touches = g.map((c) => attrOf.get(c.id)).filter((a): a is ScoreAttribution => !!a && inWebinarRow(a.source))
-      .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))
-    if (!touches.length) continue
+  for (const { cards: g, touches } of rowPeople(contacts, attribution)) {
     const first = touches[0]
     const evs = g.flatMap((c) => evOf.get(c.id) ?? [])
     const tags = g.flatMap((c) => c.tags ?? [])
@@ -444,4 +461,73 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
     row: cols(people, spend.total),
     hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook]) })),
   }
+}
+
+// ── speed to first call ───────────────────────────────────────────────────────────────────────────────────────────
+// Ruling, hub-analytics-chat-inbox 002: attempt within 24 hours for v1, labeled "called within 24 h". Two clocks,
+// because Dec 15 sign-ups sit in Klaviyo and reach the Hub by import days later.
+
+export const SPEED_EXCLUDE_TAGS: readonly string[] = ['do_not_call', 'existing_client']
+const H24_MS = 24 * 3_600_000
+const digits10 = (p: unknown) => { const d = String(p ?? '').replace(/\D/g, ''); return d.length >= 10 }
+
+export interface CallRow { contact_id: string; started_at: string }
+export interface SpeedClock {
+  /** median minutes to the first outbound call attempt; a person not yet called counts the minutes waited so far */
+  median_minutes: number | null
+  /** share of persons whose first attempt came within 24 hours of the clock start (the boundary counts) */
+  within_24h: number | null
+  called: number
+}
+export interface Speed {
+  persons: number
+  left_out: { total: number; do_not_call: number; existing_client: number; no_phone: number }
+  from_signup: SpeedClock
+  from_arrival: SpeedClock
+}
+
+export function median(xs: readonly number[]): number | null {
+  if (!xs.length) return null
+  const v = [...xs].sort((a, b) => a - b), m = Math.floor(v.length / 2)
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2
+}
+
+/** One clock: minutes from start to the first call at or after it (or to now when there is none), and whether within 24 h. */
+export function clockResult(start: number, callTimes: readonly number[], now: number): { minutes: number; within: boolean; called: boolean } {
+  const first = callTimes.filter((t) => t >= start).reduce<number | null>((m, t) => (m === null || t < m ? t : m), null)
+  const minutes = Math.max(0, Math.round(((first ?? now) - start) / 60_000))
+  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }
+}
+
+/** Speed to first call for a webinar row. Leaves out persons tagged do_not_call or existing_client, and anyone with no phone. */
+export function speedToFirstCall(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
+  calls: readonly CallRow[], now: Date): Speed {
+  const evOf = byContact(events), callOf = byContact(calls)
+  const left = { total: 0, do_not_call: 0, existing_client: 0, no_phone: 0 }
+  const signup: { minutes: number; within: boolean; called: boolean }[] = [], arrival: typeof signup = []
+  for (const { cards, touches } of rowPeople(contacts, attribution)) {
+    const tags = new Set(cards.flatMap((c) => c.tags ?? []).map((t) => String(t).trim().toLowerCase()))
+    const dnc = tags.has('do_not_call'), existing = tags.has('existing_client'), noPhone = !cards.some((c) => digits10(c.phone))
+    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone
+    if (excluded) {
+      left.total++
+      if (dnc) left.do_not_call++
+      if (existing) left.existing_client++
+      if (noPhone) left.no_phone++
+      continue
+    }
+    const leadTimes = cards.flatMap((c) => evOf.get(c.id) ?? []).filter((e) => e.event === 'lead').map((e) => Date.parse(e.at)).filter(Number.isFinite)
+    const signupAt = leadTimes.length ? Math.min(...leadTimes) : Date.parse(touches[0].first_touch_at)
+    const arrivals = touches.map((a) => Date.parse(String(a.created_at ?? ''))).filter(Number.isFinite)
+    const arrivalAt = arrivals.length ? Math.min(...arrivals) : signupAt
+    const times = cards.flatMap((c) => callOf.get(c.id) ?? []).map((c) => Date.parse(c.started_at)).filter(Number.isFinite)
+    signup.push(clockResult(signupAt, times, now.getTime()))
+    arrival.push(clockResult(arrivalAt, times, now.getTime()))
+  }
+  const clock = (xs: typeof signup): SpeedClock => ({
+    median_minutes: median(xs.map((x) => x.minutes)),
+    within_24h: xs.length ? xs.filter((x) => x.within).length / xs.length : null,
+    called: xs.filter((x) => x.called).length,
+  })
+  return { persons: signup.length, left_out: left, from_signup: clock(signup), from_arrival: clock(arrival) }
 }
