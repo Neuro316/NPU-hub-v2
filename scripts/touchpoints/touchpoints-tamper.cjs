@@ -68,6 +68,13 @@
 //                  (here the string "false") still posts
 //
 //   pauseignored      the pause setting is not read                      {S_TXT_PAUSED}
+//   S_TXT_MAIL_AFTER     hub-ops inbox 008: an email we sent the person one-to-one from a connected mailbox AFTER their
+//                        text answers it (to their alternate address, by the same-person rule): the row clears, not listed
+//   S_TXT_MAIL_BEFORE    an email we sent BEFORE their text does not answer it: still listed
+//   S_TXT_MAIL_BROADCAST an email to more than ONE_TO_ONE_MAX recipients (a broadcast) after their text does not: still listed
+//   mailnoreply       our mailbox emails are not read                    {S_TXT_MAIL_AFTER}
+//   mailanytime       any email we ever sent them counts                 {S_TXT_MAIL_BEFORE}
+//   mailbroadcast     a broadcast counts as a reply                      {S_TXT_MAIL_BROADCAST}
 // TAMPER=1 reddens the sum (24).
 const H = require('../agent/lib/harness.cjs')
 
@@ -81,6 +88,9 @@ const TAMPERS = {
   textletin: [[TA, 'const mine = ((convs ?? []) as any[]).filter((c) => people.contacts.has(c.contact_id))', 'const mine = ((convs ?? []) as any[]).filter(() => true)']],
   timelineeveryrun: [[TA, '  for (const w of list.filter((x) => x.isNew)) {', '  for (const w of list) {']],
   pauseignored: [[TA, "  if (await readPause(db, orgId)) return { ...out, skipped: 'paused' }\n", '']],
+  mailnoreply: [[TA, '  for (const [p, at] of Array.from((await mailboxReplies(db, orgId, leads, person, from, now)).entries())) lastReply.set(p, Math.max(lastReply.get(p) ?? 0, at))\n', '']],
+  mailanytime: [[TA, '    out.set(p, Math.max(out.get(p) ?? 0, at))', '    out.set(p, now)']],
+  mailbroadcast: [[TA, '> ONE_TO_ONE_MAX) continue', '> 1000) continue']],
   bookskip: [[D, 'if (now - Date.parse(l.created_at) < THRESHOLDS.booking_link_not_booked) continue', 'if (now - Date.parse(l.created_at) < THRESHOLDS.booking_link_not_booked * 100) continue']],
   mailskip: [[D, 'now - Date.parse(waiting.received_at) < THRESHOLDS.inbound_no_reply)', 'now - Date.parse(waiting.received_at) < THRESHOLDS.inbound_no_reply * 100)']],
   textskip: [[D, 'now - Date.parse(last.created_at) < THRESHOLDS.text_no_reply)', 'now - Date.parse(last.created_at) < THRESHOLDS.text_no_reply * 100)']],
@@ -103,11 +113,13 @@ const RED_OF = { bookskip: ['S_BOOK'], mailskip: ['S_MAIL'], textskip: ['S_TEXT'
   staff_second_email: ['S_STAFF2'], staff_mailbox_address: ['S_MAILBOX'], duplicate_pair: ['S_DUP'], clear_on_staff: ['S_CLEARSTAFF'],
   other_org_admin: ['S_OTHERORG'], reopen_after_clear: ['S_REOPEN'],
   txtpostempty: ['S_TXT_NONE'], allnew: ['S_TXT_ONE'], callnoclear: ['S_TXT_CLEAR'], oldclock: ['S_TXT_RESTART'], beforeeight: ['S_TXT_8AM'],
-  textletin: ['S_TXT_EXCLUDE'], timelineeveryrun: ['S_TXT_TIMELINE'], pauseignored: ['S_TXT_PAUSED'] }
+  textletin: ['S_TXT_EXCLUDE'], timelineeveryrun: ['S_TXT_TIMELINE'], pauseignored: ['S_TXT_PAUSED'],
+  mailnoreply: ['S_TXT_MAIL_AFTER'], mailanytime: ['S_TXT_MAIL_BEFORE'], mailbroadcast: ['S_TXT_MAIL_BROADCAST'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-touchpoints')
 const load = H.install(out)
 const run = load(RUN)
+const txa = load(TA)
 
 const ORG = 'org-1', OWNER = 'owner-1', STAFF_USER = 'staff-1'
 const NOW = Date.parse('2026-11-20T15:00:00Z') // 10:00 AM ET
@@ -460,6 +472,27 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     check('S_TXT_PAUSED', posts.length === 0 && textRows(T).length === 0 && T.contact_timeline.length === 0 && r.textAlert?.skipped === 'paused' && posts2.length === 1,
       { posts: posts.length, rows: textRows(T).length, alert: r.textAlert, on: posts2.length })
   }
+  // hub-ops inbox 008: our one-to-one mailbox email answers a text
+  {
+    const T = textWorld(), posts = []
+    threeWaiting(T)   // ta texted 2 h ago, tb 3 h ago, tc 1.5 h ago
+    T.contacts.find((c) => c.id === 'ta').custom_fields = { alt_emails: ['ta.work@example.com'] }
+    T.hub_mail_connections.push({ id: 'box-cam', org_id: ORG, email_address: 'cameron@neuroprogeny.com', owner_user_id: OWNER, visibility: 'private' })
+    const sent = (msg, to, h) => ({ connection_id: 'box-cam', gmail_message_id: msg, gmail_thread_id: `th-${msg}`, to_address: to, sent_at: ago(h) })
+    // ta: answered by email 26 minutes after the text, to the alternate address; tb: our email came BEFORE the text;
+    // tc: a broadcast (five recipients) after the text
+    T.hub_mail_sent.push(sent('g1', 'ta.work@example.com', 2 - 26 / 60), sent('g2', 'tb@example.com', 4),
+      ...['tc@example.com', 'x1@example.com', 'x2@example.com', 'x3@example.com', 'x4@example.com'].map((to) => sent('g3', to, 1)))
+    await run.runTouchpoints(tdeps(T, NOW, posts))
+    const text = posts[0]?.text ?? ''
+    check('S_TXT_MAIL_AFTER', posts.length === 1 && !/ ta · /.test(text) && !textRows(T).some((r) => r.contact_id === 'ta'), { text })
+    // the rule itself, called directly too, so a tamper that stops the run reading mail cannot hide these two
+    const direct = await txa.mailboxReplies(deps(T).db, ORG, ['tb', 'tc'], (id) => id, ago(14 * 24), NOW)
+    const tbText = Date.parse(T.crm_messages.find((m) => m.id === 'mb').created_at)
+    check('S_TXT_MAIL_BEFORE', / tb · /.test(text) && textRows(T).some((r) => r.contact_id === 'tb') && direct.get('tb') < tbText, { text, tb: direct.get('tb') })
+    check('S_TXT_MAIL_BROADCAST', / tc · /.test(text) && textRows(T).some((r) => r.contact_id === 'tc') && !direct.has('tc'), { text, tc: direct.get('tc') })
+  }
+
 
   H.report(rows, active, RED_OF)
 })().catch((e) => { console.error(e); process.exit(2) })
