@@ -4,12 +4,13 @@
 // Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H6, W1) with Meta-reported leads,
 // the earlier and other campaigns, the import status and email health per send. Speed to first call comes next.
 import { useCallback, useEffect, useState } from 'react'
-import { Megaphone, Loader2, RefreshCw, AlertTriangle } from 'lucide-react'
+import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry } from './scorecard'
-import type { HubAds } from '@/lib/ads/roi'
+import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, type HubAds, type AdLine } from '@/lib/ads/roi'
+import { byHookCsv, byAdCsv, download } from './export'
 
-interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null }
+interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null }
 interface Send {
   name: string; kind: string; source_id: string | null; step_id: string | null; first_sent_at: string; last_sent_at: string
   sent: number; delivered: number; open_rate: number | null; click_rate: number | null; complaints: number; complaint_rate: number | null
@@ -19,7 +20,7 @@ interface Run { started_at: string; finished_at: string | null; ok: boolean | nu
 interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
-  campaigns: CampaignSpend[]
+  ads: AdLine[]; campaigns: CampaignSpend[]
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
 }
@@ -29,6 +30,7 @@ const DASH = '-'
 const usd = (v: number | null | undefined) => (v == null ? DASH : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
 const int = (v: number | null | undefined) => (v == null ? DASH : Math.round(v).toLocaleString('en-US'))
 const pct = (v: number | null | undefined, d = 2) => (v == null ? DASH : `${(v * 100).toFixed(d)}%`)
+const freq = (v: number | null | undefined) => (v == null ? DASH : v.toFixed(2))
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : DASH)
 const day = (d: string | null) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : DASH)
 
@@ -52,6 +54,8 @@ function SpendCells({ l }: { l: Line }) {
       <td className={TD}>{int(l.impressions)}</td>
       <td className={TD}>{pct(l.link_ctr)}</td>
       <td className={TD}>{usd(l.cpm)}</td>
+      <td className={TD}>{pct(l.hold_rate)}</td>
+      <td className={TD}>{freq(l.frequency)}</td>
       <td className={TD}>{int(l.leads_reported)}</td>
       <td className={TD}>{usd(l.cost_per_lead)}</td>
     </>
@@ -62,6 +66,7 @@ function SpendHead({ first }: { first: string }) {
     <tr className="border-b border-gray-100">
       <th className={`${TH} text-left`}>{first}</th>
       <th className={TH}>Spend</th><th className={TH}>Impressions</th><th className={TH}>Link CTR</th><th className={TH}>CPM</th>
+      <th className={TH}>Hold rate</th><th className={TH}>Frequency (at least)</th>
       <th className={TH}>Meta-reported leads</th><th className={TH}>Cost per lead (Meta-reported)</th>
     </tr>
   )
@@ -94,6 +99,12 @@ export default function AdsDashboardPage() {
   const [importDays, setImportDays] = useState<'7' | '30' | '90' | 'plan'>('7')
   const [running, setRunning] = useState(false)
   const [runMsg, setRunMsg] = useState<string | null>(null)
+  const [lastFile, setLastFile] = useState<string | null>(null)
+  const exportCsv = (which: 'hook' | 'ad') => {
+    if (!data) return
+    const f = which === 'hook' ? byHookCsv(data) : byAdCsv(data)
+    download(f.name, f.csv); setLastFile(f.name)
+  }
 
   useEffect(() => {
     let live = true
@@ -184,6 +195,50 @@ export default function AdsDashboardPage() {
                 <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><SpendCells l={data.totals} /></tr>
               </tbody>
             </table>
+            <p className="text-[10px] text-gray-400 mt-2">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
+          </div>
+
+          <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
+            <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+              <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider">By ad</p>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button onClick={() => exportCsv('hook')} className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 inline-flex items-center gap-1"><Download size={11} /> Export by hook</button>
+                <button onClick={() => exportCsv('ad')} className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 inline-flex items-center gap-1"><Download size={11} /> Export by ad</button>
+              </div>
+            </div>
+            {lastFile && <p className="text-[11px] text-gray-600 mb-2">Last export: {lastFile}</p>}
+            {data.ads.length === 0 ? <p className="text-xs text-gray-400">No ad spend in this range.</p> : (
+              <table className="w-full">
+                <thead>
+                  <tr className="border-b border-gray-100">
+                    <th className={`${TH} text-left`}>Ad</th><th className={`${TH} text-left`}>Row</th><th className={`${TH} text-left`}>Ad set</th><th className={`${TH} text-left`}>Campaign</th>
+                    <th className={TH}>Spend</th><th className={TH}>Impressions</th><th className={TH}>Link CTR</th><th className={TH}>Hold rate</th><th className={TH}>Frequency (at least)</th>
+                    <th className={TH}>Meta-reported leads</th><th className={TH}>Cost per lead (Meta-reported)</th><th className={TH}>Days with spend</th><th className={TH}>Live</th><th className={`${TH} text-left`}>Readiness</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.ads.map((a) => (
+                    <tr key={a.ad_id} className="border-b border-gray-50">
+                      <td className={`${TD} text-left`}>{a.ad_name ?? a.ad_id}</td>
+                      <td className={`${TD} text-left`}>{a.row}</td>
+                      <td className={`${TD} text-left`}>{a.adset_name ?? DASH}</td>
+                      <td className={`${TD} text-left`}>{a.campaign_name ?? DASH}</td>
+                      <td className={TD}>{usd(a.spend)}</td>
+                      <td className={TD}>{int(a.impressions)}</td>
+                      <td className={TD}>{pct(a.link_ctr)}</td>
+                      <td className={TD}>{pct(a.hold_rate)}</td>
+                      <td className={TD}>{freq(a.frequency)}</td>
+                      <td className={TD}>{int(a.leads_reported)}</td>
+                      <td className={TD}>{usd(a.cost_per_lead)}</td>
+                      <td className={TD}>{day(a.first_day)} to {day(a.last_day)}</td>
+                      <td className={TD}>{a.live ? 'live' : 'not live'}</td>
+                      <td className={`${TD} text-left`}>{a.marks.length ? a.marks.join(', ') : DASH}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend on either of the last two days in the table.</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">

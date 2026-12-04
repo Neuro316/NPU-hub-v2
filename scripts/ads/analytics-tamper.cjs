@@ -34,6 +34,12 @@
 //                webinar 1 - Copy")
 //   S_HOOKSUM    the hook rows plus organic add up to the webinar row for every count (a person with no hook is in
 //                organic)
+//   Friday report (roi.ts readiness, frequencyAtLeast, csvCell):
+//   R_MARKS      1,000 impressions is an early read (999 is not); 19 leads with $150 is decision ready, 19 leads with
+//                $149.99 is not, 20 leads with $0 is; frequency 3 is not fatigue watch, 3.01 is
+//   R_FREQ       frequency (at least) is impressions over the SUM of daily reach (two days: 1200 / (300 + 100) = 3),
+//                also through the by ad table
+//   R_CSV        a cell with a comma, a quote or a line break round-trips through a CSV parser
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -53,7 +59,10 @@
 //   closerate   close rate with no held call is 0                      {S_CLOSERATE}
 //   webspend    webinar spend keeps only the include test              {S_WEBSPEND}
 //   hooksum     a person with no hook is dropped, not put in organic   {S_HOOKSUM}
-// TAMPER=1 reddens the union (18).
+//   marks       decision ready needs leads AND spend                   {R_MARKS}
+//   freq        frequency divides by the largest daily reach           {R_FREQ}
+//   csv         cells are written unescaped                            {R_CSV}
+// TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
 // compiled untampered with H.compile and this harness compiles its own two files into it, tampers applied, with
@@ -84,12 +93,16 @@ const TAMPERS = {
   closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
   webspend: [[ROI, "    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!includeCampaign(r.campaign_name, include)) continue\n']],
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
+  marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
+  freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
+  csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
 }
 const RED_OF = {
   rowparse: ['A_HOOK'], w1first: ['A_W1'], baseline: ['A_BASELINE'], include: ['A_INCLUDE'], divzero: ['A_RATIO'],
   leadaction: ['A_LEADS'], upsertkey: ['A_UPSERT'], nygate: ['A_NYGATE'], complaint: ['A_COMPLAINT'], settings: ['A_SETTINGS'],
   tokenleak: ['A_SECRET'], window: ['S_WINDOW'], once: ['S_ONCE'], rowsource: ['S_ROWSOURCE'], qualified: ['S_QUALIFIED'],
   closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
+  marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -264,6 +277,52 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     ['token absent', text.includes('TESTTOKEN0123456789'), false],
     ['no access_token value', /access_token=(?!\[token\])/.test(text), false],
   ])
+
+  // ── Friday report: readiness marks, frequency, CSV ──
+  {
+    const { readiness, frequencyAtLeast, adTable } = roi
+    const mk = (impressions, leads_reported, spend, frequency = null) => readiness({ impressions, leads_reported, spend, frequency })
+    run('R_MARKS', [
+      ['1,000 impressions is an early read', mk(1000, 0, 0), ['Early read']],
+      ['999 is not', mk(999, 0, 0), []],
+      ['19 leads with $150 is decision ready', mk(0, 19, 150), ['Decision ready']],
+      ['19 leads with $149.99 is not', mk(0, 19, 149.99), []],
+      ['20 leads with $0 is', mk(0, 20, 0), ['Decision ready']],
+      ['frequency 3 is not fatigue', mk(0, 0, 0, 3), []],
+      ['frequency 3.01 is fatigue watch', mk(0, 0, 0, 3.01), ['Fatigue watch']],
+    ])
+    const day = (date, reach) => ({ date, ad_id: 'AD1', campaign_name: 'C', adset_name: 'S', ad_name: 'NP_Live_W1_video', spend: 10, impressions: 600, link_clicks: 0, leads_reported: 0, reach, video_3s_plays: null })
+    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], ['c'])
+    run('R_FREQ', [
+      ['two days, 1200 over 300 plus 100', frequencyAtLeast(1200, [300, 100]), 3],
+      ['by ad table', ads[0] && ads[0].frequency, 3],
+    ])
+    const { csvCell, toCsv } = roi
+    // a minimal RFC 4180 reader, to prove what was written reads back as it was
+    const parse = (text) => {
+      const out = [[]]; let cell = '', q = false
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]
+        if (q) { if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++ } else if (ch === '"') q = false; else cell += ch }
+        else if (ch === '"') q = true
+        else if (ch === ',') { out[out.length - 1].push(cell); cell = '' }
+        else if (ch === '\r' && text[i + 1] === '\n') { out[out.length - 1].push(cell); cell = ''; out.push([]); i++ }
+        else cell += ch
+      }
+      if (cell || out[out.length - 1].length) out[out.length - 1].push(cell)
+      if (!out[out.length - 1].length) out.pop()
+      return out
+    }
+    const name = 'NP_Live_H3_cold, "big" hook\nsecond line'
+    const back = parse(toCsv([['Ad name', 'Spend'], [name, 12.5], ['plain', null]]))
+    run('R_CSV', [
+      ['ad name round-trips', back[1] && back[1][0], name],
+      ['the row keeps two cells', back[1] && back[1].length, 2],
+      ['three lines', back.length, 3],
+      ['a plain cell is not quoted', csvCell('plain'), 'plain'],
+      ['null is empty', csvCell(null), ''],
+    ])
+  }
 
   // ── webinar scorecard: hand-written rows ──
   const { scorecard, inWindow, inWebinarRow, isQualified, closeRate, webinarSpend } = roi

@@ -140,6 +140,10 @@ export interface SpendLike {
   impressions: number | string
   link_clicks: number | string | null
   leads_reported: number | string
+  /** daily reach for this ad and day; null when Meta sent none */
+  reach?: number | string | null
+  /** 3 second video plays; null when the ad recorded none (an image ad) */
+  video_3s_plays?: number | string | null
 }
 
 export interface Line {
@@ -150,22 +154,49 @@ export interface Line {
   link_ctr: number | null
   cpm: number | null
   cost_per_lead: number | null
+  /** 3 second plays over the impressions of the rows that recorded plays; null when no row recorded any */
+  hold_rate: number | null
+  /** impressions over the sum of daily reach: a lower bound on true frequency (see frequencyAtLeast) */
+  frequency: number | null
 }
 
 const n0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
 const empty = () => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0 })
-type Sums = ReturnType<typeof empty>
+type Sums = ReturnType<typeof empty> & { plays?: number | null; playImpressions?: number; reach?: number[] }
 function add(s: Sums, r: SpendLike) {
   s.spend += n0(r.spend); s.impressions += n0(r.impressions); s.link_clicks += n0(r.link_clicks); s.leads_reported += n0(r.leads_reported)
+  if (r.video_3s_plays != null && r.video_3s_plays !== '') {
+    s.plays = (s.plays ?? 0) + n0(r.video_3s_plays); s.playImpressions = (s.playImpressions ?? 0) + n0(r.impressions)
+  }
+  if (r.reach != null && r.reach !== '') (s.reach ??= []).push(n0(r.reach))
 }
-/** The ratios for a line: cost per lead (Meta-reported), link CTR, CPM. */
+
+/** Hold rate: 3 second plays over impressions. null (a dash) when no video plays were recorded. */
+export function holdRate(plays: number | null | undefined, impressions: number): number | null {
+  if (plays == null) return null
+  return ratio(plays, impressions)
+}
+
+/**
+ * Frequency (at least): impressions over the SUM of daily reach. Daily reach does not add up across days (a person
+ * reached on two days is counted twice), so the sum overstates people reached and this understates true frequency.
+ * The range's own reach would need a Meta call; the page never makes one.
+ */
+export function frequencyAtLeast(impressions: number, dailyReach: readonly number[]): number | null {
+  const reached = dailyReach.reduce((sum, r) => sum + r, 0)
+  return ratio(impressions, reached)
+}
+
+/** The ratios for a line: cost per lead (Meta-reported), link CTR, CPM, hold rate, frequency (at least). */
 export function line(s: Sums): Line {
   const spend = Math.round(s.spend * 100) / 100
   return {
-    ...s, spend,
+    spend, impressions: s.impressions, link_clicks: s.link_clicks, leads_reported: s.leads_reported,
     link_ctr: ratio(s.link_clicks, s.impressions),
     cpm: ratio(s.spend * 1000, s.impressions),
     cost_per_lead: ratio(s.spend, s.leads_reported),
+    hold_rate: holdRate(s.plays, s.playImpressions ?? 0),
+    frequency: s.reach?.length ? frequencyAtLeast(s.impressions, s.reach) : null,
   }
 }
 
@@ -202,6 +233,69 @@ export function spendTables(rows: readonly SpendLike[], includeList: readonly st
     baselineTotal: line(baseTot),
   }
 }
+
+// ── by ad, readiness marks ────────────────────────────────────────────────────────────────────────────────────────
+// Build Plan section 6: "early read at 1,000 impressions on CTR and hold rate; decide on bookings only after about 20
+// leads or $150 spent per ad" and "a fatigued ad is flagged at frequency above 3 with rising cost". The marks say a
+// read is possible; they never say Kill or Scale.
+
+export const EARLY_READ_IMPRESSIONS = 1000
+export const DECISION_LEADS = 20
+export const DECISION_SPEND = 150
+export const FATIGUE_FREQUENCY = 3
+
+export function readiness(l: Pick<Line, 'impressions' | 'leads_reported' | 'spend' | 'frequency'>): string[] {
+  const out: string[] = []
+  if (l.impressions >= EARLY_READ_IMPRESSIONS) out.push('Early read')
+  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND) out.push('Decision ready')
+  if (l.frequency !== null && l.frequency > FATIGUE_FREQUENCY) out.push('Fatigue watch')
+  return out
+}
+
+export interface AdLine extends Line {
+  ad_id: string; ad_name: string | null; row: HookRow | 'baseline'; adset_name: string | null; campaign_name: string | null
+  first_day: string; last_day: string; live: boolean; marks: string[]
+}
+
+/**
+ * One line per ad with spend in the rows (already limited to the range), passing the include list, sorted by spend.
+ * live: spend on either of the last two days in the table (the newest date any row has, and the day before).
+ */
+export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], include: readonly string[]): AdLine[] {
+  const kept = rows.filter((r) => includeCampaign(r.campaign_name, include))
+  const newest = kept.reduce((m, r) => (r.date > m ? r.date : m), '')
+  const prev = newest ? new Date(Date.parse(`${newest}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10) : ''
+  const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string; live: boolean }>()
+  for (const r of kept) {
+    let a = by.get(r.ad_id)
+    if (!a) { a = { last: r, sums: empty(), first: '', lastDay: '', live: false }; by.set(r.ad_id, a) }
+    add(a.sums, r)
+    if (r.date >= a.last.date) a.last = r
+    if (n0(r.spend) > 0) {
+      if (!a.first || r.date < a.first) a.first = r.date
+      if (r.date > a.lastDay) a.lastDay = r.date
+      if (r.date === newest || r.date === prev) a.live = true
+    }
+  }
+  return Array.from(by.entries()).filter(([, a]) => a.sums.spend > 0).map(([ad_id, a]) => {
+    const l = line(a.sums)
+    const row = rowOf(a.last.ad_name, a.last.adset_name, 'spend')
+    return {
+      ...l, ad_id, ad_name: a.last.ad_name, row: row === 'organic' ? 'baseline' : row, adset_name: a.last.adset_name,
+      campaign_name: a.last.campaign_name, first_day: a.first, last_day: a.lastDay, live: a.live, marks: readiness(l),
+    }
+  }).sort((x, y) => y.spend - x.spend)
+}
+
+// ── CSV (built in the browser, the way src/app/(dashboard)/ehr/accounting/page.tsx does) ──────────────────────────
+
+/** One cell: quoted, with quotes doubled, when it holds a comma, a quote or a line break. null is empty. */
+export function csvCell(v: string | number | null | undefined): string {
+  const s = v == null ? '' : String(v)
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+export const toCsv = (lines: readonly (readonly (string | number | null | undefined)[])[]): string =>
+  lines.map((l) => l.map(csvCell).join(',')).join('\r\n') + '\r\n'
 
 // ── webinar scorecard ─────────────────────────────────────────────────────────────────────────────────────────────
 // One row per webinar (Cameron's scorecard, Operating System doc item 6; rulings in hub-analytics-chat-inbox 005).

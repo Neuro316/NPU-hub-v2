@@ -71,7 +71,7 @@ const HARNESSES = [
   { file: 'scripts/lifecycle/lifecycle-tamper.cjs', selectors: ['liveany', 'leadnostage', 'tagover', 'phasemix', 'backward', 'coachbuys', 'closeall', 'early', 'idle4', 'dryapply', 'scanimport', '1'] },
   { file: 'scripts/campaigns/broadcast-tamper.cjs', selectors: ['bc_gate', 'bc_dry', 'bc_dupe', 'bc_batch', 'bc_pause', 'bc_paused', 'bc_deny', 'bc_exclude', 'bc_counts', '1'] },
   { file: 'scripts/ads/ingest-tamper.cjs', selectors: ['dedupe', 'first-touch', 'consent-never-downgraded', 'hook-from-ad-name', 'attended-threshold', 'stayed-to-end', 'klaviyo-row-mapping', 'hook-from-utm', 'import-never-enrolls', 'giveaway-eligible', 'test-profile-skipped', 'consent-shown-text', 'env-guard', 'zoom-direct-plan', 'one-lead-per-contact', 'participant-match', 'report-end-not-now', 'attended-upgrade-only-forward', '1'] },
-  { file: 'scripts/ads/analytics-tamper.cjs', selectors: ['rowparse', 'w1first', 'baseline', 'include', 'divzero', 'leadaction', 'upsertkey', 'nygate', 'complaint', 'settings', 'tokenleak', 'window', 'once', 'rowsource', 'qualified', 'closerate', 'webspend', 'hooksum', '1'] },
+  { file: 'scripts/ads/analytics-tamper.cjs', selectors: ['rowparse', 'w1first', 'baseline', 'include', 'divzero', 'leadaction', 'upsertkey', 'nygate', 'complaint', 'settings', 'tokenleak', 'window', 'once', 'rowsource', 'qualified', 'closerate', 'webspend', 'hooksum', 'marks', 'freq', 'csv', '1'] },
 ]
 let fail = 0
 const report = (ok, label) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`); if (!ok) fail++ }

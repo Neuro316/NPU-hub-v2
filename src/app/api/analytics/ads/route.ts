@@ -3,7 +3,7 @@
 //   GET ?range=7|30|90 (default 30): hub_ads settings, hook rows H0 to H6 and W1 with totals, the baseline by
 //     campaign_name, every campaign of the last 90 days with its spend (before the include filter), the import status
 //     and email health per send. Reads ad_spend_daily, org_settings, job_runs, message_sends, funnel_campaigns and
-//     contacts.email_unsubscribed_at, server side.
+//     contacts.email_unsubscribed_at, server side. ads: one line per ad in the range (by ad table, readiness marks).
 //     Plus scorecard: one entry per WEBINARS item (src/lib/ads/roi.ts), the eight columns over the whole webinar,
 //     ignoring range. Reads the webinar's pipeline cards, then only those contacts (id, email, phone, custom_fields,
 //     tags), their contact_attribution and ad_events rows (hub_255), the webinar's settings key and ad_spend_daily up
@@ -19,7 +19,7 @@ import { withJobRun } from '@/lib/marketing/job-runs'
 import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
 import {
-  parseHubAds, spendTables, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, WEBINARS, SCORE_EVENTS,
+  parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type WebinarSpend, type DatedSpend,
   type ScoreContact, type ScoreAttribution, type ScoreEvent,
 } from '@/lib/ads/roi'
@@ -175,10 +175,11 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     // the whole webinar, independent of range; runs beside the reads below and never fails the response
     const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
 
-    const spend = await readAll<SpendLike & { date: string }>((a, b) => db.from('ad_spend_daily')
-      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
+    const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
+      .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported, reach, video_3s_plays')
       .eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since).order('date').order('id').range(a, b))
     const tables = spendTables(spend.rows, settings.campaign_name_include)
+    const ads = adTable(spend.rows, settings.campaign_name_include)
 
     const all90 = await readAll<{ campaign_name: string | null; spend: number | string }>((a, b) => db.from('ad_spend_daily')
       .select('campaign_name, spend').eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since90).order('id').range(a, b))
@@ -203,7 +204,7 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     return NextResponse.json({
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
-      campaigns,
+      ads, campaigns,
       status: {
         lastImportedAt, oldestDate, newestDate, lastRun,
         backfillReached: marker?.detail?.backfill_reached ?? null,
