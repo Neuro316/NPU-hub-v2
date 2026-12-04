@@ -27,9 +27,10 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { toE164 } from '@/lib/phone'
 import {
   TAGS, KLAVIYO_LIST_ID, hookFromUtm, hookTags, firstTouchTags, slugPart, klaviyoExternalId, supabaseProjectOf,
-  KLAVIYO_IGNORED_COLUMNS, TEST_UTM_SOURCE, EMAIL_CONSENT_KIND, SMS_CONSENT_KIND, CYY_CONSENT_SOURCE, CYY_EMAIL_CONSENT_TEXT,
-  CYY_SMS_CONSENT_TEXT, CYY_UNDER_BUTTON_TEXT, CYY_PRIVACY_URL, CYY_PAGE_URL, CYY_PAGE_READ_AT, KLAVIYO_CUSTOM_SOURCE,
-  type Hook, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo,
+  KLAVIYO_IGNORED_COLUMNS, TEST_UTM_SOURCE, EMAIL_CONSENT_KIND, CYY_CONSENT_SOURCE, CONSENT_RULING_REF, SETTINGS_KEY,
+  CYY_UNDER_BUTTON_TEXT, CYY_PRIVACY_URL, CYY_PAGE_URL, CYY_PAGE_READ_AT, KLAVIYO_CUSTOM_SOURCE, CYY_PAGE_VERSIONS,
+  readPageVersions, readExtraHookCodes, pickPageVersion,
+  type HookValue, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo, type PageVersion, type VersionBy, type ConsentKind,
 } from '@/lib/ads/contract'
 import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
@@ -115,6 +116,9 @@ export const HEADER_ALIASES: Record<Field, readonly string[]> = {
   email_state: ['email marketing consent', 'email consent', 'email subscription status', 'subscription status',
     'list subscription status', 'email_state', 'consent'],
   phone_number: ['phone number', 'phone'],
+  cyy_consent_version: ['cyy_consent_version'],
+  cyy_email_notice: ['cyy_email_notice'],
+  cyy_sms_text: ['cyy_sms_text'],
 }
 export const REQUIRED_FIELDS: readonly Field[] = ['email']
 /** Expected on this list; the preview names any not in this export as information ("treated as empty"), never as an error. */
@@ -228,6 +232,7 @@ export function readRows(text: string): ReadResult {
         cyy_utm_content: str(r, 'cyy_utm_content'), cyy_utm_term: str(r, 'cyy_utm_term'),
         cyy_referrer: str(r, 'cyy_referrer'), cyy_registered_at: str(r, 'cyy_registered_at'), cyy_signup_page: str(r, 'cyy_signup_page'),
         profile_id: str(r, 'profile_id'), email_state,
+        cyy_consent_version: str(r, 'cyy_consent_version'), cyy_email_notice: str(r, 'cyy_email_notice'), cyy_sms_text: str(r, 'cyy_sms_text'),
       },
     })
   }
@@ -288,7 +293,42 @@ export interface ConsentFacts {
   /** the contact's phone has the same last 10 digits as the row's phone */
   phoneMatches: boolean
 }
-export type ConsentGrant = { channel: 'email' | 'sms'; kind: 'marketing' | 'service' }
+/** One grant to record, with the exact words the person saw (text) and the page version they saw them on. */
+export interface ConsentGrant {
+  channel: 'email' | 'sms'
+  kind: ConsentKind
+  text: string
+  /** the page version's effective_at */
+  version: string
+  consent_version: string | null
+  by: VersionBy
+  /** the text came from the Klaviyo profile (cyy_email_notice, cyy_sms_text) or from the page version */
+  text_from: 'profile' | 'page_version'
+  shown_as: 'checkbox' | 'notice'
+}
+
+/** What one row's sign-up page said: its page version and the texts to record (the profile's own, when it sent them). */
+export interface Wording {
+  version: PageVersion
+  by: VersionBy
+  email: { text: string; from: 'profile' | 'page_version' }
+  sms: { text: string; from: 'profile' | 'page_version' }
+}
+
+/**
+ * Pure: the wording one sign-up saw (coordinator-inbox 033; Klaviyo properties preferred, coordinator Dec 4 2026).
+ * Null when the row names a cyy_consent_version that no page version has: nothing is recorded for that row.
+ */
+export function wordingOf(row: KlaviyoProfileRow, versions: readonly PageVersion[]): Wording | null {
+  const p = pickPageVersion(versions, row.cyy_registered_at, row.cyy_consent_version)
+  if (!p) return null
+  const own = (v: string | null | undefined) => String(v ?? '').trim()
+  return {
+    version: p.version, by: p.by,
+    email: own(row.cyy_email_notice) ? { text: own(row.cyy_email_notice), from: 'profile' } : { text: p.version.email_text, from: 'page_version' },
+    sms: own(row.cyy_sms_text) ? { text: own(row.cyy_sms_text), from: 'profile' } : { text: p.version.sms_text, from: 'page_version' },
+  }
+}
 
 const revoked = (r: string | null | undefined) => String(r ?? '').endsWith('_revoked')
 
@@ -297,48 +337,60 @@ const alreadyGranted = (kind: 'marketing' | 'service', marketing: string | null 
   kind === 'marketing' ? marketing === 'marketing_granted' : service === 'service_granted' || service === 'marketing_grant_covers_service'
 
 /**
- * Pure: which grants to record. Unticked, absent, unsubscribed, suppressed or never subscribed records nothing.
- * The kind of each channel is EMAIL_CONSENT_KIND and SMS_CONSENT_KIND (both pending Cameron). A revocation of either
- * kind on the channel blocks the grant.
+ * Pure: which grants to record, each with the words of the sign-up's own page version (wordingOf). Email is marketing
+ * in every version (EMAIL_CONSENT_KIND, ruled); the SMS kind is the version's sms_kind. Unticked, absent, unsubscribed,
+ * suppressed or never subscribed records nothing. A revocation of either kind on the channel blocks the grant. An
+ * unknown cyy_consent_version records nothing for the row. `versions` defaults to the built-in CYY_PAGE_VERSIONS.
  */
-export function decideConsent(row: KlaviyoProfileRow, f: ConsentFacts): { grants: ConsentGrant[]; skipped: string[] } {
+export function decideConsent(row: KlaviyoProfileRow, f: ConsentFacts, versions: readonly PageVersion[] = CYY_PAGE_VERSIONS): { grants: ConsentGrant[]; skipped: string[] } {
   const grants: ConsentGrant[] = [], skipped: string[] = []
+  const w = wordingOf(row, versions)
+  const grant = (channel: 'email' | 'sms', kind: ConsentKind): ConsentGrant => ({
+    channel, kind, text: w![channel].text, version: w!.version.effective_at, consent_version: w!.version.consent_version ?? null, by: w!.by,
+    text_from: w![channel].from, shown_as: channel === 'sms' ? 'checkbox' : w!.version.email_shown_as ?? 'checkbox',
+  })
   // email: the export's state; no subscription column (the real list) means a row on this list is subscribed
   const state = row.email_state ?? 'subscribed'
   if (state === 'subscribed') {
-    if (f.doNotContact) skipped.push('email:do_not_contact')
+    if (!w) skipped.push('email:consent_version_unknown')
+    else if (f.doNotContact) skipped.push('email:do_not_contact')
     else if (revoked(f.emailMarketing) || revoked(f.emailService)) skipped.push('email:opted_out')
     else if (f.suppressedEmail) skipped.push('email:suppressed')
     else if (alreadyGranted(EMAIL_CONSENT_KIND, f.emailMarketing, f.emailService)) skipped.push('email:already_granted')
-    else grants.push({ channel: 'email', kind: EMAIL_CONSENT_KIND })
+    else grants.push(grant('email', EMAIL_CONSENT_KIND))
   } else skipped.push(`email:${state}`)
   // sms: the reminders box
   if (row.cyy_sms_reminders_opt_in === true) {
-    if (!f.phoneMatches) skipped.push('sms:phone_differs')
+    if (!w) skipped.push('sms:consent_version_unknown')
+    else if (!f.phoneMatches) skipped.push('sms:phone_differs')
     else if (f.doNotContact) skipped.push('sms:do_not_contact')
     else if (revoked(f.smsMarketing) || revoked(f.smsService)) skipped.push('sms:opted_out')
     else if (f.suppressedSms) skipped.push('sms:suppressed')
-    else if (alreadyGranted(SMS_CONSENT_KIND, f.smsMarketing, f.smsService)) skipped.push('sms:already_granted')
-    else grants.push({ channel: 'sms', kind: SMS_CONSENT_KIND })
+    else if (alreadyGranted(w.version.sms_kind, f.smsMarketing, f.smsService)) skipped.push('sms:already_granted')
+    else grants.push(grant('sms', w.version.sms_kind))
   }
   return { grants, skipped }
 }
 
 /**
- * Pure: THE record_consent arguments for one grant: the page as the source and the exact words of the box the person
- * ticked as text_shown. The evidence holds the list id, Klaviyo's custom_source, the page URL, the CSV line, which
- * box, and the under-button line with the privacy link.
+ * Pure: THE record_consent arguments for one grant: the page as the source and, as text_shown, the exact words the
+ * page showed this person when they signed up (the grant's text, from its page version or the profile). The evidence
+ * holds the list id, Klaviyo's custom_source, the page URL, the CSV line, which box or notice, the under-button line
+ * with the privacy link, the page version's effective_at, how it was picked, and the ruling reference.
  */
 export function consentArgs(g: ConsentGrant, contactId: string, line: number, row: KlaviyoProfileRow, actor: string | null): Record<string, unknown> {
   const sms = g.channel === 'sms'
   return {
     p_contact: contactId, p_channel: g.channel, p_kind: g.kind, p_action: 'granted', p_basis: 'express_consent',
-    p_source: CONSENT_SOURCE, p_text_shown: sms ? CYY_SMS_CONSENT_TEXT : CYY_EMAIL_CONSENT_TEXT,
+    p_source: CONSENT_SOURCE, p_text_shown: g.text,
     p_evidence: {
       origin: IMPORT_SOURCE, list_id: KLAVIYO_LIST_ID, custom_source: KLAVIYO_CUSTOM_SOURCE, page_url: CYY_PAGE_URL, line,
-      box: sms ? 'sms_consent' : 'email_consent', property: sms ? 'cyy_sms_reminders_opt_in' : 'list_subscription',
+      box: sms ? 'sms_consent' : g.shown_as === 'notice' ? 'email_notice' : 'email_consent',
+      property: sms ? 'cyy_sms_reminders_opt_in' : 'list_subscription',
       under_button: CYY_UNDER_BUTTON_TEXT, privacy_url: CYY_PRIVACY_URL, text_read_at: CYY_PAGE_READ_AT,
       email_state: row.email_state ?? 'no_column', registered_at: row.cyy_registered_at ?? null,
+      page_version_effective_at: g.version, consent_version: g.consent_version, version_by: g.by, text_from: g.text_from,
+      ruling: CONSENT_RULING_REF,
     },
     p_actor: actor,
   }
@@ -360,7 +412,7 @@ export interface RowPlan {
   line: number
   match: 'new' | 'matched'
   contactId: string | null
-  hook: Hook | 'organic'
+  hook: HookValue | 'organic'
   create: Record<string, unknown> | null
   attribution: Record<string, unknown> | null
   /** tags to add to an existing contact (a new contact carries its tags in `create`) */
@@ -376,10 +428,14 @@ export interface RowPlan {
 
 const qSlug = (slug: string | null | undefined, label: string | null | undefined) => slugPart(String(slug || label || '')) || null
 
+/** What the org's hub_cyy says for this import: the page versions and the extra hook codes in force. */
+export interface ImportSettings { versions: readonly PageVersion[]; extraHookCodes: readonly string[] }
+export const DEFAULT_IMPORT_SETTINGS: ImportSettings = { versions: CYY_PAGE_VERSIONS, extraHookCodes: [] }
+
 /** Pure: everything one row writes, given what is already there. */
-export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string): RowPlan {
+export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string, cfg: ImportSettings = DEFAULT_IMPORT_SETTINGS): RowPlan {
   const r = p.row
-  const hook = hookFromUtm(r.cyy_utm_content)
+  const hook = hookFromUtm(r.cyy_utm_content, cfg.extraHookCodes)
   const q1 = qSlug(r.cyy_q1_slug, r.cyy_q1), q2 = qSlug(r.cyy_q2_slug, r.cyy_q2)
   const at = isoOrNull(r.cyy_registered_at) ?? nowIso
   const first = f.hasAttribution ? [] : firstTouchTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined })
@@ -400,7 +456,7 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
     qualifiers: { q1: r.cyy_q1 ?? null, q1_slug: r.cyy_q1_slug ?? null, q2: r.cyy_q2 ?? null, q2_slug: r.cyy_q2_slug ?? null },
     first_touch_at: at, landed_via: r.cyy_signup_page ?? null,
   }
-  const c = decideConsent(r, f.consent)
+  const c = decideConsent(r, f.consent, cfg.versions)
   return {
     line: p.line, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null, hook,
     create, attribution, tagsToAdd, tagsWritten: f.contact ? tagsToAdd : want, existingClient: f.enrolled,
@@ -426,13 +482,18 @@ export function listeningRoutes(routeKeys: string[], tagsWritten: string[], cyyS
   return Array.from(new Set(routeKeys.filter((k) => keys.has(k)))).sort()
 }
 
+/** The grants one page version would record. */
+export interface VersionCount { effective_at: string; consent_version: string | null; email: number; sms_service: number; sms_marketing: number; text_from_profile: number }
+
 export interface Summary {
   rowsRead: number
   newContacts: number
   matchedContacts: number
   skipped: Record<string, number>
   hooks: Record<string, number>
-  consent: { emailGrants: number; smsGrants: number; skipped: Record<string, number>; unrecognisedEmailState: number }
+  /** the non-empty cyy_utm_content values read as organic (no known hook or code), with their counts */
+  organicUtm: Record<string, number>
+  consent: { emailGrants: number; smsGrants: number; skipped: Record<string, number>; unrecognisedEmailState: number; byVersion: VersionCount[] }
   attributionRows: number
   leadEvents: number
   cardsPlaced: number
@@ -443,18 +504,27 @@ export interface Summary {
 
 const bump = (o: Record<string, number>, k: string) => { o[k] = (o[k] ?? 0) + 1 }
 
-/** Pure: the preview's counts. */
-export function summarise(read: ReadResult, plans: RowPlan[]): Summary {
+/** Pure: the preview's counts. `versions` lists every page version in force, so a version with no grants shows 0. */
+export function summarise(read: ReadResult, plans: RowPlan[], versions: readonly PageVersion[] = CYY_PAGE_VERSIONS): Summary {
   const s: Summary = {
-    rowsRead: read.rows.length + read.skipped.length, newContacts: 0, matchedContacts: 0, skipped: {}, hooks: {},
-    consent: { emailGrants: 0, smsGrants: 0, skipped: {}, unrecognisedEmailState: read.unrecognisedEmailState },
+    rowsRead: read.rows.length + read.skipped.length, newContacts: 0, matchedContacts: 0, skipped: {}, hooks: {}, organicUtm: {},
+    consent: { emailGrants: 0, smsGrants: 0, skipped: {}, unrecognisedEmailState: read.unrecognisedEmailState,
+      byVersion: versions.map((v) => ({ effective_at: v.effective_at, consent_version: v.consent_version ?? null, email: 0, sms_service: 0, sms_marketing: 0, text_from_profile: 0 })) },
     attributionRows: 0, leadEvents: 0, cardsPlaced: 0, tagsAdded: 0, existingClients: 0, nothingToWrite: 0,
   }
   read.skipped.forEach((k) => bump(s.skipped, k.reason))
+  const utmOf = new Map(read.rows.map((r) => [r.line, String(r.row.cyy_utm_content ?? '').trim()]))
   for (const p of plans) {
     if (p.match === 'new') s.newContacts++; else s.matchedContacts++
     bump(s.hooks, p.hook)
-    p.consent.forEach((g) => { if (g.channel === 'email') s.consent.emailGrants++; else s.consent.smsGrants++ })
+    if (p.hook === 'organic' && utmOf.get(p.line)) bump(s.organicUtm, utmOf.get(p.line)!)
+    p.consent.forEach((g) => {
+      if (g.channel === 'email') s.consent.emailGrants++; else s.consent.smsGrants++
+      const vc = s.consent.byVersion.find((x) => x.effective_at === g.version)
+      if (!vc) return
+      if (g.channel === 'email') vc.email++; else if (g.kind === 'marketing') vc.sms_marketing++; else vc.sms_service++
+      if (g.text_from === 'profile') vc.text_from_profile++
+    })
     p.consentSkipped.forEach((k) => bump(s.consent.skipped, k))
     if (p.attribution) s.attributionRows++
     if (p.leadEvent) s.leadEvents++
@@ -531,16 +601,35 @@ export interface ImportPlan {
   summary: Summary
   /** route keys that block the write step; empty when it may run */
   blockedBy: string[]
-  /** why the import cannot run at all (hub_255 not applied, header missing), or null */
+  /** why the import cannot run at all (hub_255 not applied, header missing, hub_cyy malformed), or null */
   problem: string | null
+  /** the exact words of a settings problem (page_versions or extra_hook_codes), or null */
+  problemDetail?: string | null
   registeredStageId: string | null
+  /** the page versions and extra hook codes in force */
+  settings?: ImportSettings
+}
+
+/**
+ * Pure: the import's settings from hub_cyy, read strictly: page_versions (readPageVersions) and extra_hook_codes
+ * (readExtraHookCodes). A malformed key is a problem and the import refuses to write; it never falls back silently.
+ */
+export function importSettings(hubCyy: Record<string, unknown> | null | undefined): { settings: ImportSettings; problem: string | null } {
+  const pv = readPageVersions(hubCyy?.page_versions)
+  const hc = readExtraHookCodes(hubCyy?.extra_hook_codes)
+  return { settings: { versions: pv.versions, extraHookCodes: hc.codes }, problem: pv.problem ?? hc.problem }
 }
 
 /** Reads everything the plan needs and plans every row. Writes nothing. */
 export async function planImport(db: SupabaseClient, orgId: string, csv: string, now = new Date()): Promise<ImportPlan> {
   const read = readRows(csv)
-  const empty = (problem: string): ImportPlan => ({ read, plans: [], summary: summarise(read, []), blockedBy: [], problem, registeredStageId: null })
+  const empty = (problem: string, problemDetail: string | null = null): ImportPlan =>
+    ({ read, plans: [], summary: summarise(read, []), blockedBy: [], problem, problemDetail, registeredStageId: null })
   if (read.headers.missingRequired.length) return empty('missing_required_header')
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  if (sErr) throw fail('org_settings', sErr)
+  const cfg = importSettings(((setRow as any)?.setting_value ?? null) as Record<string, unknown> | null)
+  if (cfg.problem) return empty('settings_malformed', cfg.problem)
   const cyy = cyyPipeline(await loadPipelines(db, orgId))
   if (!cyy) return empty('pipeline_missing')
   const probe = await db.from('contact_attribution').select('contact_id', { count: 'exact', head: true }).eq('org_id', orgId)
@@ -601,7 +690,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
         doNotContact: !!c?.do_not_contact, phoneMatches: !!last10(p.phone) && last10(p.phone) === last10(contactPhone),
       },
     }
-    return planRow(p, orgId, facts, nowIso)
+    return planRow(p, orgId, facts, nowIso, cfg.settings)
   })
 
   const { data: routes, error: rErr } = await db.from('campaign_routes').select('source_key').eq('org_id', orgId).eq('active', true)
@@ -610,7 +699,8 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
   const blockedBy = listeningRoutes(((routes ?? []) as any[]).map((r) => String(r.source_key)),
     Array.from(new Set(plans.flatMap((p) => p.tagsWritten))), [cyy.stages.get('Registered')!.id])
 
-  return { read, plans, summary: summarise(read, plans), blockedBy, problem: null, registeredStageId: cyy.stages.get('Registered')!.id }
+  return { read, plans, summary: summarise(read, plans, cfg.settings.versions), blockedBy, problem: null, problemDetail: null,
+    registeredStageId: cyy.stages.get('Registered')!.id, settings: cfg.settings }
 }
 
 // ─── Database: writes ────────────────────────────────────────────────────────────────────────────────────────────

@@ -19,7 +19,7 @@ import { withStaff, requireOrg, bad } from '@/lib/api-guard'
 import { planImport, writeImport, writesNothing, serverProject, type ImportPlan } from '@/lib/ads/klaviyo-import'
 import { writeGate, gateText } from '@/lib/ads/contract'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
-import { planCallTasks, writeCallTasks, newContactTasks, type CallTaskPlan } from '@/lib/ads/call-tasks'
+import { planCallTasks, writeCallTasks, type CallTaskPlan } from '@/lib/ads/call-tasks'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
@@ -31,12 +31,15 @@ const PROBLEMS: Record<string, string> = {
   pipeline_missing: 'The Choose Your Year Dec 15 pipeline is not set up in this workspace yet (migration hub_255).',
   tables_missing: 'The attribution tables are not set up yet (migration hub_255).',
   attribution_unreadable: 'The attribution table could not be read. Try again.',
+  settings_malformed: 'The Choose Your Year settings (hub_cyy) are malformed, so nothing can be imported until they are fixed:',
 }
 
-/** The call tasks this import would create: matched contacts by the full rule, new rows with a phone and no enrollment. */
-function callView(c: CallTaskPlan, plan: ImportPlan) {
-  const fresh = c.assignee ? newContactTasks(plan.plans.filter((p) => p.create).map((p) => ({ phone: (p.create!.phone as string | null) ?? null, existingClient: p.existingClient }))) : 0
-  return { off: c.off, would_create: c.rows.length + fresh, blocked: c.blocked }
+/**
+ * The call tasks this import would create: matched contacts by the full rule, which now needs a qualified lead (attended
+ * and Q2 ready now or in the next few months). A contact this import creates has not attended, so it never gets one.
+ */
+function callView(c: CallTaskPlan) {
+  return { off: c.off, would_create: c.rows.length, blocked: c.blocked, would_close: c.close.length }
 }
 const matchedIds = (plan: ImportPlan) => plan.plans.map((p) => p.contactId).filter((x): x is string => !!x)
 
@@ -44,7 +47,9 @@ function view(plan: ImportPlan, hash: string) {
   return {
     environment: serverProject(),
     hash,
-    problem: plan.problem, problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null,
+    problem: plan.problem, problem_text: plan.problem ? [PROBLEMS[plan.problem] ?? plan.problem, plan.problemDetail].filter(Boolean).join(' ') : null,
+    page_versions: (plan.settings?.versions ?? []).map((v) => ({ effective_at: v.effective_at, consent_version: v.consent_version ?? null, sms_kind: v.sms_kind })),
+    extra_hook_codes: plan.settings?.extraHookCodes ?? [],
     blocked_by: plan.blockedBy,
     headers: { unrecognised: plan.read.headers.unrecognised, missing_required: plan.read.headers.missingRequired,
       missing_expected: plan.read.headers.missingExpected, ignored: plan.read.headers.ignored, has_email_state_column: plan.read.hasEmailStateColumn },
@@ -78,7 +83,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (mode === 'preview') {
     let call_tasks: ReturnType<typeof callView> | null = null
     if (!plan.problem) {
-      try { call_tasks = callView(await planCallTasks(ctx.db, orgId, await loadCyySettings(ctx.db, orgId).catch(() => null), matchedIds(plan)), plan) }
+      try { call_tasks = callView(await planCallTasks(ctx.db, orgId, await loadCyySettings(ctx.db, orgId).catch(() => null), matchedIds(plan))) }
       catch (e) { console.error(`[klaviyo-import] call tasks preview org=${orgId} failed: ${(e as Error).message}`) }
     }
     return NextResponse.json({ ok: true, mode, ...view(plan, hash), call_tasks })
@@ -88,7 +93,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   const project = serverProject()
   const gate = writeGate(project, body?.confirm)
   if (!gate.ok) return NextResponse.json({ error: gateText(gate.reason, project), environment: project }, { status: 403 })
-  if (plan.problem) return NextResponse.json({ error: PROBLEMS[plan.problem] ?? plan.problem, ...view(plan, hash) }, { status: 409 })
+  if (plan.problem) { const v = view(plan, hash); return NextResponse.json({ error: v.problem_text, ...v }, { status: 409 }) }
   if (plan.blockedBy.length) {
     return NextResponse.json({ error: 'A campaign route listens on a tag or stage this import writes, so importing would enroll people. Turn those routes off first.',
       ...view(plan, hash) }, { status: 409 })
@@ -99,9 +104,9 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     // one more "write only what is missing" step: the call tasks (off while hub_cyy.call_assignee_email is unset)
     const ct = await planCallTasks(ctx.db, orgId, await loadCyySettings(ctx.db, orgId).catch(() => null), [...matchedIds(plan), ...result.createdIds])
     const tasks = await writeCallTasks(ctx.db, ct)
-    console.info(`[klaviyo-import] call tasks org=${orgId} created=${tasks.created} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
-    const nothing = plan.plans.every(writesNothing) && !tasks.created
-    return NextResponse.json({ ok: true, mode, nothing_written: nothing, result, call_tasks: { off: ct.off, created: tasks.created, errors: tasks.errors }, ...view(plan, hash) })
+    console.info(`[klaviyo-import] call tasks org=${orgId} created=${tasks.created} closed=${tasks.closed} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
+    const nothing = plan.plans.every(writesNothing) && !tasks.created && !tasks.closed
+    return NextResponse.json({ ok: true, mode, nothing_written: nothing, result, call_tasks: { off: ct.off, created: tasks.created, closed: tasks.closed, errors: tasks.errors }, ...view(plan, hash) })
   } catch (e) {
     console.error(`[klaviyo-import] write org=${orgId} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'The import stopped part way. Run the same file again: rows already written are skipped.' }, { status: 500 })
