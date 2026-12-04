@@ -15,6 +15,8 @@ export interface RenderInput {
   orgName: string
   unsubscribeUrl: string | null
   assetUrl: string | null
+  /** email only: the inbox preview line, emitted as a hidden preheader at the top of the HTML (hub_259). Optional. */
+  previewText?: string | null
 }
 
 export interface Rendered { subject: string; html: string; text: string }
@@ -28,6 +30,30 @@ export function htmlToText(html: string): string {
 }
 
 export const SMS_STOP_LINE = 'Reply STOP to opt out.'
+
+// ─── auto-linking (Dec 4 2026 ruling, hub-campaigns-chat-inbox 014 item 2) ─────────────────────────────────────
+// A bare http(s) URL in a marketing email body becomes a link in the HTML part. Only URLs the staff wrote in the
+// template (including links filled in before rendering, such as the booking link) are linked: they are marked
+// before merge values go in, so a URL inside a contact's name or other merge value stays plain text. An existing
+// anchor, and anything inside a tag, is left exactly as written. The plain-text part is unchanged.
+const BARE_URL = /https?:\/\/[^\s<>"'`]+/g
+const URL_TRAIL = /[.,;:!?)\]]+$/
+const MARK = /\uE000(\d+)\uE001/g
+const noMarks = (s: string) => s.replace(/[\uE000\uE001]/g, '')
+
+/** Pure: the template with each bare URL replaced by a marker, and the URLs in order. */
+export function markLinks(template: string, looksHtml: boolean): { template: string; urls: string[] } {
+  const urls: string[] = []
+  const mark = (seg: string) => seg.replace(BARE_URL, (m) => {
+    const trail = URL_TRAIL.exec(m)?.[0] ?? ''
+    urls.push(trail ? m.slice(0, -trail.length) : m)
+    return `\uE000${urls.length - 1}\uE001${trail}`
+  })
+  if (!looksHtml) return { template: mark(noMarks(template)), urls }
+  // odd pieces are an anchor element or a tag: kept as written
+  const pieces = noMarks(template).split(/(<a\b[\s\S]*?<\/a\s*>|<[^>]*>)/i)
+  return { template: pieces.map((p, k) => (k % 2 ? p : mark(p))).join(''), urls }
+}
 
 /** The marketing email footer, in Cameron's words (Dec 4 2026). */
 export const MARKETING_FOOTER_SENTENCE = "As part of our mission we strive to bring you more value and resources. If there is anything you're interested in learning more about, please feel free to message or email us."
@@ -64,14 +90,29 @@ export function renderStep(i: RenderInput): Rendered {
   }
 
   const looksHtml = /<[a-z][\s\S]*>/i.test(template)
+  const linked = i.kind === 'marketing' ? markLinks(template, looksHtml) : { template, urls: [] as string[] }
+  // merge values never carry a link marker, so only the template's own URLs become links
+  const cv = { ...c, first_name: noMarks(c.first_name || ''), last_name: noMarks(c.last_name || ''), email: noMarks(c.email || ''),
+    phone: noMarks(c.phone || ''), stage_name: noMarks(c.stage_name || '') } as MergeContact
+  const org = noMarks(i.orgName)
   const escaped = {
-    first_name: escapeHtml(c.first_name || ''), last_name: escapeHtml(c.last_name || ''), email: escapeHtml(c.email || ''),
-    phone: escapeHtml(c.phone || ''), stage_name: escapeHtml(c.stage_name || ''),
+    first_name: escapeHtml(cv.first_name || ''), last_name: escapeHtml(cv.last_name || ''), email: escapeHtml(cv.email || ''),
+    phone: escapeHtml(cv.phone || ''), stage_name: escapeHtml(cv.stage_name || ''),
   } as MergeContact
   let html = looksHtml
-    ? resolveMergeTags(template, escaped, escapeHtml(i.orgName))
-    : plain.split(/\n{2,}/).map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('')
+    ? resolveMergeTags(linked.template, escaped, escapeHtml(org))
+    : resolveMergeTags(linked.template, cv, org).split(/\n{2,}/).map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('')
+  html = html.replace(MARK, (_, n: string) => {
+    // a plain-text template's URL is escaped here; an HTML template's URL is already written as HTML
+    const u = linked.urls[Number(n)] ?? ''
+    const shown = looksHtml ? u : escapeHtml(u)
+    return `<a href="${shown}">${shown}</a>`
+  })
   let text = looksHtml ? htmlToText(plain) : plain
+  const preview = (i.previewText ?? '').trim()
+  if (preview) {
+    html = `<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px">${escapeHtml(preview)}</div>${html}`
+  }
   if (i.kind === 'marketing') {
     // Cameron's ruling, Dec 4 2026 (coordinator-inbox 033 item 4): the sentence, then the postal address line, then
     // the unsubscribe link. Marketing email only; service email carries no footer.

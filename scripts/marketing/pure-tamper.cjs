@@ -23,6 +23,10 @@
 //   optout      readiness forgets the unsubscribe requirement        {Q1}
 //   footwhy     the footer sentence loses Cameron's wording            {R8}
 //   footaddr    the marketing footer loses its postal address line    {R9}
+//   nopreview   the preview text is not emitted as a preheader          {PH1}
+//   nolink      a bare URL in a plain-text marketing body is not linked {LK1}
+//   relink      an existing anchor's URL is wrapped in a second link   {LK2}
+//   mergelink   a URL inside a merge value (a contact's name) is linked {LK3}
 // TAMPER=1 runs every selector at once and must redden the union.
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that
 // was not declared; 2 unknown selector or a substitution that matched nothing;
@@ -47,18 +51,22 @@ const TAMPERS = {
   nostop: [['lib/marketing/render.ts', "export const SMS_STOP_LINE = 'Reply STOP to opt out.'", "export const SMS_STOP_LINE = 'Text us anytime.'"]],
   onefail: [['lib/marketing/watchdog.ts', "finished.length >= 2 && finished[0].ok === false && finished[1].ok === false", 'finished.length >= 1 && finished[0].ok === false']],
   unsubreq: [['lib/marketing/providers/resend.ts', "if (msg.kind === 'marketing' && !msg.unsubscribeUrl) return { refused: 'marketing_without_unsubscribe' }", '']],
-  noescape: [['lib/marketing/render.ts', 'resolveMergeTags(template, escaped, escapeHtml(i.orgName))', 'resolveMergeTags(template, c, i.orgName)']],
+  noescape: [['lib/marketing/render.ts', 'resolveMergeTags(linked.template, escaped, escapeHtml(org))', 'resolveMergeTags(linked.template, cv, org)']],
   stopmerged: [['lib/marketing/render.ts', '!/reply stop/i.test(template))', '!/reply stop/i.test(plain))']],
   connected: [['lib/marketing/ui-logic.ts', ': i.lines < 1 ?', ': false ?']],
   nocap: [['lib/marketing/entry-events.ts', 'if (count <= ENTRY_CAP_PER_RUN) return null', 'return null']],
   optout: [['lib/marketing/ui-logic.ts', 'ok: !marketingEmail || i.unsubscribeReady,', 'ok: true,']],
   footwhy: [['lib/marketing/render.ts', "please feel free to message or email us.\"", "or you asked to hear from us.\""]],
+  nopreview: [['lib/marketing/render.ts', "  if (preview) {\n    html = `<div", "  if (false) {\n    html = `<div"]],
+  nolink: [['lib/marketing/render.ts', 'if (!looksHtml) return { template: mark(noMarks(template)), urls }', 'if (!looksHtml) return { template: noMarks(template), urls }']],
+  relink: [['lib/marketing/render.ts', '.split(/(<a\\b[\\s\\S]*?<\\/a\\s*>|<[^>]*>)/i)', '.split(/(<[^>]*>)/i)']],
+  mergelink: [['lib/marketing/render.ts', "markLinks(template, looksHtml)", "markLinks(resolveMergeTags(template, c, i.orgName), looksHtml)"]],
   footaddr: [
     ['lib/marketing/render.ts', '<br>${escapeHtml(MARKETING_FOOTER_ADDRESS)}', ''],
     ['lib/marketing/render.ts', '\\n${MARKETING_FOOTER_ADDRESS}', ''],
   ],
 }
-const RED_OF = { flagson: ['F1'], placeholder: ['P1'], svixopen: ['S3'], redirect: ['U2', 'U3', 'U4'], nostop: ['R2'], onefail: ['W4'], unsubreq: ['RS1'], noescape: ['R6'], stopmerged: ['R7'], connected: ['K3'], optout: ['Q1'], nocap: ['K5'], footwhy: ['R8'], footaddr: ['R9'] }
+const RED_OF = { flagson: ['F1'], placeholder: ['P1'], svixopen: ['S3'], redirect: ['U2', 'U3', 'U4'], nostop: ['R2'], onefail: ['W4'], unsubreq: ['RS1'], noescape: ['R6'], stopmerged: ['R7'], connected: ['K3'], optout: ['Q1'], nocap: ['K5'], footwhy: ['R8'], footaddr: ['R9'], nopreview: ['PH1'], nolink: ['LK1'], relink: ['LK2'], mergelink: ['LK3'] }
 
 const sel = process.env.TAMPER || ''
 const active = sel === '1' ? Object.keys(TAMPERS) : sel ? sel.split(',') : []
@@ -164,6 +172,24 @@ check('R8', e1.text.includes(`\n\n${FOOT_SENTENCE}\n`) && e1.html.includes(FOOT_
   && !/asked to hear from/.test(e1.text + e1.html), { text: e1.text, html: e1.html })
 check('R9', e1.text.endsWith(`\n${FOOT_ADDRESS}\nUnsubscribe: https://h/u?t=1`) && e1.html.includes(`<br>${FOOT_ADDRESS}<br><a href="https://h/u?t=1">`)
   && e1.html.indexOf(FOOT_ADDRESS) > e1.html.indexOf('<hr') && !e2.html.includes(FOOT_ADDRESS) && !e2.text.includes(FOOT_ADDRESS), { text: e1.text, html: e1.html, service: e2.html })
+// preview text (hub_259, inbox 014 item 1): a hidden preheader at the very top of the HTML, escaped, never in the
+// plain-text part; no preview, no preheader
+const pv = renderStep({ channel: 'email', kind: 'marketing', subject: 's', body: 'Hello', contact: person, orgName: 'NP', unsubscribeUrl: null, assetUrl: null, previewText: 'A free hour & more' })
+check('PH1', pv.html.startsWith('<div style="display:none;') && pv.html.includes('>A free hour &amp; more</div><p>Hello</p>')
+  && !pv.text.includes('A free hour') && !e1.html.includes('display:none'), { html: pv.html, text: pv.text })
+// auto-linking (inbox 014 item 2): a bare URL in a marketing body becomes an anchor with the same href in the HTML;
+// trailing punctuation stays outside; the plain-text part is unchanged
+const lk1 = renderStep({ channel: 'email', kind: 'marketing', subject: 's', body: 'Seat: https://c.example/?a=1&b=2.', contact: person, orgName: 'NP', unsubscribeUrl: null, assetUrl: null })
+check('LK1', lk1.html.startsWith('<p>Seat: <a href="https://c.example/?a=1&amp;b=2">https://c.example/?a=1&amp;b=2</a>.</p>')
+  && lk1.text.startsWith('Seat: https://c.example/?a=1&b=2.') && !lk1.text.includes('<a'), { html: lk1.html, text: lk1.text })
+// an existing anchor, and a URL inside a tag, are left exactly as written
+const ANCHOR = '<a href="https://a.example/x">https://a.example/x</a>', IMG = '<img src="https://i.example/p.png">'
+const lk2 = renderStep({ channel: 'email', kind: 'marketing', subject: 's', body: `<p>Go ${ANCHOR} ${IMG}</p>`, contact: person, orgName: 'NP', unsubscribeUrl: null, assetUrl: null })
+check('LK2', lk2.html.startsWith(`<p>Go ${ANCHOR} ${IMG}</p>`) && (lk2.html.match(/<a /g) ?? []).length === 1, lk2.html)
+// only the staff's own URLs are linked: a URL inside a merge value stays text, and service email is not linked
+const lk3 = renderStep({ channel: 'email', kind: 'marketing', subject: 's', body: '<p>Hi {{first_name}}</p>', contact: { ...person, first_name: 'https://evil.example' }, orgName: 'NP', unsubscribeUrl: null, assetUrl: null })
+const lk3s = renderStep({ channel: 'email', kind: 'service', subject: 's', body: 'See https://c.example', contact: person, orgName: 'NP', unsubscribeUrl: null, assetUrl: null })
+check('LK3', lk3.html.startsWith('<p>Hi https://evil.example</p>') && !lk3.html.includes('href="https://evil') && lk3s.html === '<p>See https://c.example</p>', { marketing: lk3.html, service: lk3s.html })
 // watchdog
 const t0 = new Date('2026-10-01T12:00:00Z')
 const run = (min, ok) => ({ job: 'campaign-steps', started_at: new Date(t0.getTime() - min * 60000).toISOString(), finished_at: new Date(t0.getTime() - min * 60000 + 1000).toISOString(), ok })

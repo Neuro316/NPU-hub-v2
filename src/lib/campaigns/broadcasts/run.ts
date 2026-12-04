@@ -130,7 +130,7 @@ async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, links: LinkS
     const unsubscribeUrl = token ? `${deps.appUrl.replace(/\/+$/, '')}/api/email/unsubscribe?t=${token}` : null
     const r = renderStep({ channel: 'email', kind: 'marketing', subject: applyLinks(step.subject ?? '', links.links) || null, body: applyLinks(step.body || '', links.links),
       contact: { first_name: contact?.first_name ?? '', last_name: contact?.last_name ?? '', email: contact?.email ?? '', phone: contact?.phone ?? '' } as any,
-      orgName, unsubscribeUrl, assetUrl: null })
+      orgName, unsubscribeUrl, assetUrl: null, previewText: b.preview_text ?? null })
     await store.storeRendered(sid, r.subject || null, r.html)
     // a booking link that did not resolve, or a booking tag left unfilled, is never sent with a blank link, live or
     // dry run (the way engine.ts records an unresolved link)
