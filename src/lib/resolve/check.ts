@@ -31,30 +31,16 @@ export const resolvedClearText = (reason: string) => reason.slice(RESOLVED_PREFI
 /** Pure: whether a live row of `rowScope` keeps the contact quiet for a monitor asking about `scope`. */
 export const covers = (rowScope: string, scope: Scope) => rowScope === 'all' || rowScope === scope
 
-/** What reopens a live resolve, by its scope: something new from the person ON THE CHANNEL IT WAS ABOUT (hub-ops inbox
- *  006, Shane 2026-12-04). A text_waiting resolve is about a text thread: only a new inbound text or an inbound call
- *  reopens it, never an email (four emails kept undoing one text resolve and the Slack alert came back each time). The
- *  other scopes are about the person as a whole: a text, a call or an email reopens them, as before. */
-export type ReopenChannel = 'text' | 'call' | 'email'
-export const REOPEN_CHANNELS: Record<Scope, readonly ReopenChannel[]> = {
-  text_waiting: ['text', 'call'],
-  touchpoint: ['text', 'call', 'email'],
-  speed_to_lead: ['text', 'call', 'email'],
-  all: ['text', 'call', 'email'],
-}
-
-/** Something new from the contact since `since`, on one of `channels`: an inbound text, an inbound call, or an email
- *  from their address. */
-async function inboundSince(db: SupabaseClient, contactId: string, since: string, channels: readonly ReopenChannel[]): Promise<boolean> {
-  const { data: convs } = channels.includes('text') ? await db.from('conversations').select('id').eq('contact_id', contactId) : { data: [] as any[] }
+/** Something new from the contact since `since`: an inbound text, an inbound call, or an email from their address. */
+async function inboundSince(db: SupabaseClient, contactId: string, since: string): Promise<boolean> {
+  const { data: convs } = await db.from('conversations').select('id').eq('contact_id', contactId)
   const ids = ((convs ?? []) as any[]).map((c) => c.id)
   if (ids.length) {
     const { data: t } = await db.from('crm_messages').select('id').in('conversation_id', ids).eq('direction', 'inbound').gt('created_at', since).limit(1)
     if ((t ?? []).length) return true
   }
-  const { data: k } = !channels.includes('call') ? { data: [] as any[] } : await db.from('call_logs').select('id').eq('contact_id', contactId).eq('direction', 'inbound').gt('created_at', since).limit(1)
+  const { data: k } = await db.from('call_logs').select('id').eq('contact_id', contactId).eq('direction', 'inbound').gt('created_at', since).limit(1)
   if ((k ?? []).length) return true
-  if (!channels.includes('email')) return false
   const { data: c } = await db.from('contacts').select('email').eq('id', contactId).maybeSingle()
   const email = String((c as any)?.email ?? '').trim().toLowerCase()
   if (email.includes('@')) {
@@ -87,9 +73,8 @@ async function orgsOf(db: SupabaseClient, ids: string[]): Promise<string[]> {
 
 /**
  * THE check: of these contacts, the ones resolved for `scope` right now: any card of the same person (THE duplicate
- * rule) has a live row of that scope or 'all'. Something new from the person (on any of their cards) since resolved_at,
- * on a channel that reopens that row's scope (REOPEN_CHANNELS), reopens the person's rows here ('new_inbound') and they
- * do not count. Before hub_250 nothing is resolved.
+ * rule) has a live row of that scope or 'all'. Something new from the person (on any of their cards) since resolved_at
+ * reopens the person's rows here ('new_inbound') and they do not count. Before hub_250 nothing is resolved.
  */
 export async function liveResolutions(db: SupabaseClient, contactIds: string[], scope: Scope, now = Date.now(), people?: SamePerson): Promise<Set<string>> {
   const ids = Array.from(new Set(contactIds.filter((id) => typeof id === 'string' && id)))
@@ -105,7 +90,7 @@ export async function liveResolutions(db: SupabaseClient, contactIds: string[], 
   for (const r of rows.filter((x) => asked.has(x.contact_id))) {
     if (lifted.has(r.id)) continue
     let fresh = false
-    for (const card of cardsOf(groups, r.contact_id)) if (await inboundSince(db, card, r.resolved_at, REOPEN_CHANNELS[r.scope as Scope] ?? REOPEN_CHANNELS.all)) { fresh = true; break }
+    for (const card of cardsOf(groups, r.contact_id)) if (await inboundSince(db, card, r.resolved_at)) { fresh = true; break }
     if (fresh) {
       for (const id of await reopenGroup(db, r, 'new_inbound', { id: null, name: 'A new message from the contact' }, now, groups)) lifted.add(id)
       continue

@@ -36,11 +36,6 @@
 //                          the touchpoint raise stays quiet for both; a row on one card alone (before this rule) covers the other
 //   R_GROUP_REOPEN         Reopen of one card's row reopens the person's rows on both cards ('manual', an entry each), and
 //                          neither card is resolved after
-//   R_TEXT_IGNORES_EMAIL   hub-ops inbox 006: a text_waiting resolve is NOT reopened by an email from the person (four emails
-//                          kept undoing one, production 2026-12-03 and 04): still live, the alert still quiet
-//   R_TEXT_REOPENS_TEXT    a text_waiting resolve IS reopened by a new inbound text ('new_inbound')
-//   R_TEXT_REOPENS_CALL    a text_waiting resolve IS reopened by an inbound call ('new_inbound')
-//   R_TOUCH_REOPENS_EMAIL  a touchpoint resolve is still reopened by an email from the person, as before
 //   R_MERGE_CARRIES        a merge carries the merged card's live resolution to the survivor (a row when it has none, same
 //                          reason and resolved_at), reopens the merged card's row ('manual', a timeline note, nothing put back),
 //                          leaves one live row per scope after the repoint, and the merge route does it before the repoint
@@ -61,11 +56,7 @@
 //   onecard      a resolve writes a row for the clicked card only               {R_GROUP_RESOLVE}
 //   reopenone    Reopen reopens the clicked card's row only                     {R_GROUP_REOPEN}
 //   nocarry      a merge carries nothing                                        {R_MERGE_CARRIES}
-//   textnoreopen a text does not reopen text_waiting                             {R_TEXT_REOPENS_TEXT}
-//   callnoreopen a call does not reopen text_waiting                             {R_TEXT_REOPENS_CALL}
-//   emailreopens an email reopens text_waiting                                   {R_TEXT_IGNORES_EMAIL}
-//   touchnoemail an email does not reopen touchpoint                             {R_TOUCH_REOPENS_EMAIL}
-// TAMPER=1 reddens the sum (20).
+// TAMPER=1 reddens the sum (16).
 const H = require('../agent/lib/harness.cjs')
 
 const RR = 'lib/resolve/rules.ts', CK = 'lib/resolve/check.ts', TA = 'lib/touchpoints/text-alerts.ts', RUN = 'lib/touchpoints/run.ts'
@@ -75,12 +66,7 @@ const TAMPERS = {
   textposts: [[TA, '  const waiting = found.filter((w) => !resolved.has(w.contactId))', '  const waiting = found']],
   touchraise: [[RUN, '  candidates = candidates.filter((c) => !resolved.has(c.contactId))\n', '']],
   stlscan: [[SCAN, '    if (resolved.has(c.id)) continue\n', '']],
-  noreopen: [[CK, "  all: ['text', 'call', 'email'],", '  all: [],']],
-  // the next three edit one line in turn; each anchor survives the ones before it, so TAMPER=1 applies all three
-  textnoreopen: [[CK, "  text_waiting: ['text',", '  text_waiting: [']],
-  callnoreopen: [[CK, "'call'],\n  touchpoint:", '],\n  touchpoint:']],
-  emailreopens: [[CK, '  text_waiting: [', "  text_waiting: ['email', "]],
-  touchnoemail: [[CK, "  touchpoint: ['text', 'call', 'email'],", "  touchpoint: ['text', 'call'],"]],
+  noreopen: [[CK, '    for (const card of cardsOf(groups, r.contact_id)) if (await inboundSince(db, card, r.resolved_at)) { fresh = true; break }', '']],
   manualnoop: [[RR, "await reopenRow(db, data as any, 'manual',", "await reopenRow(db, data as any, 'new_inbound',"]],
   norestore: [[CK, '  const restored = opts.restore === false ? 0 : await restoreCleared(db, row, now)', '  const restored = 0']],
   onecard: [[RR, '  for (const card of cards.filter((id) => id !== contactId)) {', '  for (const card of [] as string[]) {']],
@@ -97,8 +83,7 @@ const RED_OF = { notimeline: ['R_RESOLVE_WRITES'], textposts: ['R_CLEARS_TEXT'],
   noreopen: ['R_REOPENS_ON_INBOUND'], manualnoop: ['R_REOPEN_MANUAL'], noreturning: ['R_RETURNING_CHIP'], rawassignee: ['R_TASK_FK_FALLBACK'],
   perlogin: ['R_SHARED_ACROSS_USERS'], noreturnrow: ['R_RESOLVE_RETURNS_ROW'], cardhides: ['R_CARD_SHOWS_RESOLVED'],
   norestore: ['R_REOPEN_RESTORES'], resolvedblocks: ['R_RERAISE_AFTER_RESOLVE'],
-  onecard: ['R_GROUP_RESOLVE'], reopenone: ['R_GROUP_REOPEN'], nocarry: ['R_MERGE_CARRIES'],
-  textnoreopen: ['R_TEXT_REOPENS_TEXT'], callnoreopen: ['R_TEXT_REOPENS_CALL'], emailreopens: ['R_TEXT_IGNORES_EMAIL'], touchnoemail: ['R_TOUCH_REOPENS_EMAIL'] }
+  onecard: ['R_GROUP_RESOLVE'], reopenone: ['R_GROUP_REOPEN'], nocarry: ['R_MERGE_CARRIES'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-resolve')
 const load = H.install(out)
@@ -262,30 +247,6 @@ const live = (T, c, scope, now = NOW + 60_000) => check.liveResolutions(memDb(T)
     const f = { contactId: C(6), kind: 'text_no_reply', key: `${C(6)}:text_no_reply:m6`, triggerId: 'm6', since: at(NOW + 5 * 60_000), detail: { message_id: 'm6' } }
     const raised = await run.raiseCandidates(d, [f], new Set(), new Map([[C(6), 'P6']]))
     ok('R_REOPENS_ON_INBOUND', before && !after && row.reopened_at && row.reopened_reason === 'new_inbound' && raised === 1, { before, after, reason: row.reopened_reason, raised })
-  }
-
-  // hub-ops inbox 006: a resolve reopens only on the channel it was about
-  {
-    const later = (min) => at(NOW + min * 60_000)
-    const reopenedBy = async (n, scope, add) => {
-      const T = world()
-      T.conversations.push({ id: `cv${n}`, org_id: ORG, contact_id: C(n), line_e164: null, last_message_at: ago(1) })
-      await res(T, { contactId: C(n), scope, reason: 'handled_elsewhere' })
-      add(T)
-      const still = (await live(T, C(n), scope, NOW + 10 * 60_000)).has(C(n))
-      return { still, reason: T.hub_contact_resolutions[0].reopened_reason ?? null }
-    }
-    const email = (n) => (T) => T.hub_mail_messages.push({ id: `em${n}`, connection_id: 'box', from_address: `p${n}@example.com`, received_at: later(5) })
-    const text = (n) => (T) => T.crm_messages.push({ id: `tx${n}`, conversation_id: `cv${n}`, direction: 'inbound', status: 'received', created_at: later(5), body: 'hi' })
-    const call = (n) => (T) => T.call_logs.push({ id: `cl${n}`, contact_id: C(n), direction: 'inbound', created_at: later(5) })
-    const e1 = await reopenedBy(1, 'text_waiting', email(1))
-    ok('R_TEXT_IGNORES_EMAIL', e1.still && e1.reason === null, e1)
-    const t2 = await reopenedBy(2, 'text_waiting', text(2))
-    ok('R_TEXT_REOPENS_TEXT', !t2.still && t2.reason === 'new_inbound', t2)
-    const c3 = await reopenedBy(3, 'text_waiting', call(3))
-    ok('R_TEXT_REOPENS_CALL', !c3.still && c3.reason === 'new_inbound', c3)
-    const e4 = await reopenedBy(4, 'touchpoint', email(4))
-    ok('R_TOUCH_REOPENS_EMAIL', !e4.still && e4.reason === 'new_inbound', e4)
   }
 
   // R_REOPEN_MANUAL
