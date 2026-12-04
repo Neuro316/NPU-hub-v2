@@ -10,11 +10,18 @@ interface Cols {
   registrants: number; attendees: number; show_rate: number | null; qualified: number; booked: number; held: number
   close_rate: number | 'n/a'; buyers: number; spend: number | null; cost_per_booked_call: number | null
   outside: { booked: number; held: number; buyers: number }
+  margin: Margin
 }
+interface Margin { revenue: number; no_amount: number; delivery: number; ad_spend: number | null; kept: number }
 interface Spend { total: number; byHook: Record<string, number> }
+interface Clock { median_minutes: number | null; within_24h: number | null; called: number }
+export interface Speed {
+  persons: number; left_out: { total: number; do_not_call: number; existing_client: number; no_phone: number }
+  from_signup: Clock; from_arrival: Clock
+}
 export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null } & (
   | { state: 'unavailable'; reason: string }
-  | { state: 'waiting' | 'ready'; webinar_spend: Spend; row: Cols; hooks: (Cols & { hook: string })[] }
+  | { state: 'waiting' | 'ready'; webinar_spend: Spend; speed: Speed; row: Cols; hooks: (Cols & { hook: string })[] }
 )
 
 const DASH = '-'
@@ -52,6 +59,32 @@ function Waiting({ note }: { note?: string }) {
 function Outside({ o }: { o: Cols['outside'] }) {
   const parts = [o.booked && `${o.booked} booked`, o.held && `${o.held} held`, o.buyers && `${o.buyers} ${o.buyers === 1 ? 'buyer' : 'buyers'}`].filter(Boolean)
   return parts.length ? <> Outside the window, not counted: {parts.join(', ')}.</> : null
+}
+
+const kept = (v: number) => <span style={v < 0 ? { color: ERROR } : undefined}>{v < 0 ? `-${usd(-v)}` : usd(v)}</span>
+const noAmount = (n: number) => (n ? ` ${n} ${n === 1 ? 'enrollment has' : 'enrollments have'} no amount.` : '')
+
+/** "What we kept" for one webinar: revenue, delivery cost, ad spend, kept. Waiting shows ad spend only. */
+function Kept({ w }: { w: ScorecardEntry }) {
+  if (w.state === 'unavailable') return null
+  return (
+    <div className="border border-gray-100 rounded-lg p-3">
+      <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-1">What we kept, {w.label}</p>
+      {w.state === 'waiting' ? (
+        <p className="text-xs text-np-dark">Ad spend {usd(w.webinar_spend.total)}. <span className="text-gray-400 italic">waiting on import</span></p>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+            <div><p className="text-[10px] text-gray-500">Revenue</p><p className="font-semibold text-np-dark">{usd(w.row.margin.revenue)}</p></div>
+            <div><p className="text-[10px] text-gray-500">Delivery cost</p><p className="font-semibold text-np-dark">{usd(w.row.margin.delivery)}</p></div>
+            <div><p className="text-[10px] text-gray-500">Ad spend</p><p className="font-semibold text-np-dark">{usd(w.row.margin.ad_spend)}</p></div>
+            <div><p className="text-[10px] text-gray-500">Kept</p><p className="font-bold">{kept(w.row.margin.kept)}</p></div>
+          </div>
+          <p className="text-[10px] text-gray-400 mt-1">Revenue is the enrolled amounts of buyers inside the window. Delivery: Phase 1 cost per buyer, plus the Phase 2 and Phase 3 cohort costs divided by cohort size for a series buyer (an amount at or above the midpoint of the two prices).{noAmount(w.row.margin.no_amount)}</p>
+        </>
+      )}
+    </div>
+  )
 }
 
 export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEntry[]; windowDays: number }) {
@@ -102,6 +135,27 @@ export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEn
                         {w.state === 'waiting' ? <Waiting note={h.spend == null ? 'no spend' : `spend ${usd(h.spend)}`} /> : <Cells c={h} />}
                       </tr>
                     ))}
+                    {w.state === 'ready' && (
+                      <tr className="bg-gray-50/50">
+                        <td colSpan={9} className="px-2 py-2">
+                          <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-1">What we kept, by hook</p>
+                          <table className="w-full">
+                            <thead><tr>{['Hook', 'Revenue', 'Delivery cost', 'Ad spend', 'Kept'].map((x, i) => <th key={x} className={`${TH} ${i ? '' : 'text-left'}`}>{x}</th>)}</tr></thead>
+                            <tbody>
+                              {w.hooks.map((h) => (
+                                <tr key={h.hook} className="border-b border-gray-50">
+                                  <td className={`${TD} text-left pl-4`}>{h.hook}</td>
+                                  <td className={TD}>{usd(h.margin.revenue)}</td>
+                                  <td className={TD}>{usd(h.margin.delivery)}</td>
+                                  <td className={TD}>{usd(h.margin.ad_spend)}</td>
+                                  <td className={TD}>{kept(h.margin.kept)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </td>
+                      </tr>
+                    )}
                   </>
                 )}
               </Fragment>
@@ -113,6 +167,7 @@ export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEn
           </tbody>
         </table>
       </div>
+      {entries.map((w) => <Kept key={w.key} w={w} />)}
       <div className="text-[10px] text-gray-500 space-y-0.5">
         {entries.map((w) => w.state === 'unavailable' ? null : (
           <p key={w.key}>

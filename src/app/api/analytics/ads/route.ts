@@ -3,12 +3,14 @@
 //   GET ?range=7|30|90 (default 30): hub_ads settings, hook rows H0 to H6 and W1 with totals, the baseline by
 //     campaign_name, every campaign of the last 90 days with its spend (before the include filter), the import status
 //     and email health per send. Reads ad_spend_daily, org_settings, job_runs, message_sends, funnel_campaigns and
-//     contacts.email_unsubscribed_at, server side.
+//     contacts.email_unsubscribed_at, server side. ads: one line per ad in the range (by ad table, readiness marks).
 //     Plus scorecard: one entry per WEBINARS item (src/lib/ads/roi.ts), the eight columns over the whole webinar,
 //     ignoring range. Reads the webinar's pipeline cards, then only those contacts (id, email, phone, custom_fields,
 //     tags), their contact_attribution and ad_events rows (hub_255), the webinar's settings key and ad_spend_daily up
-//     to its start date. Writes nothing. Never calls hub_contact_facts or loadSamePerson (a whole-org contacts read).
+//     to its start date, and their outbound call_logs (speed to first call). Writes nothing. Never calls hub_contact_facts or loadSamePerson (a whole-org contacts read).
 //     A failed read or a missing pipeline or settings key gives that entry state 'unavailable'; the rest still loads.
+//   POST { action: 'capi' }: runs the Conversions API queue now (job ads-capi); sends nothing while hub_ads.capi_enabled
+//     is off, and with a test event code it sends to Meta's Test Events without marking any row.
 //   POST { action: 'import', days?: 1..90 }: runs the spend import now, recorded in job_runs as ads-spend. Without days
 //     it runs the scheduled plan (last 7 days, then the backfill from where it stopped).
 // The Neuro Progeny org is the only one with an ad account (META_AD_ACCOUNT_ID), so every read is for it.
@@ -18,10 +20,11 @@ import { withStaff, forbidden, bad } from '@/lib/api-guard'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
+import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import {
-  parseHubAds, spendTables, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, WEBINARS, SCORE_EVENTS,
+  parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, speedToFirstCall, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type WebinarSpend, type DatedSpend,
-  type ScoreContact, type ScoreAttribution, type ScoreEvent,
+  type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
 } from '@/lib/ads/roi'
 
 export const dynamic = 'force-dynamic'
@@ -105,7 +108,7 @@ export type ScorecardEntry = {
   key: string; label: string; show_rate_target: number; start_at: string | null
 } & (
   | { state: 'unavailable'; reason: string }
-  | ({ state: 'waiting' | 'ready'; webinar_spend: WebinarSpend } & Scorecard)
+  | ({ state: 'waiting' | 'ready'; webinar_spend: WebinarSpend; speed: Speed } & Scorecard)
 )
 
 class Unavailable extends Error {}
@@ -141,19 +144,22 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
     const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
       .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
     const ids = Array.from(new Set(cards.map((c) => c.contact_id)))
-    const contacts: ScoreContact[] = [], attribution: ScoreAttribution[] = [], events: ScoreEvent[] = []
+    const contacts: ScoreContact[] = [], attribution: ScoreAttribution[] = [], events: ScoreEvent[] = [], calls: CallRow[] = []
     for (const ch of chunked(ids)) {
-      const [c, a, e] = await Promise.all([
+      const [c, a, e, k] = await Promise.all([
         read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
         read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
-          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content').in('contact_id', ch).order('contact_id').range(x, y)),
-        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at')
-          .in('contact_id', ch).in('event', [...SCORE_EVENTS]).order('id').range(x, y)),
+          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at').in('contact_id', ch).order('contact_id').range(x, y)),
+        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at, value')
+          .in('contact_id', ch).in('event', ['lead', ...SCORE_EVENTS]).order('id').range(x, y)),
+        read<CallRow>('calls', (x, y) => db.from('call_logs').select('contact_id, started_at')
+          .eq('direction', 'outbound').in('contact_id', ch).order('id').range(x, y)),
       ])
-      contacts.push(...c); attribution.push(...a); events.push(...e)
+      contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
     }
-    const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend)
-    return { ...head, start_at: startAt, state: card.row.registrants ? 'ready' : 'waiting', webinar_spend: spend, ...card }
+    const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend, ads)
+    const speed = speedToFirstCall(contacts, attribution, events, calls, new Date())
+    return { ...head, start_at: startAt, state: card.row.registrants ? 'ready' : 'waiting', webinar_spend: spend, speed, ...card }
   } catch (e) {
     return { ...head, start_at: startAt, state: 'unavailable', reason: e instanceof Unavailable ? e.message : 'The scorecard could not be built.' }
   }
@@ -175,10 +181,11 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     // the whole webinar, independent of range; runs beside the reads below and never fails the response
     const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
 
-    const spend = await readAll<SpendLike & { date: string }>((a, b) => db.from('ad_spend_daily')
-      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
+    const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
+      .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported, reach, video_3s_plays')
       .eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since).order('date').order('id').range(a, b))
     const tables = spendTables(spend.rows, settings.campaign_name_include)
+    const ads = adTable(spend.rows, settings.campaign_name_include)
 
     const all90 = await readAll<{ campaign_name: string | null; spend: number | string }>((a, b) => db.from('ad_spend_daily')
       .select('campaign_name, spend').eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since90).order('id').range(a, b))
@@ -203,7 +210,7 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     return NextResponse.json({
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
-      campaigns,
+      ads, campaigns,
       status: {
         lastImportedAt, oldestDate, newestDate, lastRun,
         backfillReached: marker?.detail?.backfill_reached ?? null,
@@ -219,6 +226,16 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
 export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (!ctx.isSuperadmin) return forbidden(ONLY)
   const body = await req.json().catch(() => ({}))
+  if (body?.action === 'capi') {
+    try {
+      const { data, error } = await ctx.db.from('org_settings').select('setting_value').eq('org_id', NP_ORG).eq('setting_key', 'hub_ads').maybeSingle()
+      if (error) throw new Error('settings')
+      const r = await withJobRun(ctx.db, CAPI_JOB, () => sendConversions(ctx.db, parseHubAds((data as any)?.setting_value)))
+      return NextResponse.json({ rows: r.rows, ...r.detail })
+    } catch {
+      return NextResponse.json({ error: 'The Conversions API run failed. The job record has the reason.' }, { status: 500 })
+    }
+  }
   // days 1 to 90 imports exactly that many days; no days runs what the 6 AM cron runs (the last 7 days, then the
   // backfill from where it stopped), so the backfill can be finished from the page over several runs
   const days = body?.days === undefined || body?.days === null ? undefined : Number(body.days)
