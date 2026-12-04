@@ -33,7 +33,8 @@ export interface FollowupDeps {
   budgetMs?: number
 }
 export interface FollowupRunOut { drafted: number; needs_person: number; failed: number; waiting: number; skipped?: string }
-interface Ctx { db: SupabaseClient; orgId: string; now: number; owner: string; hubUrl: string }
+export interface DraftCtx { db: SupabaseClient; orgId: string; now: number; owner: string; hubUrl: string }
+type Ctx = DraftCtx
 
 const iso = (t: number) => new Date(t).toISOString()
 const lower = (s: unknown) => String(s ?? '').trim().toLowerCase()

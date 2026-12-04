@@ -26,6 +26,10 @@
 //   F_FAIL_REVERT     a send that fails puts the draft back to pending with its text, and the card stays open
 //   F_MAIL_TAB        the Mail section's Drafts tab (review.listDrafts) lists inbox reply drafts only: a follow-up draft on
 //                     the same mailbox is never listed
+//   F_CLIENT_SAFE     no 'use client' file in src reaches, through src/lib/touchpoints/, any src/lib/mail/ module or a node
+//                     built-in (node:crypto and the like): the browser bundle must never pull in Gmail or server code. The
+//                     import graph is walked statically: client files as written, lib files as compiled here (type-only
+//                     imports erased, as the bundler sees them)
 //
 //   inboundfirst their latest inbound message decides before our outbound         {F_LAST_OUTBOUND}
 //   replylast    reply cards follow the last-outbound rule                         {F_REPLY_SAME}
@@ -42,10 +46,11 @@
 //   nolesson     an edit is not marked as an edit                                  {F_LESSON}
 //   norevert     a failed send stays marked sent                                   {F_FAIL_REVERT}
 //   listfollowup the Drafts tab lists every kind                                   {F_MAIL_TAB}
-// TAMPER=1 reddens the sum (15).
+//   clientreach  check.ts imports the run again, and the run imports followup.ts   {F_CLIENT_SAFE}
+// TAMPER=1 reddens the sum (16).
 const H = require('../agent/lib/harness.cjs')
 
-const RV = 'lib/drafts/review.ts', CH = 'lib/touchpoints/channel.ts', FU = 'lib/touchpoints/followup.ts', FS = 'lib/touchpoints/followup-send.ts'
+const RUN = 'lib/touchpoints/run.ts', CK = 'lib/resolve/check.ts', RV = 'lib/drafts/review.ts', CH = 'lib/touchpoints/channel.ts', FU = 'lib/touchpoints/followup.ts', FS = 'lib/touchpoints/followup-send.ts'
 const TAMPERS = {
   inboundfirst: [[CH, "  const out = latest('outbound')\n", "  const out = latest('inbound') ?? latest('outbound')\n"]],
   replylast: [[CH, "  if (kind === 'text_no_reply') return { channel: 'sms', why: 'they texted us' }\n  if (kind === 'inbound_no_reply') return { channel: 'email', why: 'they emailed us' }\n", '']],
@@ -60,13 +65,15 @@ const TAMPERS = {
   nodnc: [[FS, "  if (await d.isDnc(row.org_id, contact)) return 'This contact is on the do not contact list. Nothing can be sent.'\n", '']],
   showprivate: [[FS, "const hidden = !!row && (row as any).channel === 'email' && !!(row as any).connection_id && !box", 'const hidden = false']],
   nolesson: [[FS, '{ ...(r.draft_shape ?? {}), edited: true }', '{ ...(r.draft_shape ?? {}) }']],
+  clientreach: [[CK, "from '@/lib/touchpoints/board'", "from '@/lib/touchpoints/run'"],
+    [RUN, "import type { FollowupRunOut, DraftCtx } from './followup'", "import { draftFollowups as staticDraft, type FollowupRunOut, type DraftCtx } from './followup'\nexport const STATIC_DRAFT = staticDraft"]],
   listfollowup: [[RV, ".eq('kind', 'support').neq('status', 'skipped')", ".neq('status', 'skipped')"]],
   norevert: [[FS, "    await db.from('hub_drafts').update({ status: 'pending', sent_at: null, reviewed_at: null, reviewed_by: null, updated_at: at }).eq('id', r.id).eq('status', 'sent')\n", '']],
 }
 const RED_OF = {
   inboundfirst: ['F_LAST_OUTBOUND'], replylast: ['F_REPLY_SAME'], nolink: ['F_BOOK_LINK'], noinbound: ['F_INBOUND_ONLY'], nonesms: ['F_NONE'],
   countengine: ['F_ENGINE_IGNORED'], autosent: ['F_RUN_DRAFTS_ONLY'], noclaim: ['F_ONE_SEND'], skipkeeps: ['F_SKIP'], noconsent: ['F_CONSENT'],
-  nodnc: ['F_DNC'], showprivate: ['F_PRIVATE'], nolesson: ['F_LESSON'], norevert: ['F_FAIL_REVERT'], listfollowup: ['F_MAIL_TAB'],
+  nodnc: ['F_DNC'], showprivate: ['F_PRIVATE'], nolesson: ['F_LESSON'], norevert: ['F_FAIL_REVERT'], listfollowup: ['F_MAIL_TAB'], clientreach: ['F_CLIENT_SAFE'],
 }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-followups')
@@ -222,7 +229,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     }
     const before = fetches.length
     const out = await run.runTouchpoints({ db: memDb(T), orgId: ORG, now: NOW, enrolledPipeline: 'enrolled', owner: OWNER, hubUrl: 'https://hub.example',
-      isTest: () => false, slack: async () => ({ ok: true, code: null }), followups: { model, mailbox, budgetMs: 60_000 } })
+      isTest: () => false, slack: async () => ({ ok: true, code: null }), followups: { draft: (ctx) => fu.draftFollowups(ctx, { model, mailbox, budgetMs: 60_000 }) } })
     const s = T.hub_touchpoint_situations[0]
     const d = T.hub_drafts.filter((x) => x.source_id === s?.id)
     check('F_RUN_DRAFTS_ONLY', out.raised === 1 && s?.task_id && d.length === 1 && d[0].status === 'pending' && !d[0].sent_at && d[0].kind === 'followup'
@@ -307,6 +314,50 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     const r = await review.listDrafts(memDb(T), { userId: OWNER, isSuperadmin: true }, [ORG])
     const ids = r.drafts.map((x) => x.id)
     check('F_MAIL_TAB', ids.length === 1 && ids[0] === 'ds', { ids })
+  }
+
+  // ══ the browser bundle: client files never reach Gmail or node built-ins through src/lib/touchpoints/ ══
+  {
+    const path = require('path'), fsx = require('fs')
+    const BUILTIN = new Set(require('module').builtinModules)
+    const isBuiltin = (m) => m.startsWith('node:') || BUILTIN.has(m)
+    const resolveFile = (base) => {
+      for (const c of [`${base}.js`, `${base}/index.js`]) if (fsx.existsSync(path.join(out, c))) return { kind: 'out', rel: c }
+      for (const c of [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}/index.tsx`, base]) if (fsx.existsSync(path.join(H.SRC, c)) && fsx.statSync(path.join(H.SRC, c)).isFile()) return { kind: 'src', rel: c }
+      return null
+    }
+    const key = (f) => f.rel.replace(/\.(js|tsx?)$/, '').replace(/\/index$/, '')
+    const depsOf = (f) => {
+      const text = fsx.readFileSync(path.join(f.kind === 'out' ? out : H.SRC, f.rel), 'utf8')
+      const specs = f.kind === 'out' ? Array.from(text.matchAll(/require\("([^"]+)"\)/g)).map((m) => m[1])
+        : Array.from(text.matchAll(/^\s*(?:import|export)\s+(?!type\b)(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/gm)).map((m) => m[1])
+      return specs.map((sp) => {
+        if (isBuiltin(sp)) return { builtin: sp }
+        if (sp.startsWith('@/')) return resolveFile(sp.slice(2))
+        if (sp.startsWith('.')) return resolveFile(path.posix.join(path.posix.dirname(f.rel), sp))
+        return null // a package: not followed
+      }).filter(Boolean)
+    }
+    const graph = new Map()
+    const walk = (f) => {
+      const k = key(f)
+      if (graph.has(k)) return
+      graph.set(k, [])
+      for (const d of depsOf(f)) { graph.get(k).push(d.builtin ? `builtin:${d.builtin}` : key(d)); if (!d.builtin) walk(d) }
+    }
+    const clients = []
+    const scan = (dir) => { for (const e of fsx.readdirSync(path.join(H.SRC, dir), { withFileTypes: true })) {
+      const rel = `${dir}/${e.name}`
+      if (e.isDirectory()) scan(rel)
+      else if (/\.tsx?$/.test(e.name) && /^\s*['"]use client['"]/.test(fsx.readFileSync(path.join(H.SRC, rel), 'utf8'))) clients.push({ kind: 'src', rel })
+    } }
+    for (const d of ['app', 'components', 'lib']) scan(d)
+    for (const c of clients) walk(c)
+    const reach = (from) => { const seen = new Set([from]); const st = [from]; while (st.length) { for (const n of graph.get(st.pop()) ?? []) if (!seen.has(n)) { seen.add(n); st.push(n) } } return seen }
+    const reached = new Set(); for (const c of clients) for (const n of reach(key(c))) reached.add(n)
+    const bad = []
+    for (const t of Array.from(reached).filter((n) => n.startsWith('lib/touchpoints/'))) for (const n of reach(t)) if (n.startsWith('lib/mail/') || n.startsWith('builtin:')) bad.push(`${t} -> ${n}`)
+    check('F_CLIENT_SAFE', clients.length > 50 && reached.has('lib/resolve/check') && bad.length === 0, { clients: clients.length, bad: Array.from(new Set(bad)).slice(0, 6) })
   }
 
   H.report(rows, active, RED_OF)

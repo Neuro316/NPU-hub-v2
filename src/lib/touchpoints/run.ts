@@ -17,15 +17,17 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { detect, courseworkCleared, type Contact, type Found } from './detect'
 import { textAlerts, type Line, type TextAlertOut } from './text-alerts'
-import { draftFollowups, type FollowupDeps, type FollowupRunOut } from './followup'
+// the drafting step arrives through RunDeps.followups only: a static import of followup.ts would pull Gmail and model
+// code into any bundle that reaches this file (q35 Part 2, the PR #106 preview build)
+import type { FollowupRunOut, DraftCtx } from './followup'
+import { REVIEW_COLUMN, TABLE, columnId } from './board'
 import { isResolvedClear, liveResolutions, resolvedClearText } from '@/lib/resolve/check'
 import { altEmails, groupPeople, last10 } from '@/lib/contacts/same-person'
 import {
   CLEARED, LOOKBACK_DAYS, NO_LONGER, PLAIN, SITUATIONS, digestDue, digestText, nyDayHour, severity, toRaise, whyLine, type SituationKind,
 } from './rules'
 
-export const REVIEW_COLUMN = 'Follow-ups to review'
-export const TABLE = 'hub_touchpoint_situations'
+export { REVIEW_COLUMN, TABLE, columnId }
 /** Cameron and Shane (Hub profiles): the daily suggestion goes to both. */
 export const DIGEST_RECIPIENTS = ['22456608-5f7d-495e-af02-7037fea125cc', 'ec05f3ea-99b3-455a-aefc-378f2e07d82a']
 const DAY = 86_400_000
@@ -56,9 +58,10 @@ export interface RunDeps {
   /** the unanswered text alert's channel post; without it (and lines) the alert does not run */
   slackChannel?: (orgId: string, channel: string, text: string) => Promise<{ ok: boolean; code: string | null }>
   lines?: (orgId: string) => Promise<Line[]>
-  /** q35 Part 2: the drafting core's model and mailbox access. With it, every open card without a follow-up draft gets
-   *  one (followup.ts), right after the cards are raised. Without it nothing is drafted. Nothing is ever sent here. */
-  followups?: FollowupDeps
+  /** q35 Part 2: the drafting step (followup-live.followupDeps, passed by the cron). With it, every open card without a
+   *  follow-up draft gets one (followup.ts), right after the cards are raised. Without it nothing is drafted. Nothing is
+   *  ever sent here. */
+  followups?: { draft: (ctx: DraftCtx) => Promise<FollowupRunOut> }
 }
 export interface RunOut { skipped?: string; raised: number; cleared: number; digest: string | null; counts: Record<string, number>; textAlert?: TextAlertOut; followups?: FollowupRunOut }
 
@@ -201,10 +204,6 @@ export async function ensureReviewColumn(db: SupabaseClient, orgId: string): Pro
   return (made as any).id
 }
 
-export async function columnId(db: SupabaseClient, orgId: string, title: string): Promise<string | null> {
-  const { data } = await db.from('kanban_columns').select('id').eq('org_id', orgId).eq('title', title).limit(1)
-  return (data as any[] | null)?.[0]?.id ?? null
-}
 
 /**
  * Raises one situation: a new row, or (reopenId) the same row again when it was cleared only because its contact was
@@ -306,7 +305,7 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   out.raised += await raiseCandidates(d, candidates, stillOpen, names)
 
   // q35 Part 2: the new cards (and any open card still without one) get their follow-up drafted now. Drafts only.
-  if (d.followups) out.followups = await draftFollowups({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl }, d.followups)
+  if (d.followups) out.followups = await d.followups.draft({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl })
 
   out.digest = await dailyDigest(d, out)
   if (d.slackChannel && d.lines) out.textAlert = await textAlerts({ db, orgId, now, hubUrl: d.hubUrl, slackChannel: d.slackChannel, lines: d.lines }, elig)

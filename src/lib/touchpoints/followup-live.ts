@@ -19,12 +19,14 @@ import { getOrgTwilioConfig, sendOrgSms, CLIENT_STAGES } from '@/lib/twilio-org'
 import { loadPositions } from '@/lib/pipelines/positions'
 import { getOrCreateConversation, logActivity, updateLastContacted } from '@/lib/crm-server'
 import type { SendDeps } from './followup-send'
-import type { FollowupDeps } from './followup'
+import { draftFollowups, type DraftCtx, type FollowupRunOut } from './followup'
 
 class SendFailed extends Error { constructor(public publicMessage: string) { super(publicMessage) } }
 
-export function followupDeps(db: SupabaseClient): FollowupDeps {
-  return { model: liveClient(), mailbox: liveMailboxes(db) }
+/** The drafting step the touchpoint run is given (RunDeps.followups). Server routes only. */
+export function followupDeps(db: SupabaseClient): { draft: (ctx: DraftCtx) => Promise<FollowupRunOut> } {
+  const deps = { model: liveClient(), mailbox: liveMailboxes(db) }
+  return { draft: (ctx) => draftFollowups(ctx, deps) }
 }
 
 export function liveSmsSender(db: SupabaseClient): SendDeps['sendSms'] {
