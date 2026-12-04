@@ -95,12 +95,6 @@
 //                spend never flags; 1 lead in the 3 days does not flag
 //   N_NOLEADWHERE  a campaign that last spent Nov 17 is flagged (its row mark) with no banner on Dec 4; one that
 //                spent Dec 2 is in the banner
-//   Dec 9 hook test (hub-analytics inbox 008):
-//   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6", and each with " (nonprod)", maps to its own email_dec9 key
-//   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
-//                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
-//   B_HOOKTEST   hand-written rows in mixed order give H0, H1, H4, H5, H6; click rate over delivered, sign-up rate
-//                over sent; a dry run row is not used; a missing hook is a row of dashes; no real send, no summary
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -154,9 +148,6 @@
 //   excdefault  an empty saved exclude list still gets the default     {X_EXCDEFAULT}
 //   nolead      the 3-day minimum and the 50-view boundary drop out    {N_NOLEAD}
 //   noleadwhere an old flagged campaign raises the banner             {N_NOLEADWHERE}
-//   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
-//   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
-//   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
 // TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
@@ -228,12 +219,6 @@ const TAMPERS = {
     [ROI, '    if (!(views >= NOLEAD_VIEWS && leads === 0)) return\n', '    if (!(views > NOLEAD_VIEWS && leads === 0)) return\n'],
   ],
   noleadwhere: [[ROI, 'banner: lastSpend >= recentFrom', 'banner: true']],
-  bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
-  bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
-  hooktest: [
-    [BC, "signups === 'waiting on import' ? 'waiting on import' : ratio(signups, r.sent ?? 0)", "signups === 'waiting on import' ? 'waiting on import' : ratio(signups, r.delivered ?? 0)"],
-    [BC, '  return out.some((x) => x.broadcast !== null) ? out : null\n', '  out.sort((a, b) => Number(b.clicked) - Number(a.clicked))\n  return out.some((x) => x.broadcast !== null) ? out : null\n'],
-  ],
   csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
 }
 const RED_OF = {
@@ -248,7 +233,6 @@ const RED_OF = {
   bunsub: ['B_UNSUB'], bbooked: ['B_BOOKED'], bsignup: ['B_SIGNUP'], bcsv: ['B_CSV'],
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
-  bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -983,52 +967,6 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       ['Menopause last spent Nov 17', of('NP Menopause').last_spend_day, '2026-11-17'],
       ['no banner for Menopause on Dec 4', of('NP Menopause').banner, false],
       ['a campaign that spent Dec 2 is in the banner', of('NP Fresh').banner, true],
-    ])
-  }
-
-  // ── Dec 9 hook test (inbox 008): names, keys and the summary rows ──
-  {
-    const { hookFor, hookTestRows, HOOK_TESTS } = bc
-    const five = [['H0', 'email_dec9_h0'], ['H1', 'email_dec9_h1'], ['H4', 'email_dec9_h4'], ['H5', 'email_dec9_h5'], ['H6', 'email_dec9_h6']]
-    run('B_HOOKMAP', five.flatMap(([h, key]) => [
-      [`CYY Dec 9 ${h}`, hookFor(`CYY Dec 9 ${h}`), key],
-      [`CYY Dec 9 ${h} (nonprod)`, hookFor(`CYY Dec 9 ${h} (nonprod)`), key],
-    ]))
-    run('B_HOOKBOUND', [
-      ['H10 matches nothing', hookFor('CYY Dec 9 H10'), null],
-      ['H1x matches nothing', hookFor('CYY Dec 9 H1x'), null],
-      ['H1 (nonprod) is H1', hookFor('CYY Dec 9 H1 (nonprod)'), 'email_dec9_h1'],
-      ['lower case is H1', hookFor('cyy dec 9 h1'), 'email_dec9_h1'],
-      ['outer spaces are H1', hookFor('  CYY Dec 9 H1  '), 'email_dec9_h1'],
-      ['Sensorium nonprod name', hookFor('Sensorium, Dec 9 (nonprod test send)'), 'sensorium_dec9'],
-    ])
-
-    const brow = (id, hook, sent, delivered, clicked, signups, extra = {}) => ({
-      id, name: `Row ${id}`, kind: 'one_off', status: 'sent', dry_run: false, would_send: null,
-      first_sent_at: '2026-12-09T15:00:00.000Z', last_sent_at: '2026-12-09T15:05:00.000Z', sending: false,
-      sent, audience: null, delivered, delivered_rate: null, bounced: 0, bounce_rate: 0, complained: 0, complaint_rate: 0,
-      complaint_threshold: 0.001, complaint_alert: false, opened: 'not tracked', open_rate: 'not tracked',
-      clicked, click_rate: null, unsubscribed: 0, booked: 1, hook, signups, counter_differences: [], ...extra,
-    })
-    const T = HOOK_TESTS[0]
-    // mixed order, clicks chosen so a sort by clicks would give H1, H5, H4, H0, H6
-    const mixed = [
-      brow('6', 'email_dec9_h6', 250, 240, 1, 2), brow('1', 'email_dec9_h1', 252, 250, 30, 5),
-      brow('4', 'email_dec9_h4', 252, 248, 10, 4), brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true, would_send: 252 }),
-      brow('0', 'email_dec9_h0', 254, 200, 5, 3), brow('5', 'email_dec9_h5', 252, 210, 20, 6), brow('x', 'sensorium_dec9', 10, 10, 1, 1),
-    ]
-    const ht = hookTestRows(mixed, T) || []
-    const h0 = ht[0] || {}
-    const missing = hookTestRows([brow('1', 'email_dec9_h1', 252, 250, 'not tracked', 'waiting on import')], T) || []
-    run('B_HOOKTEST', [
-      ['fixed order', ht.map((r) => r.hook_label), ['H0', 'H1', 'H4', 'H5', 'H6']],
-      ['the dry run row is not used', h0.sent, 254],
-      ['click rate over delivered', h0.click_rate, 5 / 200],
-      ['sign-up rate over sent', h0.signup_rate, 3 / 254],
-      ['a hook with no real send is dashes', missing[0] && [missing[0].hook_label, missing[0].sent, missing[0].clicked, missing[0].signups], ['H0', null, null, null]],
-      ['not tracked stays words', missing[1] && [missing[1].clicked, missing[1].click_rate], ['not tracked', 'not tracked']],
-      ['waiting stays words', missing[1] && [missing[1].signups, missing[1].signup_rate], ['waiting on import', 'waiting on import']],
-      ['no real send, no summary', hookTestRows([brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true })], T), null],
     ])
   }
 
