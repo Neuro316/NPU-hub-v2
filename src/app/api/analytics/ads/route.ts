@@ -22,6 +22,9 @@ import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import {
+  broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
+} from '@/lib/ads/broadcasts'
+import {
   parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
   type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
@@ -50,7 +53,7 @@ interface SendRow {
   sent_at: string; delivered_at: string | null; opened_at: string | null; clicked_at: string | null; complained_at: string | null
 }
 
-async function emailHealth(db: SupabaseClient, since: string, rate: number) {
+async function emailHealth(db: SupabaseClient, since: string, rate: number, broadcastCampaigns: ReadonlySet<string>) {
   // the range starts at midnight UTC of its first New York day; a few hours of edge is immaterial for rates
   const { rows, truncated } = await readAll<SendRow>((a, b) => db.from('message_sends')
     .select('source_kind, source_id, source_step_id, contact_id, sent_at, delivered_at, opened_at, clicked_at, complained_at')
@@ -60,7 +63,10 @@ async function emailHealth(db: SupabaseClient, since: string, rate: number) {
   const key = (r: SendRow) => `${r.source_kind}|${r.source_id ?? ''}|${r.source_step_id ?? ''}`
   const groups = new Map<string, { kind: string; id: string | null; step: string | null; first: string; last: string; sent: number; delivered: number; opened: number; clicked: number; complaints: number; unsubscribed: number }>()
   const byContact = new Map<string, { at: string; k: string }[]>()
+  let inBroadcasts = 0
   for (const r of rows) {
+    // a message of a broadcast listed in the Broadcasts section is counted there, not here
+    if (r.source_kind === 'campaign' && r.source_id && broadcastCampaigns.has(r.source_id)) { inBroadcasts++; continue }
     const k = key(r)
     let g = groups.get(k)
     if (!g) { g = { kind: r.source_kind, id: r.source_id, step: r.source_step_id, first: r.sent_at, last: r.sent_at, sent: 0, delivered: 0, opened: 0, clicked: 0, complaints: 0, unsubscribed: 0 }; groups.set(k, g) }
@@ -98,7 +104,60 @@ async function emailHealth(db: SupabaseClient, since: string, rate: number) {
     unsubscribed_approx: g.unsubscribed, unsubscribe_rate_approx: ratio(g.unsubscribed, g.delivered),
     alert: complaintAlert(g.complaints, g.delivered, rate),
   })).sort((a, b) => b.last_sent_at.localeCompare(a.last_sent_at))
-  return { sends, truncated }
+  return { sends, truncated, inBroadcasts }
+}
+
+// ── Broadcasts section (hub-analytics inbox 006). Read-only: hub_broadcasts, hub_broadcast_sends, message_sends,
+// consent_events, ad_events, contact_attribution. The numbers are broadcastRows (src/lib/ads/broadcasts.ts). ──
+export type BroadcastsBlock = { state: 'ready'; rows: BroadcastRow[]; campaign_ids: string[] } | { state: 'unavailable'; reason: string; campaign_ids: string[] }
+
+async function loadBroadcasts(db: SupabaseClient, ads: HubAds, signupsWaiting: Promise<boolean>): Promise<BroadcastsBlock> {
+  let campaignIds: string[] = []
+  try {
+    const must = <T,>(what: string, r: { data: T | null; error: any }): T => {
+      if (r.error) throw new Unavailable(`The ${what} could not be read.`)
+      return (r.data ?? ([] as unknown)) as T
+    }
+    const list = must<BBroadcast[]>('broadcasts', await db.from('hub_broadcasts')
+      .select('id, name, kind, status, complaint_threshold, campaign_id, dry_run_result, sent_count, delivered, opened, clicked, complained')
+      .eq('org_id', NP_ORG).order('created_at', { ascending: false }).limit(BROADCAST_LIMIT))
+    campaignIds = list.map((b) => b.campaign_id).filter((x): x is string => !!x)
+    const sends: BSend[] = []
+    for (const b of list) {
+      const rows = (await readAll<{ broadcast_id: string; contact_id: string; status: string; message_send_id: string | null }>((a, z) =>
+        db.from('hub_broadcast_sends').select('broadcast_id, contact_id, status, message_send_id').eq('broadcast_id', b.id).order('id').range(a, z))
+        .catch(() => { throw new Unavailable('The broadcast sends could not be read.') })).rows
+      const msgIds = rows.map((r) => r.message_send_id).filter((x): x is string => !!x)
+      const msgs = new Map<string, BMessage>()
+      for (const ch of chunked(msgIds)) {
+        const m = must<(BMessage & { id: string })[]>('messages', await db.from('message_sends')
+          .select('id, dry_run, status, claimed_at, sent_at, delivered_at, bounced_at, complained_at, opened_at, clicked_at').in('id', ch))
+        for (const x of m) msgs.set(x.id, x)
+      }
+      for (const r of rows) sends.push({ broadcast_id: r.broadcast_id, contact_id: r.contact_id, status: r.status, message: r.message_send_id ? msgs.get(r.message_send_id) ?? null : null })
+    }
+    const audience = Array.from(new Set(sends.filter((s) => s.message && !s.message.dry_run && s.message.sent_at).map((s) => s.contact_id)))
+    const first = sends.map((s) => s.message?.sent_at).filter((x): x is string => !!x).sort()[0]
+    const revokes: BRevoke[] = [], bookings: BBooking[] = []
+    if (first) {
+      for (const ch of chunked(audience)) {
+        revokes.push(...must<BRevoke[]>('unsubscribes', await db.from('consent_events').select('contact_id, occurred_at, basis')
+          .in('contact_id', ch).eq('channel', 'email').eq('kind', 'marketing').eq('action', 'revoked').gte('occurred_at', first)))
+        bookings.push(...must<BBooking[]>('bookings', await db.from('ad_events').select('contact_id, at, external_id')
+          .in('contact_id', ch).eq('event', 'booked').like('external_id', `${BOOKING_PREFIX}%`).gte('at', first)))
+      }
+    }
+    const signupHooks: (string | null)[] = []
+    for (const hook of Array.from(new Set(list.map((b) => hookFor(b.name)).filter((h): h is string => !!h)))) {
+      const r = must<{ utm_content: string | null }[]>('sign-ups', await db.from('contact_attribution').select('utm_content')
+        .eq('org_id', NP_ORG).ilike('utm_content', hook.replace(/[\\%_]/g, (c) => `\\${c}`)))
+      signupHooks.push(...r.map((x) => x.utm_content))
+    }
+    const rows = broadcastRows(list, sends, revokes, bookings, { fallbackRate: ads.complaint_alert_rate, signupsWaiting: await signupsWaiting, signupHooks })
+    return { state: 'ready', rows, campaign_ids: campaignIds }
+  } catch (e) {
+    return { state: 'unavailable', reason: e instanceof Unavailable ? e.message : 'The broadcasts could not be read.', campaign_ids: campaignIds }
+  }
 }
 
 const CHUNK = 200
@@ -149,7 +208,7 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
       const [c, a, e, k] = await Promise.all([
         read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
         read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
-          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at, zoom_registrant_id').in('contact_id', ch).order('contact_id').range(x, y)),
+          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at, zoom_registrant_id, q2').in('contact_id', ch).order('contact_id').range(x, y)),
         read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id, metadata, created_at')
           .in('contact_id', ch).in('event', ['lead', ...SCORE_EVENTS]).order('id').range(x, y)),
         read<CallRow>('calls', (x, y) => db.from('call_logs').select('contact_id, started_at')
@@ -182,6 +241,8 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const settings = parseHubAds((s as any)?.setting_value)
     // the whole webinar, independent of range; runs beside the reads below and never fails the response
     const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
+    // every broadcast, independent of range; sign-ups wait while the Dec 15 scorecard waits on import
+    const broadcastsP = loadBroadcasts(db, settings, scorecardP.then((ws) => ws[0]?.state === 'waiting'))
 
     const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
       .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported, reach, video_3s_plays')
@@ -206,11 +267,13 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
       .eq('job', JOB).order('started_at', { ascending: false }).limit(50)
     const lastRun = (runs ?? [])[0] ?? null
     const marker = (runs ?? []).find((r: any) => r.ok && typeof r.detail?.backfill_reached === 'string') as any
-    const email = await emailHealth(db, since, settings.complaint_alert_rate)
+    const broadcasts = await broadcastsP
+    const email = await emailHealth(db, since, settings.complaint_alert_rate, new Set(broadcasts.campaign_ids))
     const webinars = await scorecardP
 
     return NextResponse.json({
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
+      broadcasts: { ...broadcasts, campaign_ids: undefined, window_days: BROADCAST_WINDOW_DAYS }, email_in_broadcasts: email.inBroadcasts,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
       ads, campaigns,
       status: {
