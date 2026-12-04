@@ -40,15 +40,13 @@ export async function visibleBoxes(db: SupabaseClient, viewer: Viewer, orgIds: s
   return new Map(((data ?? []) as Box[]).filter((b) => mailView(viewer, b, null) === 'full').map((b) => [b.id, b]))
 }
 
-/** The Mail section's Drafts tab: inbox reply drafts (kind 'support') only. A q35 follow-up draft lives on its board card
- *  (src/lib/touchpoints/followup-send.ts) and is never listed here. */
 export async function listDrafts(db: SupabaseClient, viewer: Viewer, orgIds: string[]): Promise<{ mode: 'on' | 'off'; drafts: DraftView[] }> {
   const { data: modes } = await db.from('org_settings').select('setting_value').in('org_id', orgIds).eq('setting_key', 'hub_drafts_mode')
   const mode = ((modes ?? []) as any[]).some((m) => draftsOn(m.setting_value)) ? 'on' : 'off'
   const boxes = await visibleBoxes(db, viewer, orgIds)
   if (!boxes.size) return { mode, drafts: [] }
   const { data, error } = await db.from('hub_drafts').select('id, kind, connection_id, gmail_thread_id, gmail_draft_message_id, contact_id, status, reason, created_at, reviewed_at, sent_at, lesson')
-    .in('connection_id', Array.from(boxes.keys())).eq('kind', 'support').neq('status', 'skipped').order('created_at', { ascending: false }).limit(100)
+    .in('connection_id', Array.from(boxes.keys())).neq('status', 'skipped').order('created_at', { ascending: false }).limit(100)
   if (error) throw new Error(`hub_drafts read: ${error.code ?? 'unknown'}`)
   const rows = ((data ?? []) as any[]).filter((r) => boxes.has(r.connection_id))
   const ids = Array.from(new Set(rows.map((r) => r.contact_id).filter(Boolean)))
