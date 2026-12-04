@@ -13,6 +13,7 @@
 // Each outcome writes one contact timeline entry (codes only). Nothing here reads a body: hub_mail_sent and Gmail's
 // metadata headers are the only sources, and only codes and counts are returned or logged.
 // Before hub_257 is applied the first read fails on the missing column and the check reports not_ready, writing nothing.
+// reopened_at is hub_258: until it is applied the read runs without it (a reopened Replied message may close again).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { parseFrom, getMessageMeta } from '@/lib/mail/gmail'
 import { accessTokenFor, refreshTokenFor } from '@/lib/mail/google'
@@ -60,10 +61,12 @@ export async function liveCheckGmail(db: SupabaseClient, connectionId: string): 
 export async function checkMailbox(db: SupabaseClient, box: { id: string; org_id: string }, gmail: CheckGmail, now: number, deadline: number): Promise<CheckResult> {
   const out: CheckResult = { connection_id: box.id, replied: 0, dismissed: 0, error: null }
   const since = new Date(now - LOOKBACK_DAYS * 86_400_000).toISOString()
-  const { data: msgs, error } = await db.from('hub_mail_messages')
-    .select('id, gmail_thread_id, from_address, received_at, created_at, reopened_at')
+  const read = (cols: string) => db.from('hub_mail_messages').select(cols)
     .eq('connection_id', box.id).is('outcome', null).neq('status', 'done').gte('created_at', since)
     .order('created_at', { ascending: true }).limit(200)
+  const BASE = 'id, gmail_thread_id, from_address, received_at, created_at'
+  let { data: msgs, error } = await read(`${BASE}, reopened_at`)
+  if (outcomeMissing(error)) ({ data: msgs, error } = await read(BASE))
   if (error) { out.error = outcomeMissing(error) ? 'not_ready' : 'read_failed'; return out }
   const open = (msgs ?? []) as any[]
   if (!open.length) return out

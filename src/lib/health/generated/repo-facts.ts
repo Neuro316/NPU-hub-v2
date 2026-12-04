@@ -75,6 +75,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_254_ads_spend',
     'hub_255_ads_ingest',
     'hub_257_inbox_review_statuses',
+    'hub_258_mail_reopened_at',
     'shipit_projects'
   ],
   guards: [
@@ -163,6 +164,7 @@ export const REPO_FACTS: RepoFacts = {
     '253',
     '254',
     '255',
-    '257'
+    '257',
+    '258'
   ]
 }

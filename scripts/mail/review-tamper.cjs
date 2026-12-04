@@ -29,6 +29,8 @@
 //                           gets 403 and a private one 404, and Gmail is not called for either; the listed user and the
 //                           owner get the thread
 //   Q_LEARNING_COUNT        the Learning tab counts No reply needed decisions of the last 30 days per mailbox
+//   Q_WITHOUT_REOPENED_AT   on the schema as applied (hub_257, no reopened_at until hub_258), the check still marks a
+//                           reply Replied and Reopen still clears the outcome and reopens the message
 //
 //   keepopen     the Replied write leaves the status as it was                            {Q_REPLY_CLEARS}
 //   draftonly    a reply counts only when the message has a Hub draft                     {Q_REPLY_NO_DRAFT}
@@ -41,7 +43,8 @@
 //   storebody    the thread view writes the first body onto the message row               {Q_BODIES_NOT_STORED}
 //   sharedbody   the thread view drops the owner rule (anyone who sees the message)       {Q_OWNER_SCOPE}
 //   nolearn      Learning reports 0 No reply needed                                       {Q_LEARNING_COUNT}
-// TAMPER=1 reddens the sum (11).
+//   nofallback   the check and Reopen no longer retry without reopened_at                 {Q_WITHOUT_REOPENED_AT}
+// TAMPER=1 reddens the sum (12).
 const H = require('../agent/lib/harness.cjs')
 
 const RC = 'lib/mail/review-check.ts', O = 'lib/mail/outcome.ts', TV = 'lib/mail/thread-view.ts', I = 'lib/drafts/inbox.ts'
@@ -59,11 +62,15 @@ const TAMPERS = {
     "    thread = await read(box.id, msg.gmail_thread_id)\n    await ctx.db.from('hub_mail_messages').update({ summary: thread[0]?.body ?? null }).eq('id', msg.id)\n"]],
   sharedbody: [[TV, '  if (!ownerEquivalent(ctx, box)) return', '  if (false as boolean) return']],
   nolearn: [[I, '      no_reply_needed: noReply.get(b.id) ?? 0,', '      no_reply_needed: 0,']],
+  nofallback: [
+    [RC, '  if (outcomeMissing(error)) ({ data: msgs, error } = await read(BASE))\n', ''],
+    [O, '  if (outcomeMissing(error)) ({ error } = await write(cleared))\n', ''],
+  ],
 }
 const RED_OF = {
   keepopen: ['Q_REPLY_CLEARS'], draftonly: ['Q_REPLY_NO_DRAFT'], anyreply: ['Q_REPLY_BEFORE_IGNORED'], noreopen: ['Q_REOPEN_HOLDS'],
   nograce: ['Q_GONE_DISMISSES'], nrngmail: ['Q_NRN_NO_GMAIL'], nrnany: ['Q_NRN_BAD_REASON'], notimeline: ['Q_NRN_TIMELINE'],
-  storebody: ['Q_BODIES_NOT_STORED'], sharedbody: ['Q_OWNER_SCOPE'], nolearn: ['Q_LEARNING_COUNT'],
+  storebody: ['Q_BODIES_NOT_STORED'], sharedbody: ['Q_OWNER_SCOPE'], nolearn: ['Q_LEARNING_COUNT'], nofallback: ['Q_WITHOUT_REOPENED_AT'],
 }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-review')
@@ -127,7 +134,8 @@ function world() {
   }
 }
 
-function memDb(T) {
+// missing: columns the database does not have (a select naming one, or an update writing one, fails with 42703)
+function memDb(T, missing = []) {
   const cmp = (a, b) => { const x = Date.parse(a), y = Date.parse(b); return Number.isNaN(x) || Number.isNaN(y) ? String(a).localeCompare(String(b)) : x - y }
   const writes = []
   return {
@@ -153,6 +161,8 @@ function memDb(T) {
       }
       const exec = (mode) => {
         T[table] = T[table] || []
+        const sel = ops.find((o) => o[0] === 'select'), up = ops.find((o) => o[0] === 'update')
+        if (missing.some((c) => (sel && String(sel[1][0] ?? '').includes(c)) || (up && c in up[1][0]))) return { data: null, error: { code: '42703' } }
         const ins = ops.find((o) => o[0] === 'insert'), upd = ops.find((o) => o[0] === 'update')
         if (ins) { const row = { id: `${table}-${T[table].length + 1}`, created_at: new Date().toISOString(), ...ins[1][0] }; T[table].push(row); writes.push({ table, row: ins[1][0] }); return { data: row, error: null } }
         if (upd) { const rows = filt(T[table]); for (const r of rows) Object.assign(r, upd[1][0]); writes.push({ table, row: upd[1][0] }); return { data: rows.map((r) => ({ ...r })), error: null } }
@@ -293,6 +303,18 @@ const draftOf = (W, id) => W.hub_drafts.find((d) => d.id === id)
     const L = await inbox.learning(viewer(memDb(W)), NOW)
     const of = (id) => L.mailboxes.find((b) => b.id === id)?.no_reply_needed
     check_('Q_LEARNING_COUNT', of(BOX_A) === 2 && of(BOX_B) === 1, { a: of(BOX_A), b: of(BOX_B) })
+  }
+
+  // Q_WITHOUT_REOPENED_AT
+  {
+    const W = world()
+    const NO = ['reopened_at']
+    const res = await check.checkMailbox(memDb(W, NO), { id: BOX_A, org_id: ORG }, fakeGmail(), NOW, NOW + 60_000)
+    const db = memDb(W, NO); global.__ctx = viewer(db)
+    const r = await route.PATCH({ json: async () => ({ id: U(4), status: 'new' }) })
+    const m4 = msgOf(W, 4)
+    check_('Q_WITHOUT_REOPENED_AT', res.error === null && msgOf(W, 1).outcome === 'replied' && r.status === 200 && (m4.outcome ?? null) === null && m4.status === 'new',
+      { res, m1: msgOf(W, 1).outcome, reopen: r.status, m4: [m4.outcome, m4.status] })
   }
 
   Object.assign(console, orig)

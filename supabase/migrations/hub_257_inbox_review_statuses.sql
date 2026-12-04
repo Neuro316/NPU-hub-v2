@@ -1,7 +1,10 @@
 -- hub_257_inbox_review_statuses.sql
 --
--- STATUS: PROPOSED 2026-12-03. NOT APPLIED. Needs a go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), then NOTIFY pgrst and a read-back.
+-- STATUS: APPLIED 2026-12-03 by the Hub chat on Shane's go. Nonprod (cpasntagxhxitavivwlb) ledger 20261203233523
+-- (5:35 PM CST); production (htfrfaxlcuyawtlztxxm) ledger 20261203233623 (5:36 PM CST). NOTIFY pgrst run; read-back on
+-- both: 7 nullable columns, the 4 named constraints, the undecided index, 0 outcomes, no anon or authenticated grants,
+-- no policies. The SQL below is the applied version (report 001). reopened_at was added to this file after the apply
+-- and was never applied; it is removed here and proposed on its own as hub_258_mail_reopened_at.
 -- Hub band. hub_251 to hub_255 are files on main; hub_256 (hub_256_contact_facts_perf) is a file on
 -- feat/ads-campaigns. hub_251 was reserved for this and is taken (priority_feedback_v2), so this is 257.
 --
@@ -15,9 +18,6 @@
 --                               line, no @). Never text from an email.
 --     replied_from              Replied only: the lowercased From address of the reply, read from the thread's metadata
 --     replied_gmail_message_id  Replied only: the Gmail id of that reply (to open it in Gmail)
---     reopened_at               set by Reopen. The 5-minute check counts only replies sent after the later of
---                               received_at and reopened_at, so a reopened message is not closed again by the same reply
---   (reopened_at added 2026-12-03 after report 001, before any go.)
 --   An outcome always goes with status 'done', so every existing "not done" filter (Needs review, the review queue,
 --   Handled closing a thread) already leaves these messages out. Reopen clears the outcome and the status together.
 --   NO SUBJECT, SUMMARY OR BODY COLUMN IS ADDED. Bodies are read through the Gmail API at view time and never stored.
@@ -32,7 +32,7 @@
 --   select column_name, data_type, is_nullable from information_schema.columns
 --    where table_schema = 'public' and table_name = 'hub_mail_messages'
 --      and column_name in ('outcome', 'outcome_at', 'outcome_by', 'outcome_reason', 'outcome_note',
---                          'replied_from', 'replied_gmail_message_id', 'reopened_at') order by 1;  -- 8 rows, all nullable
+--                          'replied_from', 'replied_gmail_message_id') order by 1;       -- 7 rows, all nullable
 --   select conname from pg_constraint where conrelid = 'public.hub_mail_messages'::regclass
 --      and conname like 'hub_mail_messages_outcome%' order by 1;                       -- 4 rows
 --   select indexname from pg_indexes where tablename = 'hub_mail_messages' and indexname = 'hub_mail_messages_undecided'; -- 1 row
@@ -52,7 +52,7 @@
 --   alter table public.hub_mail_messages
 --     drop column if exists outcome, drop column if exists outcome_at, drop column if exists outcome_by,
 --     drop column if exists outcome_reason, drop column if exists outcome_note,
---     drop column if exists replied_from, drop column if exists replied_gmail_message_id, drop column if exists reopened_at;
+--     drop column if exists replied_from, drop column if exists replied_gmail_message_id;
 --   delete from supabase_migrations.schema_migrations where name = 'hub_257_inbox_review_statuses';
 --   commit;
 --   NOTIFY pgrst, 'reload schema';
@@ -68,8 +68,7 @@ alter table public.hub_mail_messages
   add column outcome_reason           text check (outcome_reason is null or outcome_reason in ('handled_elsewhere', 'not_needed', 'spam', 'fyi')),
   add column outcome_note             text check (outcome_note is null or (length(outcome_note) between 1 and 200 and outcome_note !~ '[@\r\n]')),
   add column replied_from             text check (replied_from is null or (length(replied_from) <= 320 and replied_from = lower(replied_from))),
-  add column replied_gmail_message_id text check (replied_gmail_message_id is null or replied_gmail_message_id ~ '^[0-9a-f]{1,32}$'),
-  add column reopened_at              timestamptz;
+  add column replied_gmail_message_id text check (replied_gmail_message_id is null or replied_gmail_message_id ~ '^[0-9a-f]{1,32}$');
 
 alter table public.hub_mail_messages
   -- an outcome is a closed message, and every outcome has its time
@@ -96,8 +95,6 @@ comment on column public.hub_mail_messages.outcome_by is
   'q49: the person who chose No reply needed; null when the 5-minute check recorded Replied or Dismissed.';
 comment on column public.hub_mail_messages.outcome_note is
   'q49: Dismissed only. A fixed Hub line, never email text.';
-comment on column public.hub_mail_messages.reopened_at is
-  'q49: the last Reopen. The 5-minute check counts only replies sent after it (and after received_at).';
 comment on column public.hub_mail_messages.replied_from is
   'q49: Replied only. The reply''s From address (lowercased), from the thread metadata. No body.';
 
