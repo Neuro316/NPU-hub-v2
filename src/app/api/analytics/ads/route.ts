@@ -147,14 +147,14 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
         read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
         read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
           .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at').in('contact_id', ch).order('contact_id').range(x, y)),
-        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at')
+        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at, value')
           .in('contact_id', ch).in('event', ['lead', ...SCORE_EVENTS]).order('id').range(x, y)),
         read<CallRow>('calls', (x, y) => db.from('call_logs').select('contact_id, started_at')
           .eq('direction', 'outbound').in('contact_id', ch).order('id').range(x, y)),
       ])
       contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
     }
-    const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend)
+    const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend, ads)
     const speed = speedToFirstCall(contacts, attribution, events, calls, new Date())
     return { ...head, start_at: startAt, state: card.row.registrants ? 'ready' : 'waiting', webinar_spend: spend, speed, ...card }
   } catch (e) {

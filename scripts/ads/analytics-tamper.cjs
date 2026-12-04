@@ -42,6 +42,8 @@
 //   R_CSV        a cell with a comma, a quote or a line break round-trips through a CSV parser
 //   P_SPEED      a first call exactly 24 hours after sign-up is within 24 h; a person not yet called counts the
 //                minutes waited so far in the median
+//   M_MARGIN     one Phase 1 buyer plus one series buyer cost 550 plus 550 plus 850 to deliver (cohort costs divided
+//                by cohort size); a buyer with no amount adds no revenue, is costed as Phase 1 and is counted
 //   P_SPEEDWHO   persons tagged do_not_call or existing_client, or with no phone, are left out and counted as such
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
@@ -65,6 +67,7 @@
 //   marks       decision ready needs leads AND spend                   {R_MARKS}
 //   freq        frequency divides by the largest daily reach           {R_FREQ}
 //   csv         cells are written unescaped                            {R_CSV}
+//   margin      the cohort cost is not divided by cohort size          {M_MARGIN}
 //   speed       the 24 hour boundary drops out                         {P_SPEED}
 //   speedwho    the do_not_call and existing_client exclusion is gone  {P_SPEEDWHO}
 // TAMPER=1 reddens the union.
@@ -100,6 +103,7 @@ const TAMPERS = {
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
   marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
   freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
+  margin: [[ROI, "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0\n", "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) : 0\n"]],
   speed: [[ROI, '  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }\n', '  return { minutes, within: first !== null && first - start < H24_MS, called: first !== null }\n']],
   speedwho: [[ROI, '    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone\n', '    const excluded = noPhone\n']],
   csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
@@ -109,7 +113,7 @@ const RED_OF = {
   leadaction: ['A_LEADS'], upsertkey: ['A_UPSERT'], nygate: ['A_NYGATE'], complaint: ['A_COMPLAINT'], settings: ['A_SETTINGS'],
   tokenleak: ['A_SECRET'], window: ['S_WINDOW'], once: ['S_ONCE'], rowsource: ['S_ROWSOURCE'], qualified: ['S_QUALIFIED'],
   closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
-  marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'],
+  marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'], margin: ['M_MARGIN'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -420,6 +424,26 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['nine hook rows', card.hooks.length, 9],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
+    ])
+  }
+
+  // ── margin ──
+  {
+    const { margin, HUB_ADS_DEFAULTS: D, webinarSpend: ws } = roi
+    const enr = (id, value) => ({ contact_id: id, event: 'enrolled', at: T0, value })
+    const cs = [person('m1'), person('m2'), person('m3')]
+    const spendW1 = { total: 1000, byHook: { ...ws([], [], '2026-12-15').byHook, W1: 1000 } }
+    const card = scorecard(cs, [attr('m1', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m2', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m3')],
+      [enr('m1', 3297), enr('m2', '5747'), enr('m3', null)], 30, spendW1, D)
+    const m = margin([3297, 5747], D, 1000)
+    run('M_MARGIN', [
+      ['Phase 1 plus series delivery', m.delivery, 1950],
+      ['kept', m.kept, 3297 + 5747 - 1950 - 1000],
+      ['row delivery, a null amount costed as Phase 1', card.row.margin.delivery, 2500],
+      ['row revenue', card.row.margin.revenue, 9044],
+      ['no amount counted', card.row.margin.no_amount, 1],
+      ['W1 hook kept', card.hooks.find((h) => h.hook === 'W1').margin.kept, 9044 - 1950 - 1000],
+      ['organic has no ad spend', card.hooks.find((h) => h.hook === 'organic').margin.ad_spend, null],
     ])
   }
 

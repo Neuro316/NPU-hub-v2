@@ -329,7 +329,7 @@ export interface ScoreAttribution {
   /** when the row was written: the person's arrival in the Hub (speed to first call, second clock) */
   created_at?: string | null
 }
-export interface ScoreEvent { contact_id: string; event: string; at: string }
+export interface ScoreEvent { contact_id: string; event: string; at: string; /** dollars, set on enrolled */ value?: number | string | null }
 export interface DatedSpend extends SpendLike { date: string }
 
 export const inWebinarRow = (source: string | null | undefined): boolean => ROW_SOURCES.includes(String(source ?? ''))
@@ -390,11 +390,49 @@ export interface ScoreCols {
   cost_per_booked_call: number | null
   /** booked, held and buyers that fell outside the window (a person counted inside is not counted here) */
   outside: { booked: number; held: number; buyers: number }
+  /** What we kept */
+  margin: Margin
 }
 
-interface Person { hook: HookRow | 'organic'; attended: boolean; qualified: boolean; inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean> }
+// ── margin ("What we kept") ───────────────────────────────────────────────────────────────────────────────────────
+// Ruling 5 (Cameron, Nov 30 2026): "Phase 1 $550 per enrollment; Phase 2 $1,250 fixed per cohort; Phase 3 $3,000
+// fixed per cohort; cohort size default 5." Every buyer costs phase1_cost; a series buyer also costs (phase2 plus
+// phase3 cohort cost) divided by cohort_size. All four numbers come from hub_ads (parseHubAds).
 
-function cols(people: readonly Person[], spend: number | null): ScoreCols {
+export type Program = 'phase1' | 'series'
+/** Series when the value is at or above the midpoint of the Phase 1 and series prices; otherwise (and for null) Phase 1. */
+export function programOf(value: number | null, prices: HubAds['program_prices']): Program {
+  return value !== null && value >= (prices.phase1 + prices.series) / 2 ? 'series' : 'phase1'
+}
+export function deliveryCost(program: Program, ads: HubAds): number {
+  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0
+  return ads.phase1_cost + later
+}
+
+export interface Margin {
+  revenue: number
+  /** buyers whose enrolled value is null: they add nothing to revenue and are costed as Phase 1 */
+  no_amount: number
+  delivery: number
+  /** null for organic, which has no spend */
+  ad_spend: number | null
+  /** revenue minus delivery minus ad spend; can be negative */
+  kept: number
+}
+/** values: one per buyer inside the window (their enrolled value, or null when it has none). */
+export function margin(values: readonly (number | null)[], ads: HubAds, adSpend: number | null): Margin {
+  const cents = (x: number) => Math.round(x * 100) / 100
+  const revenue = values.reduce<number>((sum, v) => sum + (v ?? 0), 0)
+  const delivery = values.reduce<number>((sum, v) => sum + deliveryCost(programOf(v, ads.program_prices), ads), 0)
+  return {
+    revenue: cents(revenue), no_amount: values.filter((v) => v === null).length, delivery: cents(delivery),
+    ad_spend: adSpend, kept: cents(revenue - delivery - (adSpend ?? 0)),
+  }
+}
+
+interface Person { hook: HookRow | 'organic'; value: number | null; attended: boolean; qualified: boolean; inside: Record<'booked' | 'held' | 'enrolled', boolean>; outside: Record<'booked' | 'held' | 'enrolled', boolean> }
+
+function cols(people: readonly Person[], spend: number | null, ads: HubAds): ScoreCols {
   const c = (f: (p: Person) => boolean) => people.filter(f).length
   const registrants = people.length, attendees = c((p) => p.attended), booked = c((p) => p.inside.booked)
   const held = c((p) => p.inside.held), buyers = c((p) => p.inside.enrolled)
@@ -402,6 +440,7 @@ function cols(people: readonly Person[], spend: number | null): ScoreCols {
     registrants, attendees, show_rate: ratio(attendees, registrants), qualified: c((p) => p.qualified),
     booked, held, close_rate: closeRate(buyers, held), buyers,
     spend, cost_per_booked_call: spend === null ? null : ratio(spend, booked),
+    margin: margin(people.filter((p) => p.inside.enrolled).map((p) => p.value), ads, spend),
     outside: { booked: c((p) => !p.inside.booked && p.outside.booked), held: c((p) => !p.inside.held && p.outside.held), buyers: c((p) => !p.inside.enrolled && p.outside.enrolled) },
   }
 }
@@ -439,7 +478,7 @@ export interface Scorecard { row: ScoreCols; hooks: (ScoreCols & { hook: HookRow
  * events and their tags all their cards' tags.
  */
 export function scorecard(contacts: readonly ScoreContact[], attribution: readonly ScoreAttribution[], events: readonly ScoreEvent[],
-  windowDays: number, spend: WebinarSpend): Scorecard {
+  windowDays: number, spend: WebinarSpend, ads: HubAds = HUB_ADS_DEFAULTS): Scorecard {
   const evOf = byContact(events)
   const people: Person[] = []
   for (const { cards: g, touches } of rowPeople(contacts, attribution)) {
@@ -448,8 +487,11 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
     const tags = g.flatMap((c) => c.tags ?? [])
     const has = (kind: string, inside: boolean) => evs.some((e) => e.event === kind && inWindow(e.at, first.first_touch_at, windowDays) === inside)
     const attended = evs.some((e) => e.event === 'attended')
+    // a buyer's value: the sum of their enrolled values inside the window, or null when none of them has an amount
+    const paid = evs.filter((e) => e.event === 'enrolled' && inWindow(e.at, first.first_touch_at, windowDays))
+      .map((e) => (e.value == null || e.value === '' ? null : Number(e.value))).filter((v): v is number => v !== null && Number.isFinite(v))
     people.push({
-      hook: personHook(first), attended, qualified: isQualified(attended, tags),
+      hook: personHook(first), value: paid.length ? paid.reduce((a, b) => a + b, 0) : null, attended, qualified: isQualified(attended, tags),
       inside: { booked: has('booked', true), held: has('held', true), enrolled: has('enrolled', true) },
       outside: { booked: has('booked', false), held: has('held', false), enrolled: has('enrolled', false) },
     })
@@ -458,8 +500,8 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
   const byHook = new Map<HookRow | 'organic', Person[]>([...HOOK_ROWS, 'organic' as const].map((h) => [h, []]))
   for (const p of people) byHook.get(p.hook)!.push(p)
   return {
-    row: cols(people, spend.total),
-    hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook]) })),
+    row: cols(people, spend.total, ads),
+    hooks: Array.from(byHook.entries()).map(([hook, list]) => ({ hook, ...cols(list, hook === 'organic' ? null : spend.byHook[hook], ads) })),
   }
 }
 
