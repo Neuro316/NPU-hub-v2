@@ -64,6 +64,22 @@
 //                 outcome, last time), never its time; do not call tags, closes every open call task and revokes SMS
 //                 (both kinds); voicemail and no answer leave the task open; not now never moves a card back from
 //                 Discovery Booked or later; the first outcome takes a Registered card to Contacted
+//   D_TYPE        derived bookings (inbox 007, 008): only a discovery call type counts, trimmed and case ignored; of the real
+//                 production types only "Discovery Call" counts ("Interesting meeting" and "Discussion w/ Cameron" never);
+//                 hub_cyy.discovery_appointment_types overrides the default
+//   D_HELD        held: a confirmed booking past its end (or start plus 60 minutes) with no no-show mark is held and
+//                 inferred (basis confirmed_and_past); one not yet past is not; a cancelled one never is; released writes
+//                 nothing; a no-show mark blocks held and marks the booked row; a no-show arriving later removes only an
+//                 inferred held row (a real one stays) and counts a card left at Discovery Held; a real held status clears
+//                 the inferred mark and keeps the row; the events route does the same for a University held or no_show
+//   D_COMP        enrolled: one row per paid Phase 1 purchase, value net of refunds; zero, comped, fully refunded, failed
+//                 and non Phase 1 payments write nothing
+//   D_FAMILY      a booking or purchase under another email, the profile on mastermind_user_id, or a merged contact
+//                 lands on the one attributed contact (the oldest holder of the key); a stranger lands nowhere
+//   D_RERUN       a second plan over the rows the first wrote writes nothing; metadata only moves forward
+//   D_FORWARD     a derived card move is forward only (no move back from Discovery Held or Enrolled; Not Now reopens),
+//                 and a contact with no Choose Your Year card gets no card
+//   D_WINDOW      a booking or purchase before first touch, or after day 30, writes nothing; day 30 counts
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
@@ -93,7 +109,14 @@
 //   call-task-eligibility      a contact with a call task already gets another                {T_ELIG}
 //   call-queue-order           Q1 = Trusting my own decisions no longer sorts first           {T_ORDER}
 //   call-outcome-effects       every attempt is treated as the first (a new contacted time)   {T_OUTCOME}
-// TAMPER=1 reddens the sum (25).
+//   discovery-type-filter      every appointment type counts as a discovery call              {D_TYPE}
+//   held-not-noshow            a no-show mark no longer blocks held                           {D_HELD}
+//   comp-excluded              any payment's gross amount counts as paid                      {D_COMP}
+//   family-match               only the booking's own contact id is matched                   {D_FAMILY}
+//   idempotent-rerun           an existing booked row is not seen (booked is written again)   {D_RERUN}
+//   forward-only               the derived move ignores the card's current stage              {D_FORWARD}
+//   window-30-days             every booking and purchase is inside the window                {D_WINDOW}
+// TAMPER=1 reddens the sum (32).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -126,10 +149,18 @@ const TAMPERS = {
   'events-auth': [[BE, '  if (!auth) return false\n', '  if (!auth) return true\n']],
   'booking-contact-resolve': [[BE, "  if (f.prior) return { contactId: f.prior, by: 'prior_event' }\n", '']],
   'booking-event-map': [[BE, "  if (ev.kind === 'held' && !f.has.held) inserts.push(row('held', {}))", "  if (ev.kind === 'held') inserts.push(row('held', {}))"]],
-  'stage-move-skipped-on-route': [[BE, '    const hit = stageId ? listeningRoutes(f.routeKeys, [], [stageId])[0] ?? null : null', '    const hit: string | null = null']],
+  'stage-move-skipped-on-route': [[BE, '  const hit = stageId ? listeningRoutes(routeKeys, [], [stageId])[0] ?? null : null', '  const hit: string | null = null']],
   'call-task-eligibility': [[CTK, "  if (c.hasTask) return 'already_has_task'\n", '']],
   'call-queue-order': [[CTK, '    || Number(isPriorityQ1(b.q1)) - Number(isPriorityQ1(a.q1))\n', '']],
   'call-outcome-effects': [[CTK, '  const first = !s.contacted\n', '  const first = true\n']],
+  'discovery-type-filter': [[BE, '  return list.some((t) => norm(t) === norm(type))', '  return true']],
+  'held-not-noshow': [[BE, '  if (!cancelled && !noShow) {', '  if (!cancelled) {']],
+  'comp-excluded': [[CT, '  return Number(p.amount_cents ?? 0) > 0 && net > 0 ? net : 0', '  return Number(p.amount_cents ?? 0)']],
+  'family-match': [[BE, "  const keys = [w.id ? `c:${w.id}` : '', w.merged_into_id ? `c:${w.merged_into_id}` : '', w.user_id ? `u:${w.user_id}` : '', ...personKeys(w as any)]",
+    "  const keys = [w.id ? `c:${w.id}` : '']"]],
+  'idempotent-rerun': [[BE, "  const bookedRow = mine.find((r) => r.event === 'booked'), heldRow", "  const bookedRow = undefined as ExistingRow | undefined, heldRow"]],
+  'forward-only': [[BE, 'target && !noCard ? cardMove(person.card, target,', 'target && !noCard ? cardMove(null, target,']],
+  'window-30-days': [[BE, '  return at >= ft && at <= ft + ATTRIBUTION.windowDays * DAY_MS', '  return true']],
 }
 const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
@@ -140,6 +171,8 @@ const RED_OF = {
   'report-end-not-now': ['Z_REPORT_END'], 'attended-upgrade-only-forward': ['Z_UPGRADE'],
   'events-auth': ['E_AUTH'], 'booking-contact-resolve': ['B_RESOLVE'], 'booking-event-map': ['B_MAP'], 'stage-move-skipped-on-route': ['B_SKIP'],
   'call-task-eligibility': ['T_ELIG'], 'call-queue-order': ['T_ORDER'], 'call-outcome-effects': ['T_OUTCOME'],
+  'discovery-type-filter': ['D_TYPE'], 'held-not-noshow': ['D_HELD'], 'comp-excluded': ['D_COMP'], 'family-match': ['D_FAMILY'],
+  'idempotent-rerun': ['D_RERUN'], 'forward-only': ['D_FORWARD'], 'window-30-days': ['D_WINDOW'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -181,6 +214,19 @@ const STAGE_ROWS = [['stage-cyy-registered', 'Registered'], ['stage-cyy-contacte
   .map(([k, n], i) => ({ id: `S${i}`, pipeline_id: 'P-CYY', legacy_key: k, name: n, position: i, org_id: ORG }))
 const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', name: 'Choose Your Year Dec 15', position: 9, org_id: ORG }], pipeline_stages: STAGE_ROWS,
   contacts: [{ id: 'E', tags: [] }] }
+
+// derived (inbox 007, 008): first touch Dec 2, the booking made Dec 4 for Dec 10 15:00 to 15:30, NOW Dec 16
+const FT = '2026-12-02T12:00:00.000Z'
+const DB_ = (o) => ({ booking_id: 'BK9', contact_id: 'A', appointment_type: 'Discovery Call', status: 'confirmed', starts_at: '2026-12-10T15:00:00.000Z',
+  ends_at: '2026-12-10T15:30:00.000Z', made_at: '2026-12-04T10:00:00.000Z', ...o })
+const DST = B.deriveSettings(null, new Date(NOW))
+const DCLS = (o, mark = false) => B.classifyBooking(DB_(o), mark, DST)
+const DP = (o) => ({ id: 'A', firstTouchAt: FT, tags: [], card: 'Registered', created_at: '2026-12-02T12:00:00.000Z', email: 'a@x.com', phone: null, custom_fields: null, mastermind_user_id: null, ...o })
+const DC = { orgId: ORG, routeKeys: [], stageIds: Object.fromEntries(STAGE_ROWS.map((r) => [r.name, r.id])) }
+const derive = (b, p, existing = [], mark = false) => { const cls = B.classifyBooking(DB_(b), mark, DST); return cls.counts ? B.planDerivedBooking(DB_(b), cls, DP(p), existing, DC) : cls }
+const asRows = (plan) => plan.inserts.map((r, i) => ({ id: `X${i}`, event: r.event, external_id: r.external_id, metadata: r.metadata }))
+const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amount_refunded_cents: 0, status: 'succeeded', description: 'Paywall: capacity-protocol',
+  paid_at: '2026-12-12T10:00:00.000Z', created_at: '2026-12-12T10:00:00.000Z', ...o })
 
 ;(async () => {
   // ── A_DEDUPE ──
@@ -391,7 +437,7 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     const zRoute = K.listeningRoutes(['tag:giveaway-eligible', 'tag:hook-organic', 'stage:s-att'], [C.TAGS.giveawayEligible], ['s-att', 's-stay'])
     // inbox 006: the booking events and the call tasks (with the imports' call-task step) send nothing and enroll no one;
     // each writes only its own tables and RPCs; the only RPC that records consent is the do-not-call revocation
-    const bcode = ['src/lib/ads/booking-events.ts', 'src/app/api/intake/events/route.ts'].map((f) => strip(fs.readFileSync(path.join(H.ROOT, f), 'utf8'))).join('\n')
+    const bcode = ['src/lib/ads/booking-events.ts', 'src/app/api/intake/events/route.ts', 'src/app/api/cron/ads-events/route.ts'].map((f) => strip(fs.readFileSync(path.join(H.ROOT, f), 'utf8'))).join('\n')
     const tcode = ['src/lib/ads/call-tasks.ts', 'src/app/api/intake/calls/route.ts'].map((f) => strip(fs.readFileSync(path.join(H.ROOT, f), 'utf8'))).join('\n')
     const newHits = banned.filter((b) => bcode.includes(b) || tcode.includes(b))
     const bOut = Array.from(bcode.matchAll(/\.rpc\('([a-z_]+)'/g)).map((m) => m[1]).concat(['record_consent', 'consent_events'].filter((b) => bcode.includes(b)))
@@ -402,7 +448,18 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     const tdb = H.stubDb({})
     await T.writeCallTasks(tdb, { rows: [{ org_id: ORG, contact_id: 'E', source: 'campaign', source_id: 'P-CYY' }] })
     const taskTables = Array.from(new Set(tdb.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
-    const newOk = !newHits.length && !bOut.length && !bWrites.length && !tRpcs.length && !tWrites.length && eq(taskTables, ['tasks']) && !tdb.calls.some((c) => c.rpc)
+    // inbox 007: the derivation writes only ad_events, contacts (no_show tag) and the card; its one delete is an inferred held row
+    const ddb = H.stubDb({ ...CYY_DB, contacts: [{ id: 'A', tags: [] }] })
+    const dplan = derive({}, {}, [], true), dlate = derive({}, { card: 'Discovery Held' }, [{ id: 'B1', event: 'booked', external_id: 'booking:BK9', metadata: {} },
+      { id: 'H1', event: 'held', external_id: 'booking:BK9', metadata: { inferred: true } }], true), dmove = derive({ status: 'confirmed' }, { card: 'Registered' })
+    await B.writeDerivation(ddb, ORG, { problem: null, plans: [dplan, dlate, dmove], hash: '', summary: {}, settings: DST })
+    const dTables = Array.from(new Set(ddb.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
+    const dRpcs = Array.from(new Set(ddb.calls.filter((c) => c.rpc).map((c) => c.rpc)))
+    const dDeletes = ddb.calls.filter((c) => c.ops && c.ops.some((o) => o[0] === 'delete'))
+    const dDelOk = dDeletes.length === 1 && dDeletes[0].table === 'ad_events' && dDeletes[0].ops.some((o) => o[0] === 'eq' && o[1][0] === 'metadata->>inferred' && o[1][1] === 'true')
+    const derivedOk = dTables.every((t) => B.DERIVE_WRITE_TABLES.includes(t)) && dRpcs.every((r) => B.DERIVE_WRITE_RPCS.includes(r)) && dDelOk
+      && !dTables.includes('contact_attribution') && !dTables.includes('tasks')
+    const newOk = derivedOk && !newHits.length && !bOut.length && !bWrites.length && !tRpcs.length && !tWrites.length && eq(taskTables, ['tasks']) && !tdb.calls.some((c) => c.rpc)
     check('K_NO_ENROLL', !hits.length && !rpcs.length && !writes.length && wroteTables.every((t) => K.WRITE_TABLES.includes(t))
       && calledRpcs.every((r) => K.WRITE_RPCS.includes(r)) && calledRpcs.includes('record_consent')
       && eq(route, ['tag:choose-your-year-dec-15']) && eq(stageRoute, ['stage:s-con']) && none.length === 0 && refused
@@ -603,6 +660,12 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
       finalE.move === null && ev(finalE) === 'held',
       booked.attribution === null && eq(answers.fillAnswers, { goal: 'sleep' }) && keep.fillAnswers === null,
     ]
+    // one id per booking: the route stores booking:<id> and payment:<id>, and keeps an id that already has the prefix
+    const v = (o) => B.validateBookingEvent({ ...EV(), ...o })
+    const ids = [v({}).event && v({}).event.external_id === 'booking:BK1', v({ kind: 'held' }).event.external_id === 'booking:BK1',
+      v({ external_id: 'booking:BK1' }).event.external_id === 'booking:BK1', v({ kind: 'enrolled', external_id: 'PY1' }).event.external_id === 'payment:PY1',
+      v({ kind: 'enrolled', external_id: 'payment:PY1' }).event.external_id === 'payment:PY1']
+    cases.push(...ids)
     check('B_MAP', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
   }
 
@@ -613,7 +676,10 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     const other = plan({}, { routeKeys: [`stage:${STAGE_IDS['Registered']}`] })
     const ok = p.move === null && p.moveSkipped === key && p.inserts.length === 1 && p.inserts[0].metadata.stage_move_skipped === key
       && p.tagsToAdd.includes(C.TAGS.campaign) && p.duplicate === false && other.move === 'Discovery Booked' && other.moveSkipped === null
-    check('B_SKIP', ok, { move: p.move, skipped: p.moveSkipped, meta: p.inserts[0] && p.inserts[0].metadata, other: other.move })
+    // the derivation uses the same rule
+    const dp = B.planDerivedBooking(DB_({ starts_at: '2026-12-17T15:00:00.000Z', ends_at: '2026-12-17T15:30:00.000Z' }), DCLS({ starts_at: '2026-12-17T15:00:00.000Z', ends_at: '2026-12-17T15:30:00.000Z' }), DP({}), [], { orgId: ORG, routeKeys: [key], stageIds: STAGE_IDS })
+    const dOk = dp.move === null && dp.moveSkipped === key && dp.inserts[0].metadata.stage_move_skipped === key && dp.inserts[0].event === 'booked'
+    check('B_SKIP', ok && dOk, { move: p.move, skipped: p.moveSkipped, meta: p.inserts[0] && p.inserts[0].metadata, other: other.move, dOk })
   }
 
   // ── T_ELIG ──
@@ -680,6 +746,130 @@ const CYY_DB = { pipelines: [{ id: 'P-CYY', legacy_key: 'pipeline-cyy-dec15', na
     const tagged = db.calls.some((x) => x.table === 'contacts' && x.ops.some((o) => o[0] === 'update' && (o[1][0].tags || []).includes('do_not_call')))
     const recorded = rpc.includes('record_consent') && closeAll && tagged && r.contacted === 'first'
     check('T_OUTCOME', cases.every(Boolean) && recorded, { cases: cases.map((x) => (x ? 1 : 0)).join(''), rpc, closeAll, tagged })
+  }
+
+  // ── D_TYPE ──
+  {
+    const t = (type, st = DST) => B.classifyBooking(DB_({ appointment_type: type }), false, st)
+    const over = B.deriveSettings({ discovery_appointment_types: ['Interesting meeting'] }, new Date(NOW))
+    const cases = [t('Discovery Call').counts === true, t('  discovery call ').counts === true, t('Interesting meeting').reason === 'not_discovery',
+      t('Discussion w/ Cameron').reason === 'not_discovery', t(null).reason === 'not_discovery', t('WNW Discovery Call').reason === 'not_discovery',
+      t('Interesting meeting', over).counts === true, t('Discovery Call', over).reason === 'not_discovery', eq(DST.discoveryTypes, ['Discovery Call'])]
+    check('D_TYPE', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── D_HELD ──
+  {
+    const ev = (p) => (p.inserts || []).map((r) => `${r.event}${r.metadata.inferred ? '*' : ''}`).join(',')
+    const past = derive({}, {}), future = derive({ starts_at: '2026-12-16T14:30:00.000Z', ends_at: '2026-12-16T15:30:00.000Z' }, {})
+    const noEnd = derive({ starts_at: '2026-12-16T13:30:00.000Z', ends_at: null }, {}), noEndSoon = derive({ starts_at: '2026-12-16T14:30:00.000Z', ends_at: null }, {})
+    const cancelled = derive({ status: 'cancelled' }, {}), released = derive({ status: 'released' }, {}), odd = derive({ status: 'completed' }, {})
+    const marked = derive({}, {}, [], true), nsStatus = derive({ status: 'no_show' }, {})
+    const inferredHeld = { id: 'H1', event: 'held', external_id: 'booking:BK9', metadata: { inferred: true, basis: 'confirmed_and_past' } }
+    const bookedRow = { id: 'B1', event: 'booked', external_id: 'booking:BK9', metadata: { scheduled_for: '2026-12-10T15:00:00.000Z' } }
+    const lateMark = derive({}, { card: 'Discovery Held' }, [bookedRow, inferredHeld], true)
+    const realHeld = { ...inferredHeld, id: 'H2', metadata: {} }
+    const lateMarkReal = derive({}, { card: 'Discovery Held' }, [bookedRow, realHeld], true)
+    const realSt = B.deriveSettings({ held_statuses: ['held'] }, new Date(NOW))
+    const real = B.planDerivedBooking(DB_({ status: 'held' }), B.classifyBooking(DB_({ status: 'held' }), false, realSt), DP({ card: 'Discovery Held' }), [bookedRow, inferredHeld], DC)
+    const realNew = B.planDerivedBooking(DB_({ status: 'held' }), B.classifyBooking(DB_({ status: 'held' }), false, realSt), DP({}), [], DC)
+    // the events route: a University held clears an inferred mark; a University no_show removes an inferred held row
+    const uHeld = plan({ kind: 'held', external_id: 'booking:BK9' }, { booked: BOOKED, card: 'Discovery Held', has: { held: true, enrolled: false }, heldRow: { id: 'H1', metadata: { inferred: true, basis: 'confirmed_and_past' } } })
+    const uNs = plan({ kind: 'no_show', external_id: 'booking:BK9' }, { booked: BOOKED, card: 'Discovery Held', has: { held: true, enrolled: false }, heldRow: { id: 'H1', metadata: { inferred: true } } })
+    const uNsReal = plan({ kind: 'no_show', external_id: 'booking:BK9' }, { booked: BOOKED, card: 'Discovery Held', has: { held: true, enrolled: false }, heldRow: { id: 'H2', metadata: {} } })
+    const cases = [
+      ev(past) === 'booked,held*' && past.inserts[1].metadata.basis === 'confirmed_and_past' && past.inserts[1].at === '2026-12-10T15:00:00.000Z' && past.heldKind === 'inferred',
+      ev(future) === 'booked',
+      ev(noEnd) === 'booked,held*' && ev(noEndSoon) === 'booked',
+      ev(cancelled) === 'booked' && cancelled.inserts[0].metadata.cancelled === true,
+      released.counts === false && released.reason === 'not_a_booking' && odd.counts === false && odd.reason === 'unknown_status',
+      ev(marked) === 'booked' && marked.inserts[0].metadata.no_show === true && eq(marked.tagsToAdd, ['no_show']),
+      ev(nsStatus) === 'booked' && nsStatus.inserts[0].metadata.no_show === true,
+      eq(lateMark.deleteInferredHeld, ['H1']) && lateMark.heldCardStays === true && !lateMark.inserts.some((r) => r.event === 'held') && lateMark.move === null,
+      eq(lateMarkReal.deleteInferredHeld, []) && !lateMarkReal.heldCardStays,
+      real.rowPatches.length === 1 && real.rowPatches[0].id === 'H1' && real.rowPatches[0].metadata.inferred === undefined && !real.deleteInferredHeld.length && !real.inserts.some((r) => r.event === 'held'),
+      ev(realNew) === 'booked,held' && realNew.heldKind === 'real',
+      uHeld.rowPatches.length === 1 && uHeld.rowPatches[0].metadata.inferred === undefined && uHeld.rowPatches[0].id === 'H1',
+      eq(uNs.deleteInferredHeld, ['H1']) && eq(uNsReal.deleteInferredHeld, []),
+      eq(DST.heldStatuses, []),
+    ]
+    check('D_HELD', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── D_COMP ──
+  {
+    const pp = (o) => B.planDerivedPurchase(PAY(o), DP({ card: 'Discovery Held' }), [], DC)
+    const ok = pp({}), part = pp({ status: 'partially_refunded', amount_refunded_cents: 29700 }), bundle = pp({ description: 'Paywall: capacity-protocol-phases-1-2-3' })
+    const cases = [
+      ok.inserts.length === 1 && ok.inserts[0].event === 'enrolled' && ok.inserts[0].value === 3297 && ok.inserts[0].external_id === 'payment:PY1' && ok.inserts[0].source === 'platform_sync' && ok.move === 'Enrolled',
+      part.inserts[0].value === 3000, bundle.inserts.length === 1,
+      pp({ amount_cents: 0 }) === 'not_paid', pp({ amount_refunded_cents: 329700, status: 'partially_refunded' }) === 'not_paid', pp({ status: 'refunded', amount_refunded_cents: 329700 }) === 'not_paid',
+      pp({ status: 'failed' }) === 'not_paid', pp({ description: 'Paywall: capacity-protocol-phase-2' }) === 'not_phase1', pp({ description: 'Fresh Air' }) === 'not_phase1',
+    ]
+    check('D_COMP', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── D_FAMILY ──
+  {
+    const older = DP({ id: 'A', email: 'a@x.com', created_at: '2026-01-01T00:00:00Z', mastermind_user_id: 'U1' })
+    const newer = DP({ id: 'N', email: 'other@x.com', created_at: '2026-12-01T00:00:00Z', custom_fields: { alt_emails: ['a@x.com'] } })
+    const ix = B.familyIndex([newer, older])
+    const cases = [
+      (B.familyOf(ix, { id: 'Z', email: 'A@X.com ' }) || {}).id === 'A',
+      (B.familyOf(ix, { id: 'Z', email: 'other@x.com' }) || {}).id === 'N',
+      (B.familyOf(ix, { user_id: 'U1' }) || {}).id === 'A',
+      (B.familyOf(ix, { id: 'Z', merged_into_id: 'A' }) || {}).id === 'A',
+      (B.familyOf(ix, { id: 'Z', phone: null, email: 'stranger@x.com' })) === null,
+      (B.familyOf(ix, { id: 'A' }) || {}).id === 'A',
+    ]
+    check('D_FAMILY', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── D_RERUN ──
+  {
+    const first = derive({}, {}), second = derive({}, { card: 'Discovery Held' }, asRows(first))
+    const c1 = derive({ status: 'cancelled' }, {}), c2 = derive({ status: 'cancelled' }, {}, asRows(c1))
+    const pay1 = B.planDerivedPurchase(PAY({}), DP({ card: 'Enrolled' }), [], DC), pay2 = B.planDerivedPurchase(PAY({}), DP({ card: 'Enrolled' }), asRows(pay1), DC)
+    // metadata only moves forward: a cancelled mark stays when the status reads confirmed again; a reschedule is added once
+    const back = derive({ starts_at: '2026-12-10T15:00:00.000Z' }, { card: 'Discovery Held' }, [{ id: 'B1', event: 'booked', external_id: 'booking:BK9', metadata: { scheduled_for: '2026-12-10T15:00:00.000Z', cancelled: true } },
+      { id: 'H1', event: 'held', external_id: 'booking:BK9', metadata: { inferred: true } }])
+    const moved = derive({ starts_at: '2026-12-11T15:00:00.000Z', ends_at: '2026-12-11T15:30:00.000Z' }, { card: 'Discovery Held' }, asRows(first))
+    const movedAgain = derive({ starts_at: '2026-12-11T15:00:00.000Z', ends_at: '2026-12-11T15:30:00.000Z' }, { card: 'Discovery Held' },
+      [{ id: 'X0', event: 'booked', external_id: 'booking:BK9', metadata: moved.bookedPatch ? moved.bookedPatch.metadata : {} }, asRows(first)[1]])
+    // rows only: whether the card moves again is D_FORWARD's
+    const none = (p) => !p.inserts.length && !p.bookedPatch && !p.rowPatches.length && !p.deleteInferredHeld.length && !p.tagsToAdd.length
+    const cases = [none(second), none(c2), pay1.inserts.length === 1 && none(pay2), none(back),
+      !!moved.bookedPatch && moved.bookedPatch.metadata.rescheduled_to === '2026-12-11T15:00:00.000Z' && moved.bookedPatch.metadata.reschedules === 1 && !moved.inserts.length,
+      none(movedAgain)]
+    check('D_RERUN', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── D_FORWARD ──
+  {
+    const fut = { starts_at: '2026-12-17T15:00:00.000Z', ends_at: '2026-12-17T15:30:00.000Z' }
+    const cases = [
+      derive(fut, { card: 'Registered' }).move === 'Discovery Booked', derive({}, { card: 'Contacted' }).move === 'Discovery Held',
+      derive(fut, { card: 'Discovery Held' }).move === null, derive({}, { card: 'Enrolled' }).move === null, derive(fut, { card: 'Not Now' }).move === 'Discovery Booked',
+      derive(fut, { card: 'Discovery Booked' }).move === null,
+      (() => { const p = derive({}, { card: null }); return p.move === null && p.noCard === true && p.inserts.length === 2 })(),
+      derive({ status: 'cancelled' }, { card: 'Registered' }).move === null,
+    ]
+    check('D_FORWARD', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+  }
+
+  // ── D_WINDOW ──
+  {
+    const day = (n) => new Date(Date.parse(FT) + n * 86400000).toISOString()
+    const cases = [
+      derive({ made_at: day(31), starts_at: day(32), ends_at: day(32) }, {}) === null,
+      derive({ made_at: '2026-12-01T00:00:00.000Z' }, {}) === null,
+      derive({ made_at: day(30), starts_at: day(40), ends_at: null }, {}) !== null,
+      (() => { const p = derive({ made_at: day(29), starts_at: day(31), ends_at: day(31) }, {}); return p && p.inserts.length === 1 && p.inserts[0].event === 'booked' })(),
+      B.planDerivedPurchase(PAY({ paid_at: day(31) }), DP({}), [], DC) === 'outside_window',
+      B.planDerivedPurchase(PAY({ paid_at: '2026-12-01T00:00:00.000Z' }), DP({}), [], DC) === 'outside_window',
+      typeof B.planDerivedPurchase(PAY({ paid_at: day(30) }), DP({}), [], DC) === 'object',
+    ]
+    check('D_WINDOW', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
   }
 
   // ── S_FORWARD ──
