@@ -20,14 +20,24 @@
 //   bc_counts   dry-run messages are counted as sent                                                      {BC}
 //   bc_cron     the cron tick releases a batch and works broadcasts that are not sending (a dry run, so    {BT}
 //               a broadcast nobody started; a paused one): both layers, the status list and the phase check
+// The Klaviyo generator (scripts/campaigns/klaviyo-suppressions-to-sql.cjs), checked on its generated SQL text, since
+// the harness has no database:
+//   bc_ks_after the consent revoke takes the Klaviyo date as occurred_at, so it sorts before the Dec 3     {KA}
+//               grant and loses
+//   bc_ks_match the revoke's contact match misses an address differing only in case or surrounding spaces  {KM}
+//   bc_ks_dupe  a survivor whose latest marketing email event is already revoked gets a second revoke      {KD}
+//   bc_ks_scope the revoke is written for another channel                                                  {KS}
+//   bc_ke_tag   the engaged apply replaces a contact's tags instead of adding one                          {KE}
 // Plain checks, no selector: BF (the end); BW (the 40 s time budget stops a chunk early, and the next call
 // finishes it, with no row lost or worked twice); BK (checkDraft takes the six tags, refuses checkout_link and a
 // spaced booking tag); BL (a leadconnectorhq.com link is refused); BN (an unset booking link skips the message,
 // nothing sent and no blank link; a set one is filled in); BS (the Klaviyo suppressions generator maps each row to
 // the right scope and reason, skips invalid and non-suppression rows, collapses duplicates); BR (its rollback deletes
 // only rows with the klaviyo_import_2026_12 source and this file's address and reason, and the apply writes only
-// public.suppressions).
-// TAMPER=1 runs every selector at once and must redden the union (ten checks).
+// public.suppressions and consent_events, never public.contacts; the rollback deletes suppressions rows by source
+// and only appends compensating grants to the append-only consent_events); BE (the "Sensorium, engaged only" smart
+// list passes checkDefinition, is the everyone list plus one rule, and picks only SNW, emailed, engaged contacts).
+// TAMPER=1 runs every selector at once and must redden the union (fifteen checks).
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that was not declared; 2 unknown
 // selector or a substitution that matched nothing; 3 a tampered run whose red set is not the declaration.
 const fs = require('fs'), path = require('path'), os = require('os'), Module = require('module')
@@ -42,6 +52,7 @@ const MODULES = ['lib/campaigns/broadcasts/types.ts', 'lib/campaigns/broadcasts/
   'lib/marketing/validate/sequence.ts', 'lib/marketing/team-member.ts', 'lib/marketing/smart-lists/load.ts', 'lib/marketing/smart-lists/match.ts']
 
 const RUN = 'lib/campaigns/broadcasts/run.ts', RULES = 'lib/campaigns/broadcasts/rules.ts'
+const GEN = 'scripts/campaigns/klaviyo-suppressions-to-sql.cjs'
 const TAMPERS = {
   bc_gate: [[RUN, "const mode: 'live' | 'dry_run' = forceDry ? 'dry_run' : g.mode", "const mode: 'live' | 'dry_run' = forceDry ? 'dry_run' : 'live'"]],
   bc_dry: [[RUN, "row.contact_id, key, phase === 'dry',", 'row.contact_id, key, false,']],
@@ -60,8 +71,16 @@ const TAMPERS = {
       "for (const id of [...await deps.store.listBroadcastIds('sending'), ...await deps.store.listBroadcastIds('dry_run'), ...await deps.store.listBroadcastIds('paused')]) {\n    await releaseNextBatch(deps, id)"],
     [RUN, "{ startedAt, requirePhase: 'send' }", '{ startedAt }'],
   ],
+  bc_ks_after: [[GEN, "                            'klaviyo_dates', coalesce(to_jsonb(t.klaviyo_dates), '[]'::jsonb), 'matched_contact_ids', to_jsonb(t.matched_ids)),\n         v_now\n",
+    "                            'klaviyo_dates', coalesce(to_jsonb(t.klaviyo_dates), '[]'::jsonb), 'matched_contact_ids', to_jsonb(t.matched_ids)),\n         coalesce(t.klaviyo_dates[1]::timestamptz, v_now)\n"]],
+  bc_ks_match: [[GEN, "    join public.contacts c on c.org_id = v_org and lower(btrim(c.email)) = x.address\n    join public.contacts sc on sc.id = public.hub_resolve_contact(c.id) and sc.org_id = v_org\n   group by",
+    "    join public.contacts c on c.org_id = v_org and c.email = x.address\n    join public.contacts sc on sc.id = public.hub_resolve_contact(c.id) and sc.org_id = v_org\n   group by"]],
+  bc_ks_dupe: [[GEN, "    from klaviyo_revoke_targets t\n   where not t.already_revoked;", "    from klaviyo_revoke_targets t;"]],
+  bc_ks_scope: [[GEN, "t.survivor_address, 'email', 'marketing', 'revoked'", "t.survivor_address, 'sms', 'marketing', 'revoked'"]],
+  bc_ke_tag: [[GEN, "set tags = array_append(coalesce(c.tags, '{}'::text[]), '${ENGAGED_TAG}')", "set tags = array['${ENGAGED_TAG}']"]],
 }
-const RED_OF = { bc_gate: ['BG'], bc_dry: ['BY'], bc_dupe: ['BU'], bc_batch: ['BB'], bc_pause: ['BP'], bc_paused: ['BQ'], bc_deny: ['BD'], bc_exclude: ['BX'], bc_counts: ['BC'], bc_cron: ['BT'] }
+const RED_OF = { bc_gate: ['BG'], bc_dry: ['BY'], bc_dupe: ['BU'], bc_batch: ['BB'], bc_pause: ['BP'], bc_paused: ['BQ'], bc_deny: ['BD'], bc_exclude: ['BX'], bc_counts: ['BC'], bc_cron: ['BT'],
+  bc_ks_after: ['KA'], bc_ks_match: ['KM'], bc_ks_dupe: ['KD'], bc_ks_scope: ['KS'], bc_ke_tag: ['KE'] }
 
 const sel = process.env.TAMPER || ''
 const active = sel === '1' ? Object.keys(TAMPERS) : sel ? sel.split(',') : []
@@ -90,7 +109,19 @@ Module._resolveFilename = function (req, parent, ...rest) {
 process.env.HUB_UNSUBSCRIBE_SECRET = 'harness-only-unsubscribe-value-0123456789abcdef'
 const run = require(path.join(out, RUN.replace(/\.ts$/, '.js')))
 const backing = require(path.join(out, 'lib/campaigns/broadcasts/backing.js'))
-const kl = require(path.join(ROOT, 'scripts', 'campaigns', 'klaviyo-suppressions-to-sql.cjs'))
+// the generator, copied into this run's directory with the active tampers applied
+const kl = (() => {
+  let src = fs.readFileSync(path.join(ROOT, GEN), 'utf8').replace(/\r\n/g, '\n')
+  for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
+    if (file !== GEN) continue
+    if (!src.includes(from)) { console.error(`dead anchor: ${t} in ${file}`); process.exit(2) }
+    src = src.split(from).join(to)
+  }
+  const dest = path.join(out, 'klaviyo-suppressions-to-sql.cjs')
+  fs.writeFileSync(dest, src.replace(/^#!.*\n/, ''))
+  return require(dest)
+})()
+const match = require(path.join(out, 'lib/marketing/smart-lists/match.js'))
 
 // ── the in-memory store ──
 let seq = 0
@@ -395,14 +426,58 @@ async function main() {
       && counts.duplicates === 2 && counts.to_insert === 8, { got, counts })
     const apply = kl.renderApply(list, counts, ['f1.csv', 'f2.csv'], 'T')
     const rb = kl.renderRollback(list, counts, ['f1.csv', 'f2.csv'], 'T')
-    const code = (t) => t.replace(/--[^\n]*/g, '')
-    const rbDml = code(rb).match(/\b(insert|update|delete|truncate|drop|alter)\b/gi) || []
-    const applyDml = (code(apply).match(/\b(insert\s+into|update|delete|truncate|drop|alter)\s+[\w.]+/gi) || []).map((x) => x.replace(/\s+/g, ' ').toLowerCase())
-    const rbOk = rbDml.length === 1 && /delete from public\.suppressions s/.test(code(rb)) && /s\.source = 'klaviyo_import_2026_12'/.test(code(rb))
-      && /s\.address = x\.address and s\.reason = x\.reason/.test(code(rb)) && /s\.channel = 'email'/.test(code(rb)) && rb.includes("('o''brien@example.test', 'unsubscribe')")
-    const applyOk = JSON.stringify([...new Set(applyDml)].sort()) === JSON.stringify(['insert into klaviyo_suppressions_in', 'insert into public.suppressions'])
-      && /on conflict do nothing/.test(apply) && !/consent_events|public\.contacts/.test(code(apply))
+    const code = (t) => t.replace(/--[^\n]*/g, '').replace(/on commit drop/g, '')
+    const dml = (t) => [...new Set((code(t).match(/\b(insert\s+into|update|delete\s+from|truncate|drop|alter)\s+[\w.]+/gi) || []).map((x) => x.replace(/\s+/g, ' ').toLowerCase()))].sort()
+    const rbDml = dml(rb), applyDml = dml(apply)
+    const rbGrant = (code(rb).match(/insert into public\.consent_events[\s\S]*?;/) || [''])[0]
+    const rbOk = JSON.stringify(rbDml) === JSON.stringify(['delete from public.suppressions', 'insert into public.consent_events'])
+      && /s\.source = 'klaviyo_import_2026_12'/.test(code(rb)) && /s\.address = x\.address and s\.reason = x\.reason/.test(code(rb))
+      && /s\.channel = 'email'/.test(code(rb)) && rb.includes("('o''brien@example.test', 'unsubscribe')")
+      && /'granted'/.test(rbGrant) && /'klaviyo_suppressions_2026_12_rollback'/.test(rbGrant) && /where r\.still_latest and r\.prior_action = 'granted'/.test(rbGrant)
+      && /ce\.evidence ->> 'batch' = 'klaviyo_suppressions_2026_12'/.test(code(rb))
+    const applyOk = JSON.stringify(applyDml) === JSON.stringify(['insert into klaviyo_suppressions_in', 'insert into public.consent_events', 'insert into public.suppressions', 'update klaviyo_revoke_targets'])
+      && /on conflict do nothing/.test(apply) && !/public\.contacts\s+(set|c\s+set)/.test(code(apply))
     check('BR', rbOk && applyOk, { rbDml, applyDml })
+
+    // the revoke statement and the target table, as generated
+    const ins = (code(apply).match(/insert into public\.consent_events[\s\S]*?;/) || [''])[0]
+    const targets = (code(apply).match(/create temporary table klaviyo_revoke_targets[\s\S]*?;/) || [''])[0]
+    const verifyAt = code(apply).indexOf("is distinct from 'marketing_revoked'"), commitAt = code(apply).lastIndexOf('commit;')
+    // KA: occurred_at is the apply time; the Klaviyo date lives only in evidence; the latest event is checked before commit
+    check('KA', /occurred_at\)\s*select/.test(ins) && /\),\s*v_now\s+from klaviyo_revoke_targets t/.test(ins) && /v_now timestamptz := now\(\);/.test(apply)
+      && verifyAt > code(apply).indexOf(ins) && verifyAt < commitAt && /raise exception 'klaviyo suppressions: %/.test(apply), { ins })
+    // KM: contacts matched by lower(btrim(email)) against the lowercased, trimmed export address
+    check('KM', /join public\.contacts c on c\.org_id = v_org and lower\(btrim\(c\.email\)\) = x\.address/.test(targets)
+      && apply.includes("('a@example.test', 'marketing', 'unsubscribe'") && !/'\s+a@example\.test/i.test(apply), { targets })
+    // KD: one revoke per surviving contact, none where the latest marketing email event is already revoked
+    check('KD', /group by sc\.id/.test(targets) && /where not t\.already_revoked;$/.test(ins.trim())
+      && /set already_revoked = true\s+where \(public\.consent_state\(t\.survivor, 'email', 'marketing'\) ->> 'reason'\) = 'marketing_revoked'/.test(code(apply)), { ins })
+    // KS: channel email, kind marketing, action revoked, this org only, source import
+    check('KS', /select v_org, t\.survivor, t\.survivor_address, 'email', 'marketing', 'revoked', t\.basis, 'import',/.test(ins)
+      && /c\.org_id = v_org/.test(targets) && /sc\.org_id = v_org/.test(targets) && /hub_resolve_contact\(c\.id\)/.test(targets), { ins })
+
+    // KE: the engaged apply adds one tag to the matched survivors and removes nothing; the rollback removes that tag only
+    const eg = kl.buildEngaged([{ name: 'e.csv', text: 'Email,Last Open\n " Q@Example.test ",2026-11-01\nq@example.test,2026-11-02\nnope,2026-11-03\nr@example.test,\n' }])
+    const ea = code(kl.renderEngaged('apply', eg.list, eg.counts, ['e.csv'], 'T')), er = code(kl.renderEngaged('rollback', eg.list, eg.counts, ['e.csv'], 'T'))
+    const eUpd = (ea.match(/update public\.contacts c[\s\S]*?;/g) || []), rUpd = (er.match(/update public\.contacts c[\s\S]*?;/g) || [])
+    check('KE', JSON.stringify(eg.list) === JSON.stringify(['q@example.test', 'r@example.test']) && eg.counts.invalid_email === 1 && eg.counts.duplicates === 1
+      && eUpd.length === 1 && /set tags = array_append\(coalesce\(c\.tags, '\{\}'::text\[\]\), 'klaviyo_engaged_2026_12'\)\s+from klaviyo_engaged_targets t\s+where c\.id = t\.id and not/.test(eUpd[0])
+      && rUpd.length === 1 && /set tags = array_remove\(c\.tags, 'klaviyo_engaged_2026_12'\)\s+from klaviyo_engaged_targets t/.test(rUpd[0])
+      && /lower\(btrim\(c\.email\)\) = x\.address/.test(ea) && /set_config\('app\.suppress_enrollment_trigger', 'on', true\)/.test(ea)
+      && !/consent_events|public\.suppressions/.test(ea + er), { eUpd, rUpd })
+  }
+
+  // BE: the "Sensorium, engaged only" list is accepted as saved, is the everyone list plus one rule, and picks only
+  // SNW contacts with an email and the engaged tag (no selector)
+  {
+    const ce = match.checkDefinition(kl.LIST_ENGAGED), cv = match.checkDefinition(kl.LIST_EVERYONE), cx = match.checkDefinition(kl.LIST_EXCLUDE)
+    const F = (id, tags, email) => ({ contact_id: id, tags, email, brand: 'np', created_at: '2026-01-01T00:00:00Z' })
+    const facts = [F('a', ['SNW', 'klaviyo_engaged_2026_12'], 'a@example.test'), F('b', ['SNW'], 'b@example.test'),
+      F('c', ['klaviyo_engaged_2026_12'], 'c@example.test'), F('d', ['SNW', 'klaviyo_engaged_2026_12'], null)]
+    const pick = (d) => match.members(d, facts, Date.now()).map((f) => f.contact_id).join(',')
+    const oneApart = JSON.stringify(kl.LIST_ENGAGED.rules.slice(0, kl.LIST_EVERYONE.rules.length)) === JSON.stringify(kl.LIST_EVERYONE.rules)
+      && kl.LIST_ENGAGED.rules.length === kl.LIST_EVERYONE.rules.length + 1
+    check('BE', ce.ok && cv.ok && cx.ok && oneApart && pick(ce.definition) === 'a' && pick(cv.definition) === 'a,b', { ce: ce.ok, cv: cv.ok, oneApart, engaged: ce.ok && pick(ce.definition), everyone: cv.ok && pick(cv.definition) })
   }
 
   // BF: the end: no pending, released or deferred row left means sent (no selector)
