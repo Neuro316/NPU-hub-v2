@@ -330,10 +330,11 @@ export function wordingOf(row: KlaviyoProfileRow, versions: readonly PageVersion
   }
 }
 
-const revoked = (r: string | null | undefined) => String(r ?? '').endsWith('_revoked')
+/** Pure: a consent_state reason that is a revocation (either kind). Shared with the Meta lead path (meta-leads.ts). */
+export const revoked = (r: string | null | undefined) => String(r ?? '').endsWith('_revoked')
 
-/** Pure: whether consent of `kind` is already in force, from consent_state's reasons for marketing and service. */
-const alreadyGranted = (kind: 'marketing' | 'service', marketing: string | null | undefined, service: string | null | undefined) =>
+/** Pure: whether consent of `kind` is already in force, from consent_state's reasons for marketing and service. Shared with meta-leads.ts. */
+export const alreadyGranted = (kind: 'marketing' | 'service', marketing: string | null | undefined, service: string | null | undefined) =>
   kind === 'marketing' ? marketing === 'marketing_granted' : service === 'service_granted' || service === 'marketing_grant_covers_service'
 
 /**
