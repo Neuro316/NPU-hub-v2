@@ -1,7 +1,7 @@
 // The two CSV exports on the Ads page, for the Friday report ("the numbers quoted from the dashboard and the file name
 // of the export"). Built in the browser from the data already on the page; escaping is csvCell/toCsv in roi.ts.
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
-// include list), then the column header, then the rows.
+// include and exclude lists, the spend the exclude list left out of the range), then the column header, then the rows.
 import { toCsv, type AdLine } from '@/lib/ads/roi'
 import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
@@ -14,7 +14,8 @@ interface SpendLine {
 }
 export interface ExportData {
   range: number; since: string; until: string
-  settings: { campaign_name_include: string[] }
+  settings: { campaign_name_include: string[]; campaign_name_exclude: string[] }
+  left_out: { amount: number; campaigns: number }
   status: { lastImportedAt: string | null }
   hooks: (SpendLine & { row: string })[]; totals: SpendLine
   ads: AdLine[]
@@ -40,7 +41,9 @@ function meta(d: ExportData, stamp: string): Cell[][] {
     ['Range', `${d.range} days`, 'First date', d.since, 'Last date', d.until, 'Exported', stamp],
     ['Newest import', d.status.lastImportedAt ?? 'none', 'Include list', d.settings.campaign_name_include.join(' | ') || 'every campaign (empty list)',
       'Scorecard state', w ? `${w.label}: ${w.state === 'unavailable' ? 'unavailable' : STATE_LABEL[w.state]}` : 'none',
-      'Events as of', w && w.state !== 'unavailable' ? w.events_as_of ?? 'none' : 'none'],
+      'Events as of', w && w.state !== 'unavailable' ? w.events_as_of ?? 'none' : 'none',
+      'Exclude list', d.settings.campaign_name_exclude.join(' | ') || 'nothing excluded (empty list)',
+      'Left out', `$${d.left_out.amount.toFixed(2)} in ${d.left_out.campaigns} campaigns matching the exclude list`],
   ]
 }
 

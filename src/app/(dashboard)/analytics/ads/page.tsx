@@ -22,7 +22,7 @@ interface Run { started_at: string; finished_at: string | null; ok: boolean | nu
 interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
-  ads: AdLine[]; campaigns: CampaignSpend[]
+  ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
   broadcasts?: BroadcastsBlock; email_in_broadcasts?: number
@@ -233,7 +233,8 @@ export default function AdsDashboardPage() {
                 <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><SpendCells l={data.totals} /></tr>
               </tbody>
             </table>
-            <p className="text-[10px] text-gray-400 mt-2">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
+            <p className="text-[11px] text-gray-500 mt-2">Left out: {usd(data.left_out.amount)} in {int(data.left_out.campaigns)} {data.left_out.campaigns === 1 ? 'campaign' : 'campaigns'} matching the exclude list ({data.settings.campaign_name_exclude.length ? data.settings.campaign_name_exclude.join(', ') : 'empty'}), {day(data.since)} to {day(data.until)}. They are in no table, total or export on this page.</p>
+            <p className="text-[10px] text-gray-400 mt-1">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
             <p className="text-[10px] text-gray-400 mt-1">{LINK_OVER_CLICKS_HELP}</p>
           </div>
 

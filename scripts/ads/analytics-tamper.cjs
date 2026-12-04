@@ -155,7 +155,7 @@ const TAMPERS = {
   rowsource: [[ROI, "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']", "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'participant_import', 'university']"]],
   qualified: [[ROI, ".filter((a): a is ScoreAttribution => !!a && !!String(a.q2 ?? '').trim())", '.filter((a): a is ScoreAttribution => !!a)']],
   closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
-  webspend: [[ROI, "    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!includeCampaign(r.campaign_name, include)) continue\n']],
+  webspend: [[ROI, "    if (!(r.date <= lastDate && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!countsCampaign(r.campaign_name, lists)) continue\n']],
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
   marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
   freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
@@ -232,6 +232,8 @@ const same = (got, want) => (want !== null && typeof want === 'object' ? JSON.st
 const all = (cases) => cases.every(([, got, want]) => same(got, want))
 const bad = (cases) => cases.filter(([, got, want]) => !same(got, want)).map(([name, got]) => ({ name, got: typeof got === 'number' ? String(got) : got }))
 const run = (id, cases) => check(id, all(cases), bad(cases))
+// hub_ads include and exclude lists as the roi.ts spend functions take them
+const LISTS = (include, exclude = []) => ({ campaign_name_include: include, campaign_name_exclude: exclude })
 
 ;(async () => {
   const { rowOf, includeCampaign, ratio, line, perPerson, complaintAlert, parseHubAds, HUB_ADS_DEFAULTS } = roi
@@ -391,7 +393,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['frequency 3.01 is fatigue watch', mk(0, 0, 0, 3.01), ['Fatigue watch']],
     ])
     const day = (date, reach) => ({ date, ad_id: 'AD1', campaign_name: 'C', adset_name: 'S', ad_name: 'NP_Live_W1_video', spend: 10, impressions: 600, link_clicks: 0, leads_reported: 0, reach, video_3s_plays: null })
-    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], ['c'], { today: '2026-12-05', lastImportedAt: '2026-12-05T11:05:00.000Z', now: new Date('2026-12-05T15:00:00.000Z') })
+    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], LISTS(['c']), { today: '2026-12-05', lastImportedAt: '2026-12-05T11:05:00.000Z', now: new Date('2026-12-05T15:00:00.000Z') })
     run('R_FREQ', [
       ['two days, 1200 over 300 plus 100', frequencyAtLeast(1200, [300, 100]), 3],
       ['by ad table', ads[0] && ads[0].frequency, 3],
@@ -425,7 +427,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
 
   // ── webinar scorecard: hand-written rows ──
   const { scorecard, inWindow, inWebinarRow, closeRate, webinarSpend } = roi
-  const NOSPEND = webinarSpend([], [], '2026-12-15')
+  const NOSPEND = webinarSpend([], LISTS([]), '2026-12-15')
   const T0 = '2026-12-01T12:00:00.000Z'
   // one card per person unless a test says otherwise: its own email, no phone
   const person = (id, extra = {}) => ({ id, email: `${id}@example.com`, phone: null, tags: [], ...extra })
@@ -516,7 +518,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     const w = webinarSpend([
       sp('2026-12-14', 'NP_Live_W1_video', 10), sp('2026-12-15', 'NP_Live_W1_static', 5),
       sp('2026-12-16', 'NP_Live_W1_video', 7), sp('2026-12-10', 'OCT 10/20 webinar 1 - Copy', 20),
-    ], ['choose your year'], '2026-12-15')
+    ], LISTS(['choose your year']), '2026-12-15')
     run('S_WEBSPEND', [
       ['total through Dec 15, hook ads only', w.total, 15],
       ['W1', w.byHook.W1, 15],
@@ -796,7 +798,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     const { margin, HUB_ADS_DEFAULTS: D, webinarSpend: ws } = roi
     const enr = (id, value) => ({ contact_id: id, event: 'enrolled', at: T0, value })
     const cs = [person('m1'), person('m2'), person('m3')]
-    const spendW1 = { total: 1000, byHook: { ...ws([], [], '2026-12-15').byHook, W1: 1000 } }
+    const spendW1 = { total: 1000, byHook: { ...ws([], LISTS([]), '2026-12-15').byHook, W1: 1000 } }
     const card = scorecard(cs, [attr('m1', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m2', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m3')],
       [enr('m1', 3297), enr('m2', '5747'), enr('m3', null)], 30, spendW1, D)
     const m = margin([3297, 5747], D, 1000)

@@ -48,6 +48,47 @@ export function includeCampaign(campaignName: string | null | undefined, include
   return list.some((x) => name.includes(x))
 }
 
+/**
+ * hub_ads.campaign_name_exclude (hub-analytics inbox 007, fix 3): true when the campaign name contains any entry,
+ * matched the way the include list matches (case ignored, entries trimmed, blank entries dropped). An empty list
+ * excludes nothing; a null name is never excluded.
+ */
+export function excludeCampaign(campaignName: string | null | undefined, excludeList: readonly string[]): boolean {
+  const entries = excludeList.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
+  if (!entries.length || campaignName == null) return false
+  const lowered = campaignName.trim().toLowerCase()
+  return entries.some((x) => lowered.includes(x))
+}
+
+export interface CampaignLists { campaign_name_include: readonly string[]; campaign_name_exclude: readonly string[] }
+
+/**
+ * THE rule for whether a campaign's spend counts anywhere on the Ads page (tiles, Spend by hook, Earlier and other
+ * campaigns, By ad, webinar spend, What we kept, readiness marks, the no-leads flag and every export): it passes the
+ * include list and matches no exclude entry. Exclude wins over include.
+ */
+export function countsCampaign(campaignName: string | null | undefined, lists: CampaignLists): boolean {
+  return includeCampaign(campaignName, lists.campaign_name_include) && !excludeCampaign(campaignName, lists.campaign_name_exclude)
+}
+
+export type CampaignState = 'kept' | 'not included' | 'excluded'
+/** For the settings panel: excluded (the exclude list wins), else left out by the include list, else kept. */
+export function campaignState(campaignName: string | null | undefined, lists: CampaignLists): CampaignState {
+  if (excludeCampaign(campaignName, lists.campaign_name_exclude)) return 'excluded'
+  return includeCampaign(campaignName, lists.campaign_name_include) ? 'kept' : 'not included'
+}
+
+/** "Left out: $<amount> in <n> campaigns matching the exclude list", over the rows given (the selected range). */
+export function leftOut(rows: readonly Pick<SpendLike, 'campaign_name' | 'spend'>[], lists: CampaignLists): { amount: number; campaigns: number } {
+  let amount = 0
+  const names = new Set<string>()
+  for (const r of rows) {
+    if (!excludeCampaign(r.campaign_name, lists.campaign_name_exclude)) continue
+    amount += n0(r.spend); names.add(r.campaign_name ?? '')
+  }
+  return { amount: Math.round(amount * 100) / 100, campaigns: names.size }
+}
+
 // ── settings ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface HubAds {
@@ -60,6 +101,8 @@ export interface HubAds {
   program_prices: { phase1: number; series: number; [k: string]: unknown }
   complaint_alert_rate: number
   campaign_name_include: string[]
+  /** campaigns left out of every table, total and export (fix 3); default the Sensorium marketplace boosts */
+  campaign_name_exclude: string[]
   /** Conversions API switch (src/lib/ads/capi.ts). Off by default; turning it on needs Cameron's go. */
   capi_enabled: boolean
   /** When not empty, sends go to Meta's Test Events and never consume the queue. */
@@ -78,6 +121,7 @@ export const HUB_ADS_DEFAULTS: HubAds = {
   program_prices: { phase1: 3297, series: 5747 },
   complaint_alert_rate: 0.001,
   campaign_name_include: [],
+  campaign_name_exclude: ['Marketplace listing boosted'],
   capi_enabled: false,
   capi_test_event_code: '',
 }
@@ -117,6 +161,10 @@ export function parseHubAds(value: unknown): HubAds {
     campaign_name_include: Array.isArray(v.campaign_name_include)
       ? v.campaign_name_include.filter((x): x is string => typeof x === 'string')
       : [...d.campaign_name_include],
+    // a missing key gets the default; a list saved on purpose, even an empty one, is kept as saved
+    campaign_name_exclude: Array.isArray(v.campaign_name_exclude)
+      ? v.campaign_name_exclude.filter((x): x is string => typeof x === 'string')
+      : [...d.campaign_name_exclude],
     // only a real true turns the Conversions API on
     capi_enabled: v.capi_enabled === true,
     capi_test_event_code: typeof v.capi_test_event_code === 'string' ? v.capi_test_event_code.trim() : d.capi_test_event_code,
@@ -236,14 +284,14 @@ export interface SpendTables {
 
 /**
  * Hook rows H0 to H6 then W1 (always all eight, zeros when there is no spend), the hook totals, and the baseline by
- * campaign_name (sorted by spend), from spend rows that pass the include list. Baseline is never in the hook totals.
+ * campaign_name (sorted by spend), from spend rows that count (countsCampaign). Baseline is never in the hook totals.
  */
-export function spendTables(rows: readonly SpendLike[], includeList: readonly string[]): SpendTables {
+export function spendTables(rows: readonly SpendLike[], lists: CampaignLists): SpendTables {
   const hooks = new Map<HookRow, Sums>(HOOK_ROWS.map((h) => [h, empty()]))
   const base = new Map<string, Sums>()
   const tot = empty(), baseTot = empty()
   for (const r of rows) {
-    if (!includeCampaign(r.campaign_name, includeList)) continue
+    if (!countsCampaign(r.campaign_name, lists)) continue
     const row = rowOf(r.ad_name, r.adset_name, 'spend')
     if (row === 'baseline' || row === 'organic') {
       const k = r.campaign_name ?? '(no campaign name)'
@@ -315,11 +363,11 @@ export function liveState(lastSpendDay: string, clock: LiveClock): LiveState {
 }
 
 /**
- * One line per ad with spend in the rows (already limited to the range), passing the include list, sorted by spend.
+ * One line per ad with spend in the rows (already limited to the range) that count (countsCampaign), sorted by spend.
  * live: see liveState.
  */
-export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], include: readonly string[], clock: LiveClock): AdLine[] {
-  const kept = rows.filter((r) => includeCampaign(r.campaign_name, include))
+export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], lists: CampaignLists, clock: LiveClock): AdLine[] {
+  const kept = rows.filter((r) => countsCampaign(r.campaign_name, lists))
   const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string }>()
   for (const r of kept) {
     let a = by.get(r.ad_id)
@@ -471,15 +519,15 @@ export function personHook(a: Pick<ScoreAttribution, 'ad_name' | 'adset_name' | 
 export interface WebinarSpend { total: number; byHook: Record<HookRow, number> }
 
 /**
- * Webinar spend: rows that pass the include list, whose rowOf is H0 to H6 or W1, dated on or before lastDate (the
+ * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H6 or W1, dated on or before lastDate (the
  * New York date of the webinar's start_at). Baseline-named rows are never in it. Independent of the page's range.
  */
-export function webinarSpend(rows: readonly DatedSpend[], include: readonly string[], lastDate: string): WebinarSpend {
+export function webinarSpend(rows: readonly DatedSpend[], lists: CampaignLists, lastDate: string): WebinarSpend {
   const byHook = Object.fromEntries(HOOK_ROWS.map((h) => [h, 0])) as Record<HookRow, number>
   let total = 0
   for (const r of rows) {
     const row = rowOf(r.ad_name, r.adset_name, 'spend')
-    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue
+    if (!(r.date <= lastDate && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue
     total += n0(r.spend)
     if (row in byHook) byHook[row as HookRow] += n0(r.spend)
   }
