@@ -4,6 +4,7 @@
 // Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H6, W1) with Meta-reported leads,
 // the earlier and other campaigns, the import status and email health per send. Speed to first call comes next.
 import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
@@ -170,6 +171,7 @@ export default function AdsDashboardPage() {
           {data && <StatusLine d={data} />}
         </div>
         <div className="flex items-center gap-1.5 flex-wrap">
+          <Link href="/analytics" className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50">Growth Dashboard</Link>
           {([7, 30, 90] as const).map((r) => (
             <button key={r} onClick={() => setRange(r)} className={`px-2.5 py-1 text-[11px] rounded-lg border ${range === r ? 'bg-np-blue text-white border-np-blue' : 'border-gray-200 text-gray-600 hover:bg-gray-50'}`}>{r} days</button>
           ))}
