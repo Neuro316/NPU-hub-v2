@@ -51,6 +51,18 @@
 //                and phone (and value and USD for Purchase)
 //   C_MARK       sent_to_meta_at is set only after Meta accepts the batch, and never with a test event code
 //   P_SPEEDWHO   persons tagged do_not_call or existing_client, or with no phone, are left out and counted as such
+//   Scorecard second pass (roi.ts scoreState, personRevenue, the giveaway rule, attendance detail, walkIns):
+//   S_ATTSTATE   at or after start_at with registrants and no attended event the state is waiting_attendance (so
+//                show rate never reads 0%); with one attended event it is ready
+//   S_PRESTATE   before start_at with registrants the state is registered (also when an attended row exists); no
+//                person is waiting
+//   S_REVDUP     one purchase written as payment:<id> and as the University's id counts once (3297, not 6594); two
+//                payment: rows add up; with no payment: row the other rows add up
+//   S_WINNER     a giveaway_winner:phase1 person with no amount is not a buyer and not in close rate (1 buyer over 2
+//                held is 0.5); Giveaway delivery is 550 and the winner is counted as left out
+//   S_STAYED     stayed to end counts only attended rows whose metadata has stayed_to_end true
+//   S_WALKIN     an attendee with no registrant source on any card is counted as attended without registering (1)
+//                and leaves registrants unchanged
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -80,6 +92,12 @@
 //   margin      the cohort cost is not divided by cohort size          {M_MARGIN}
 //   speed       the 24 hour boundary drops out                         {P_SPEED}
 //   speedwho    the do_not_call and existing_client exclusion is gone  {P_SPEEDWHO}
+//   attstate    after start_at with no attended event the state is ready  {S_ATTSTATE}
+//   prestate    before start_at the registered state is skipped        {S_PRESTATE}
+//   revdup      payment: rows and the other enrolled rows are both summed  {S_REVDUP}
+//   winner      a giveaway winner with no amount is counted as a buyer {S_WINNER}
+//   stayed      stayed to end counts every attendee                    {S_STAYED}
+//   walkin      an attendee with no attribution row is dropped from the count  {S_WALKIN}
 // TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
@@ -120,6 +138,12 @@ const TAMPERS = {
   margin: [[ROI, "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0\n", "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) : 0\n"]],
   speed: [[ROI, '  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }\n', '  return { minutes, within: first !== null && first - start < H24_MS, called: first !== null }\n']],
   speedwho: [[ROI, '    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone\n', '    const excluded = noPhone\n']],
+  attstate: [[ROI, "  if (!(attendees > 0)) return 'waiting_attendance'\n", '']],
+  prestate: [[ROI, "  if (now.getTime() < Date.parse(startAt)) return 'registered'\n", '']],
+  revdup: [[ROI, '  const use = derived.length ? derived : enrolled\n', '  const use = enrolled\n']],
+  winner: [[ROI, '    const winnerFree = isGiveawayWinner(tags) && !(value !== null && value > 0)\n', '    const winnerFree = false\n']],
+  stayed: [[ROI, "e.event === 'attended' && isObj(e.metadata) && e.metadata.stayed_to_end === true", "e.event === 'attended'"]],
+  walkin: [[ROI, '    if (g.some((c) => attendedIds.has(c.id))) n++\n', '    if (g.some((c) => attendedIds.has(c.id) && attrOf.has(c.id))) n++\n']],
   csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
 }
 const RED_OF = {
@@ -129,6 +153,7 @@ const RED_OF = {
   closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
   marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'], margin: ['M_MARGIN'],
   capioff: ['C_OFF'], capihash: ['C_HASH'], capiclean: ['C_CLEAN'], capimark: ['C_MARK'],
+  attstate: ['S_ATTSTATE'], prestate: ['S_PRESTATE'], revdup: ['S_REVDUP'], winner: ['S_WINNER'], stayed: ['S_STAYED'], walkin: ['S_WALKIN'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -440,6 +465,75 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['nine hook rows', card.hooks.length, 9],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
+    ])
+  }
+
+  // ── scorecard second pass ──
+  {
+    const { scoreState } = roi
+    const START = '2026-12-15T17:00:00.000Z'
+    const after = new Date('2026-12-15T19:00:00.000Z'), atStart = new Date(START), before = new Date('2026-12-14T19:00:00.000Z')
+    const cs = [person('t1'), person('t2')]
+    const noAtt = scorecard(cs, [attr('t1'), attr('t2')], [ev('t1', 'booked')], 30, NOSPEND).row
+    const oneAtt = scorecard(cs, [attr('t1'), attr('t2')], [ev('t1', 'attended')], 30, NOSPEND).row
+    run('S_ATTSTATE', [
+      ['after start, no attended event', scoreState(noAtt.registrants, noAtt.attendees, START, after), 'waiting_attendance'],
+      ['at the start instant, no attended event', scoreState(noAtt.registrants, noAtt.attendees, START, atStart), 'waiting_attendance'],
+      ['after start, one attended', scoreState(oneAtt.registrants, oneAtt.attendees, START, after), 'ready'],
+    ])
+    run('S_PRESTATE', [
+      ['before start, registrants', scoreState(noAtt.registrants, noAtt.attendees, START, before), 'registered'],
+      ['before start, an attended row', scoreState(oneAtt.registrants, oneAtt.attendees, START, before), 'registered'],
+      ['no person', scoreState(0, 0, START, before), 'waiting'],
+    ])
+  }
+
+  {
+    const enr = (contact_id, external_id, value) => ({ contact_id, event: 'enrolled', at: T0, external_id, value })
+    const cs = [person('d1'), person('d2'), person('d3')]
+    const at3 = [attr('d1'), attr('d2'), attr('d3')]
+    const twice = scorecard([cs[0]], [at3[0]], [enr('d1', 'payment:p1', 3297), enr('d1', 'univ-pay-000456', 3297)], 30, NOSPEND).row
+    const two = scorecard([cs[1]], [at3[1]], [enr('d2', 'payment:p2', 550), enr('d2', 'payment:p3', '2747')], 30, NOSPEND).row
+    const plain = scorecard([cs[2]], [at3[2]], [enr('d3', 'univ-pay-1', 1000), enr('d3', null, 500)], 30, NOSPEND).row
+    run('S_REVDUP', [
+      ['one purchase written twice', twice.margin.revenue, 3297],
+      ['one buyer', twice.buyers, 1],
+      ['two payment: rows add up', two.margin.revenue, 3297],
+      ['no payment: row, the others add up', plain.margin.revenue, 1500],
+    ])
+  }
+
+  {
+    const cs = [person('g1', { tags: ['giveaway_winner:phase1'] }), person('g2')]
+    const evs = [ev('g1', 'held'), { contact_id: 'g1', event: 'enrolled', at: T0, value: null }, ev('g2', 'held'), { contact_id: 'g2', event: 'enrolled', at: T0, value: 3297 }]
+    const r = scorecard(cs, [attr('g1'), attr('g2')], evs, 30, NOSPEND, roi.HUB_ADS_DEFAULTS).row
+    run('S_WINNER', [
+      ['buyers', r.buyers, 1],
+      ['close rate, 1 buyer over 2 held', r.close_rate, 0.5],
+      ['Giveaway delivery', r.margin.giveaway_delivery, 550],
+      ['winners left out', r.winners_left_out, 1],
+      ['revenue', r.margin.revenue, 3297],
+    ])
+  }
+
+  {
+    const att = (contact_id, stayed) => ({ contact_id, event: 'attended', at: T0, metadata: { minutes: 45, stayed_to_end: stayed, matched_by: 'email', meeting_id: 'm1' } })
+    const cs = [person('y1'), person('y2'), person('y3')]
+    const r = scorecard(cs, [attr('y1'), attr('y2'), attr('y3', 'zoom_direct', { zoom_registrant_id: 'zr1' })], [att('y1', true), att('y2', false)], 30, NOSPEND).row
+    run('S_STAYED', [
+      ['stayed to end', r.stayed, 1],
+      ['live attendees', r.attendees, 2],
+      ['registered on Zoom', r.zoom_registered, 1],
+    ])
+  }
+
+  {
+    const cs = [person('k1'), person('k2'), person('k3')]
+    const card = scorecard(cs, [attr('k1'), attr('k2')], [ev('k1', 'attended'), ev('k3', 'attended')], 30, NOSPEND)
+    run('S_WALKIN', [
+      ['registrants unchanged', card.row.registrants, 2],
+      ['attended without registering', card.walk_ins, 1],
+      ['not in live attendees', card.row.attendees, 1],
     ])
   }
 
