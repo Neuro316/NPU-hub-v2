@@ -27,8 +27,9 @@
 //   S_ONCE       two cards of one person (same phone, different email) are one registrant
 //   S_ROWSOURCE  only klaviyo_cyy, zoom_direct, meta_lead_form and live_page make a registrant; participant_import,
 //                university and no attribution do not
-//   S_QUALIFIED  qualified needs attended AND q2:ready-now or q2:in-the-next-few-months: a ready-now registrant who did
-//                not attend is not, nor an attendee tagged q2:just-exploring
+//   S_QUALIFIED  the person's q2 is read from their earliest card that HAS one (contact_attribution.q2): a person whose
+//                first card has no q2 and whose second card answered ready_now and attended is qualified; a ready-now
+//                registrant who did not attend is not, nor an attendee who answered just_exploring
 //   S_CLOSERATE  close rate with no held call is n/a; 1 buyer over 2 held is 0.5
 //   S_WEBSPEND   webinar spend leaves out a row dated after the start date and a baseline-named row ("OCT 10/20
 //                webinar 1 - Copy")
@@ -63,6 +64,22 @@
 //   S_STAYED     stayed to end counts only attended rows whose metadata has stayed_to_end true
 //   S_WALKIN     an attendee with no registrant source on any card is counted as attended without registering (1)
 //                and leaves registrants unchanged
+//   S_QUALAGREE  the scorecard's qualified count equals isQualifiedLead (contract.ts) over attended and not, each of
+//                the three q2 values and no q2 (2 of 8)
+//   Broadcasts (src/lib/ads/broadcasts.ts, hand-written sends, no database):
+//   B_DRY        a broadcast with only dry run messages is a dry run row: its would-send count, no sent, no rate
+//   B_DELIV      300 sent, 290 delivered, 6 bounced: delivered rate 290 over 300
+//   B_BOUNCE     the same fixture: bounce rate 6 over 300
+//   B_COMPLAINT  a broadcast's own threshold (1%) wins over hub_ads (0.1%): 1 complaint in 200 delivered is no alert;
+//                with no threshold of its own the hub_ads rate alerts; nothing delivered never alerts
+//   B_OPEN       no open stamp reads "not tracked" (count and rate); one stamp in 10 delivered reads 1 and 10%
+//   B_UNSUB      a revoke before the send, after 14 days, one belonging to a later broadcast, and a complaint revoke
+//                are not counted for the first broadcast; the later broadcast gets its one
+//   B_BOOKED     a booking before the send, after 14 days, or without booking:, is not counted; two bookings of one
+//                contact count once
+//   B_SIGNUP     SENSORIUM_DEC9 matches sensorium_dec9; a broadcast with no hook key shows a dash (null); while the
+//                scorecard waits on import the cell reads "waiting on import"
+//   B_CSV        "not tracked" and "waiting on import" are exported as those words; a rate as a percent number
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -78,7 +95,8 @@
 //   window      the window test drops the boundary instant             {S_WINDOW}
 //   once        same-person grouping is skipped                        {S_ONCE}
 //   rowsource   the source filter lets participant_import and university in  {S_ROWSOURCE}
-//   qualified   qualified is attended OR the tag                       {S_QUALIFIED}
+//   qualified   q2 is read from the earliest card even when it has none  {S_QUALIFIED}
+//               (re-anchored on the scorecard's own q2 read: the local tag rule it was anchored on is gone, Part 2)
 //   closerate   close rate with no held call is 0                      {S_CLOSERATE}
 //   webspend    webinar spend keeps only the include test              {S_WEBSPEND}
 //   hooksum     a person with no hook is dropped, not put in organic   {S_HOOKSUM}
@@ -98,6 +116,16 @@
 //   winner      a giveaway winner with no amount is counted as a buyer {S_WINNER}
 //   stayed      stayed to end counts every attendee                    {S_STAYED}
 //   walkin      an attendee with no attribution row is dropped from the count  {S_WALKIN}
+//   qualagree   the scorecard applies a rule of its own in place of isQualifiedLead  {S_QUALAGREE}
+//   bdry        dry run messages are counted as sent                   {B_DRY}
+//   bdeliv      delivered rate divides by delivered                    {B_DELIV}
+//   bbounce     bounce rate divides by delivered                       {B_BOUNCE}
+//   bcomplaint  the broadcast's own threshold is ignored               {B_COMPLAINT}
+//   bopen       an untracked open or click shows as 0                  {B_OPEN}
+//   bunsub      any revoke of an audience contact counts for every broadcast they got  {B_UNSUB}
+//   bbooked     any booking of an audience contact counts, every time  {B_BOOKED}
+//   bsignup     the hook match is case sensitive and no hook key shows 0  {B_SIGNUP}
+//   bcsv        word cells are exported empty                          {B_CSV}
 // TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
@@ -108,7 +136,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts'
+const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-6]$/', 'const H_TOKEN = /^h[0-6]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -125,7 +153,7 @@ const TAMPERS = {
   window: [[ROI, '  return Date.parse(at) <= Date.parse(firstTouch) + days * DAY_MS\n', '  return Date.parse(at) < Date.parse(firstTouch) + days * DAY_MS\n']],
   once: [[ROI, '  const groups = groupPeople([...contacts])\n', '  const groups = contacts.map((c) => [c])\n']],
   rowsource: [[ROI, "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']", "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'participant_import', 'university']"]],
-  qualified: [[ROI, '  return attended && tags.some(', '  return attended || tags.some(']],
+  qualified: [[ROI, ".filter((a): a is ScoreAttribution => !!a && !!String(a.q2 ?? '').trim())", '.filter((a): a is ScoreAttribution => !!a)']],
   closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
   webspend: [[ROI, "    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!includeCampaign(r.campaign_name, include)) continue\n']],
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
@@ -138,6 +166,21 @@ const TAMPERS = {
   margin: [[ROI, "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0\n", "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) : 0\n"]],
   speed: [[ROI, '  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }\n', '  return { minutes, within: first !== null && first - start < H24_MS, called: first !== null }\n']],
   speedwho: [[ROI, '    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone\n', '    const excluded = noPhone\n']],
+  qualagree: [[ROI, 'const QUAL: (attended: boolean, q2: string | null) => boolean = isQualifiedLead', "const QUAL: (attended: boolean, q2: string | null) => boolean = (a, q) => a && /ready/i.test(String(q ?? ''))"]],
+  bdry: [[BC, "const real = (m: BMessage | null): m is BMessage => !!m && !m.dry_run && m.status !== 'dry_run' && !!m.sent_at", 'const real = (m: BMessage | null): m is BMessage => !!m']],
+  bdeliv: [[BC, 'delivered, delivered_rate: ratio(delivered, sent),', 'delivered, delivered_rate: ratio(delivered, delivered),']],
+  bbounce: [[BC, 'bounced, bounce_rate: ratio(bounced, sent),', 'bounced, bounce_rate: ratio(bounced, delivered),']],
+  bcomplaint: [[BC, '    const threshold = b.complaint_threshold != null && Number.isFinite(own) && own > 0 ? own : opts.fallbackRate\n', '    const threshold = opts.fallbackRate\n']],
+  bopen: [[BC, "  return stamped > 0 ? stamped : 'not tracked'\n", '  return stamped\n']],
+  bunsub: [[BC, "  for (const r of revokes) if (r.basis !== 'bounce' && r.basis !== 'complaint') credit(unsubBy, r.contact_id, t(r.occurred_at))\n",
+    '  for (const r of revokes) for (const s of perContact.get(r.contact_id) ?? []) unsubBy.set(s.broadcast_id, new Set([...(unsubBy.get(s.broadcast_id) ?? []), r.contact_id]))\n']],
+  bbooked: [[BC, '  for (const b of bookings) if (String(b.external_id ?? \'\').startsWith(BOOKING_PREFIX)) credit(bookedBy, b.contact_id, t(b.at))\n',
+    '  for (const b of bookings) for (const s of perContact.get(b.contact_id) ?? []) bookedBy.set(s.broadcast_id, new Set([...(bookedBy.get(s.broadcast_id) ?? []), b.contact_id + b.at]))\n']],
+  bsignup: [
+    [BC, "opts.signupHooks.filter((h) => String(h ?? '').trim().toLowerCase() === hook.toLowerCase()).length", 'opts.signupHooks.filter((h) => h === hook).length'],
+    [BC, "      signups: hook === null ? null : opts.signupsWaiting", "      signups: hook === null ? 0 : opts.signupsWaiting"],
+  ],
+  bcsv: [[BC, "  if (typeof v === 'string') return v\n", "  if (typeof v === 'string') return null\n"]],
   attstate: [[ROI, "  if (!(attendees > 0)) return 'waiting_attendance'\n", '']],
   prestate: [[ROI, "  if (now.getTime() < Date.parse(startAt)) return 'registered'\n", '']],
   revdup: [[ROI, '  const use = derived.length ? derived : enrolled\n', '  const use = enrolled\n']],
@@ -154,13 +197,15 @@ const RED_OF = {
   marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'], margin: ['M_MARGIN'],
   capioff: ['C_OFF'], capihash: ['C_HASH'], capiclean: ['C_CLEAN'], capimark: ['C_MARK'],
   attstate: ['S_ATTSTATE'], prestate: ['S_PRESTATE'], revdup: ['S_REVDUP'], winner: ['S_WINNER'], stayed: ['S_STAYED'], walkin: ['S_WALKIN'],
+  qualagree: ['S_QUALAGREE'], bdry: ['B_DRY'], bdeliv: ['B_DELIV'], bbounce: ['B_BOUNCE'], bcomplaint: ['B_COMPLAINT'], bopen: ['B_OPEN'],
+  bunsub: ['B_UNSUB'], bbooked: ['B_BOOKED'], bsignup: ['B_SIGNUP'], bcsv: ['B_CSV'],
 }
 
 const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, SP, CAPI]) {
+for (const rel of [ROI, SP, CAPI, CONTRACT, BC]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -177,6 +222,8 @@ const load = H.install(out)
 const roi = load(ROI)
 const spend = load(SP)
 const capi = load(CAPI)
+const contract = load(CONTRACT)
+const bc = load(BC)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -377,7 +424,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
   }
 
   // ── webinar scorecard: hand-written rows ──
-  const { scorecard, inWindow, inWebinarRow, isQualified, closeRate, webinarSpend } = roi
+  const { scorecard, inWindow, inWebinarRow, closeRate, webinarSpend } = roi
   const NOSPEND = webinarSpend([], [], '2026-12-15')
   const T0 = '2026-12-01T12:00:00.000Z'
   // one card per person unless a test says otherwise: its own email, no phone
@@ -418,13 +465,35 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
   }
 
   {
-    const cs = [person('q1', { tags: ['q2:ready-now'] }), person('q2', { tags: ['q2:just-exploring'] }), person('q3', { tags: ['q2:in-the-next-few-months'] })]
-    const r = scorecard(cs, [attr('q1'), attr('q2'), attr('q3')], [ev('q2', 'attended'), ev('q3', 'attended')], 30, NOSPEND).row
+    const LATER = '2026-12-01T13:00:00.000Z'
+    // qa1 and qa2 are one person (same phone): the first card has no q2, the second answered ready_now and attended
+    const cs = [
+      person('qa1', { phone: '+1 828 555 7001' }), person('qa2', { email: 'qa.other@example.com', phone: '8285557001' }),
+      person('qb'), person('qc'),
+    ]
+    const at = [attr('qa1'), attr('qa2', 'zoom_direct', { first_touch_at: LATER, q2: 'ready_now' }), attr('qb', 'klaviyo_cyy', { q2: 'Ready now' }), attr('qc', 'klaviyo_cyy', { q2: 'just_exploring' })]
+    const r = scorecard(cs, at, [ev('qa2', 'attended'), ev('qc', 'attended')], 30, NOSPEND).row
     run('S_QUALIFIED', [
-      ['ready now, did not attend', isQualified(false, ['q2:ready-now']), false],
-      ['attended, just exploring', isQualified(true, ['q2:just-exploring']), false],
-      ['attended, in the next few months', isQualified(true, ['q2:in-the-next-few-months']), true],
-      ['qualified leads in the row', r.qualified, 1],
+      ['personQ2: the earliest card that has a q2', roi.personQ2([at[0], at[1]]), 'ready_now'],
+      ['personQ2: none', roi.personQ2([at[0], undefined]), null],
+      ['qualified leads (q2 from the second card; not attended and just exploring are not)', r.qualified, 1],
+    ])
+  }
+
+  {
+    // Part 2: the scorecard's count equals isQualifiedLead (src/lib/ads/contract.ts) on the same rows
+    const Q2S = ['ready_now', 'in_the_next_few_months', 'just_exploring', null]
+    const cs = [], at = [], evs = [], direct = []
+    Q2S.forEach((q2, i) => [true, false].forEach((went) => {
+      const id = `qq${i}${went ? 'a' : 'n'}`
+      cs.push(person(id)); at.push(attr(id, 'klaviyo_cyy', { q2 }))
+      if (went) evs.push(ev(id, 'attended'))
+      direct.push(contract.isQualifiedLead(went, q2))
+    }))
+    const r = scorecard(cs, at, evs, 30, NOSPEND).row
+    run('S_QUALAGREE', [
+      ['scorecard count equals isQualifiedLead count', r.qualified, direct.filter(Boolean).length],
+      ['two qualify', r.qualified, 2],
     ])
   }
 
@@ -536,6 +605,113 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['attended without registering', card.walk_ins, 1],
       ['not in live attendees', card.row.attendees, 1],
     ])
+  }
+
+  // ── Broadcasts ──
+  {
+    const { broadcastRows, broadcastCsvLines, BROADCAST_CSV_HEAD } = bc
+    const B0 = Date.parse('2026-12-09T15:00:00.000Z'), D = 86_400_000
+    const iso = (ms) => new Date(ms).toISOString()
+    const msg = (sentMs, extra = {}) => ({ dry_run: false, status: 'sent', claimed_at: iso(sentMs), sent_at: iso(sentMs), delivered_at: null, bounced_at: null, complained_at: null, opened_at: null, clicked_at: null, ...extra })
+    const snd = (broadcast_id, contact_id, m) => ({ broadcast_id, contact_id, status: 'sent', message: m })
+    const bcast = (id, name, extra = {}) => ({ id, name, kind: 'one_off', status: 'sent', complaint_threshold: 0.001, campaign_id: `camp-${id}`, dry_run_result: null, ...extra })
+    const OPTS = { fallbackRate: 0.001, signupsWaiting: false, signupHooks: [] }
+    const rowOf = (rows, id) => rows.find((r) => r.id === id)
+
+    // dry run only
+    {
+      const dry = (c) => ({ broadcast_id: 'DR', contact_id: c, status: 'dry_run', message: { ...msg(B0), dry_run: true, status: 'dry_run' } })
+      const r = rowOf(broadcastRows([bcast('DR', 'Nonprod rehearsal', { status: 'dry_run', dry_run_result: { counts: { audience: 4, would_send: 3 } } })], [dry('a'), dry('b'), dry('c')], [], [], OPTS), 'DR')
+      run('B_DRY', [
+        ['a dry run row', r && r.dry_run, true],
+        ['would send', r && r.would_send, 3],
+        ['no sent count', r && r.sent, null],
+        ['no rate', r && r.delivered_rate, null],
+      ])
+    }
+
+    // 300 sent, 290 delivered, 6 bounced
+    {
+      const sends = Array.from({ length: 300 }, (_, i) => snd('F', `f${i}`, msg(B0 + i * 1000, i < 290 ? { delivered_at: iso(B0 + i * 1000 + 60_000) } : i < 296 ? { bounced_at: iso(B0 + i * 1000 + 60_000) } : {})))
+      const r = rowOf(broadcastRows([bcast('F', 'Three hundred')], sends, [], [], OPTS), 'F')
+      run('B_DELIV', [['delivered', r.delivered, 290], ['delivered rate over sent', r.delivered_rate, 290 / 300]])
+      run('B_BOUNCE', [['bounced', r.bounced, 6], ['bounce rate over sent', r.bounce_rate, 6 / 300]])
+      const tenSends = Array.from({ length: 10 }, (_, i) => snd('O', `o${i}`, msg(B0, { delivered_at: iso(B0 + 1000), opened_at: i === 0 ? iso(B0 + 5000) : null })))
+      const o = rowOf(broadcastRows([bcast('O', 'Opened once')], tenSends, [], [], OPTS), 'O')
+      run('B_OPEN', [
+        ['no open stamp: not tracked', r.opened, 'not tracked'], ['open rate not tracked', r.open_rate, 'not tracked'],
+        ['no click stamp: not tracked', r.clicked, 'not tracked'], ['click rate not tracked', r.click_rate, 'not tracked'],
+        ['one open', o.opened, 1], ['open rate', o.open_rate, 0.1],
+      ])
+    }
+
+    // complaint thresholds
+    {
+      const many = (id, n, complaints) => Array.from({ length: n }, (_, i) => snd(id, `${id}${i}`, msg(B0, { delivered_at: iso(B0 + 1000), complained_at: i < complaints ? iso(B0 + 2000) : null })))
+      const none = Array.from({ length: 5 }, (_, i) => snd('N', `n${i}`, msg(B0, { complained_at: i === 0 ? iso(B0 + 2000) : null })))
+      const rows = broadcastRows([bcast('T', 'Own threshold', { complaint_threshold: 0.01 }), bcast('U', 'No threshold', { complaint_threshold: null }), bcast('N', 'Nothing delivered')],
+        [...many('T', 200, 1), ...many('U', 200, 1), ...none], [], [], OPTS)
+      run('B_COMPLAINT', [
+        ['own 1% threshold: 0.5% is no alert', rowOf(rows, 'T').complaint_alert, false],
+        ['threshold shown is its own', rowOf(rows, 'T').complaint_threshold, 0.01],
+        ['no own threshold: hub_ads 0.1% alerts', rowOf(rows, 'U').complaint_alert, true],
+        ['nothing delivered never alerts', rowOf(rows, 'N').complaint_alert, false],
+      ])
+    }
+
+    // unsubscribes: A at day 0, B at day 5 (u3 only)
+    {
+      const sends = ['u1', 'u2', 'u3', 'u4', 'u5'].map((c) => snd('A', c, msg(B0))).concat([snd('B', 'u3', msg(B0 + 5 * D))])
+      const rv = (contact_id, ms, basis = 'unsubscribe') => ({ contact_id, occurred_at: iso(ms), basis })
+      const rows = broadcastRows([bcast('A', 'First'), bcast('B', 'Second')], sends,
+        [rv('u1', B0 - D), rv('u2', B0 + 15 * D), rv('u3', B0 + 6 * D), rv('u4', B0 + 2 * D), rv('u5', B0 + D, 'complaint')], [], OPTS)
+      run('B_UNSUB', [['first broadcast: u4 only', rowOf(rows, 'A').unsubscribed, 1], ['second broadcast: u3', rowOf(rows, 'B').unsubscribed, 1]])
+    }
+
+    // bookings
+    {
+      const sends = ['k1', 'k2', 'k3', 'k4', 'k5'].map((c) => snd('K', c, msg(B0)))
+      const bk = (contact_id, ms, external_id = `booking:${contact_id}-${ms}`) => ({ contact_id, at: iso(ms), external_id })
+      const rows = broadcastRows([bcast('K', 'Bookings')], sends,
+        [], [bk('k1', B0 - D), bk('k2', B0 + 15 * D), bk('k3', B0 + D, 'univ-123'), bk('k4', B0 + D), bk('k4', B0 + 2 * D), bk('k5', B0 + 3 * D)], OPTS)
+      run('B_BOOKED', [['booked (k4 once, k5)', rowOf(rows, 'K').booked, 2]])
+    }
+
+    // sign-ups
+    {
+      const one = (id) => [snd(id, `${id}c`, msg(B0))]
+      const hooks = ['SENSORIUM_DEC9', 'sensorium_dec9', ' Sensorium_Dec9 ', 'other', null]
+      const rows = broadcastRows([bcast('S', 'Sensorium, Dec 9'), bcast('X', 'Other news')], [...one('S'), ...one('X')], [], [], { ...OPTS, signupHooks: hooks })
+      const waiting = broadcastRows([bcast('S', 'Sensorium, Dec 9')], one('S'), [], [], { ...OPTS, signupsWaiting: true, signupHooks: hooks })
+      run('B_SIGNUP', [
+        ['case ignored: three sign-ups', rowOf(rows, 'S').signups, 3],
+        ['the hook key', rowOf(rows, 'S').hook, 'sensorium_dec9'],
+        ['no hook key: a dash', rowOf(rows, 'X').signups, null],
+        ['waiting on import', rowOf(waiting, 'S').signups, 'waiting on import'],
+      ])
+    }
+
+    // CSV from a hand-written row
+    {
+      const row = {
+        id: 'R', name: 'Sensorium, Dec 9', kind: 'one_off', status: 'sent', dry_run: false, would_send: null,
+        first_sent_at: '2026-12-09T15:00:00.000Z', last_sent_at: '2026-12-09T17:30:00.000Z', sending: false, sent: 300, audience: 1262,
+        delivered: 290, delivered_rate: 290 / 300, bounced: 6, bounce_rate: 0.02, complained: 0, complaint_rate: 0, complaint_threshold: 0.001, complaint_alert: false,
+        opened: 'not tracked', open_rate: 'not tracked', clicked: 'not tracked', click_rate: 'not tracked',
+        unsubscribed: 2, booked: 1, hook: 'sensorium_dec9', signups: 'waiting on import', counter_differences: [],
+      }
+      const line = broadcastCsvLines([row])[0]
+      const cell = (h) => line[BROADCAST_CSV_HEAD.indexOf(h)]
+      run('B_CSV', [
+        ['opened', cell('Opened'), 'not tracked'],
+        ['open rate', cell('Open rate (%)'), 'not tracked'],
+        ['click rate', cell('Click rate (%)'), 'not tracked'],
+        ['sign-ups', cell('Choose Your Year sign-ups'), 'waiting on import'],
+        ['delivered rate as a percent number', cell('Delivered rate (%)'), 96.67],
+        ['first send in New York', cell('First send (New York)'), '2026-12-09 10:00'],
+        ['one cell per header', line.length, BROADCAST_CSV_HEAD.length],
+      ])
+    }
   }
 
   // ── Conversions API ──
