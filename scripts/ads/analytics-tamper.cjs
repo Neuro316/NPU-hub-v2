@@ -80,6 +80,21 @@
 //   B_SIGNUP     SENSORIUM_DEC9 matches sensorium_dec9; a broadcast with no hook key shows a dash (null); while the
 //                scorecard waits on import the cell reads "waiting on import"
 //   B_CSV        "not tracked" and "waiting on import" are exported as those words; a rate as a percent number
+//   Ads page audit fixes (hub-analytics inbox 007; fixed today Dec 4 2026 and a fixed now):
+//   L_LIVETODAY  an ad whose last spend was Nov 17 reads not live with today Dec 4, even though the rows run to
+//                Nov 18; an ad that spent Dec 3 reads live
+//   L_STALE      the newest import exactly 36 hours old is recent; 36 hours and 1 minute, or none, reads
+//                "no recent import" in By ad
+//   L_CTRMARK    an ad-day of 202 link clicks against 122 clicks over 1,015 impressions carries the mark (1 day),
+//                link CTR stays 202 over 1,015; an ad-day of 88 over 140 carries none
+//   X_EXCLUDE    a "marketplace LISTING boosted" campaign that the include list matches is left out (exclude wins,
+//                case ignored) and the left-out amount equals its spend, in 1 campaign
+//   X_EXCDEFAULT a missing campaign_name_exclude key gives ["Marketplace listing boosted"]; an empty list saved on
+//                purpose stays empty and excludes nothing
+//   N_NOLEAD     50 landing page views over the last 3 days with spend and no lead flags; 49 does not; 2 days of
+//                spend never flags; 1 lead in the 3 days does not flag
+//   N_NOLEADWHERE  a campaign that last spent Nov 17 is flagged (its row mark) with no banner on Dec 4; one that
+//                spent Dec 2 is in the banner
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
 //   w1first     an H# token wins over W1                               {A_W1}
@@ -126,6 +141,13 @@
 //   bbooked     any booking of an audience contact counts, every time  {B_BOOKED}
 //   bsignup     the hook match is case sensitive and no hook key shows 0  {B_SIGNUP}
 //   bcsv        word cells are exported empty                          {B_CSV}
+//   livetoday   live is measured against the last date in the rows, not today  {L_LIVETODAY}
+//   stale       exactly 36 hours reads no recent import (boundary off)  {L_STALE}
+//   ctrmark     the mark is dropped where link clicks exceed clicks    {L_CTRMARK}
+//   exclude     an exclude-list match is case sensitive                {X_EXCLUDE}
+//   excdefault  an empty saved exclude list still gets the default     {X_EXCDEFAULT}
+//   nolead      the 3-day minimum and the 50-view boundary drop out    {N_NOLEAD}
+//   noleadwhere an old flagged campaign raises the banner             {N_NOLEADWHERE}
 // TAMPER=1 reddens the union.
 //
 // src/lib/ads is not in the shared harness tree (scripts/agent/lib/harness.cjs DIRS), so the shared tree is
@@ -155,7 +177,7 @@ const TAMPERS = {
   rowsource: [[ROI, "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']", "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'participant_import', 'university']"]],
   qualified: [[ROI, ".filter((a): a is ScoreAttribution => !!a && !!String(a.q2 ?? '').trim())", '.filter((a): a is ScoreAttribution => !!a)']],
   closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
-  webspend: [[ROI, "    if (!(r.date <= lastDate && includeCampaign(r.campaign_name, include) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!includeCampaign(r.campaign_name, include)) continue\n']],
+  webspend: [[ROI, "    if (!(r.date <= lastDate && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!countsCampaign(r.campaign_name, lists)) continue\n']],
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
   marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
   freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
@@ -187,6 +209,16 @@ const TAMPERS = {
   winner: [[ROI, '    const winnerFree = isGiveawayWinner(tags) && !(value !== null && value > 0)\n', '    const winnerFree = false\n']],
   stayed: [[ROI, "e.event === 'attended' && isObj(e.metadata) && e.metadata.stayed_to_end === true", "e.event === 'attended'"]],
   walkin: [[ROI, '    if (g.some((c) => attendedIds.has(c.id))) n++\n', '    if (g.some((c) => attendedIds.has(c.id) && attrOf.has(c.id))) n++\n']],
+  livetoday: [[ROI, 'live: liveState(a.lastDay, clock)', "live: liveState(a.lastDay, { ...clock, today: kept.reduce((m, r) => (r.date > m ? r.date : m), '') })"]],
+  stale: [[ROI, '  return now.getTime() - at <= STALE_IMPORT_HOURS * 3_600_000\n', '  return now.getTime() - at < STALE_IMPORT_HOURS * 3_600_000\n']],
+  ctrmark: [[ROI, "  if (r.link_clicks != null && r.link_clicks !== '' && r.clicks != null && r.clicks !== '' && n0(r.link_clicks) > n0(r.clicks)) s.link_over_clicks = (s.link_over_clicks ?? 0) + 1\n", '']],
+  exclude: [[ROI, '  const lowered = campaignName.trim().toLowerCase()\n  return entries.some((x) => lowered.includes(x))\n', '  return excludeList.some((x) => campaignName.includes(String(x)))\n']],
+  excdefault: [[ROI, '    campaign_name_exclude: Array.isArray(v.campaign_name_exclude)\n', '    campaign_name_exclude: Array.isArray(v.campaign_name_exclude) && v.campaign_name_exclude.length\n']],
+  nolead: [
+    [ROI, '    if (spent.length < NOLEAD_DAYS) return\n', ''],
+    [ROI, '    if (!(views >= NOLEAD_VIEWS && leads === 0)) return\n', '    if (!(views > NOLEAD_VIEWS && leads === 0)) return\n'],
+  ],
+  noleadwhere: [[ROI, 'banner: lastSpend >= recentFrom', 'banner: true']],
   csv: [[ROI, "  return /[\",\\r\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s\n", '  return s\n']],
 }
 const RED_OF = {
@@ -199,6 +231,8 @@ const RED_OF = {
   attstate: ['S_ATTSTATE'], prestate: ['S_PRESTATE'], revdup: ['S_REVDUP'], winner: ['S_WINNER'], stayed: ['S_STAYED'], walkin: ['S_WALKIN'],
   qualagree: ['S_QUALAGREE'], bdry: ['B_DRY'], bdeliv: ['B_DELIV'], bbounce: ['B_BOUNCE'], bcomplaint: ['B_COMPLAINT'], bopen: ['B_OPEN'],
   bunsub: ['B_UNSUB'], bbooked: ['B_BOOKED'], bsignup: ['B_SIGNUP'], bcsv: ['B_CSV'],
+  livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
+  nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -232,6 +266,8 @@ const same = (got, want) => (want !== null && typeof want === 'object' ? JSON.st
 const all = (cases) => cases.every(([, got, want]) => same(got, want))
 const bad = (cases) => cases.filter(([, got, want]) => !same(got, want)).map(([name, got]) => ({ name, got: typeof got === 'number' ? String(got) : got }))
 const run = (id, cases) => check(id, all(cases), bad(cases))
+// hub_ads include and exclude lists as the roi.ts spend functions take them
+const LISTS = (include, exclude = []) => ({ campaign_name_include: include, campaign_name_exclude: exclude })
 
 ;(async () => {
   const { rowOf, includeCampaign, ratio, line, perPerson, complaintAlert, parseHubAds, HUB_ADS_DEFAULTS } = roi
@@ -391,7 +427,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['frequency 3.01 is fatigue watch', mk(0, 0, 0, 3.01), ['Fatigue watch']],
     ])
     const day = (date, reach) => ({ date, ad_id: 'AD1', campaign_name: 'C', adset_name: 'S', ad_name: 'NP_Live_W1_video', spend: 10, impressions: 600, link_clicks: 0, leads_reported: 0, reach, video_3s_plays: null })
-    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], ['c'])
+    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], LISTS(['c']), { today: '2026-12-05', lastImportedAt: '2026-12-05T11:05:00.000Z', now: new Date('2026-12-05T15:00:00.000Z') })
     run('R_FREQ', [
       ['two days, 1200 over 300 plus 100', frequencyAtLeast(1200, [300, 100]), 3],
       ['by ad table', ads[0] && ads[0].frequency, 3],
@@ -425,7 +461,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
 
   // ── webinar scorecard: hand-written rows ──
   const { scorecard, inWindow, inWebinarRow, closeRate, webinarSpend } = roi
-  const NOSPEND = webinarSpend([], [], '2026-12-15')
+  const NOSPEND = webinarSpend([], LISTS([]), '2026-12-15')
   const T0 = '2026-12-01T12:00:00.000Z'
   // one card per person unless a test says otherwise: its own email, no phone
   const person = (id, extra = {}) => ({ id, email: `${id}@example.com`, phone: null, tags: [], ...extra })
@@ -516,7 +552,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     const w = webinarSpend([
       sp('2026-12-14', 'NP_Live_W1_video', 10), sp('2026-12-15', 'NP_Live_W1_static', 5),
       sp('2026-12-16', 'NP_Live_W1_video', 7), sp('2026-12-10', 'OCT 10/20 webinar 1 - Copy', 20),
-    ], ['choose your year'], '2026-12-15')
+    ], LISTS(['choose your year']), '2026-12-15')
     run('S_WEBSPEND', [
       ['total through Dec 15, hook ads only', w.total, 15],
       ['W1', w.byHook.W1, 15],
@@ -796,7 +832,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     const { margin, HUB_ADS_DEFAULTS: D, webinarSpend: ws } = roi
     const enr = (id, value) => ({ contact_id: id, event: 'enrolled', at: T0, value })
     const cs = [person('m1'), person('m2'), person('m3')]
-    const spendW1 = { total: 1000, byHook: { ...ws([], [], '2026-12-15').byHook, W1: 1000 } }
+    const spendW1 = { total: 1000, byHook: { ...ws([], LISTS([]), '2026-12-15').byHook, W1: 1000 } }
     const card = scorecard(cs, [attr('m1', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m2', 'klaviyo_cyy', { utm_content: 'W1' }), attr('m3')],
       [enr('m1', 3297), enr('m2', '5747'), enr('m3', null)], 30, spendW1, D)
     const m = margin([3297, 5747], D, 1000)
@@ -832,6 +868,105 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
     run('P_SPEEDWHO', [
       ['persons timed', sw.persons, 1],
       ['left out', sw.left_out, { total: 3, do_not_call: 1, existing_client: 1, no_phone: 1 }],
+    ])
+  }
+
+  // ── Ads page audit fixes (inbox 007): fixed today and now, hand-written rows ──
+  {
+    const { adTable, importRecent, spendTables, countsCampaign, campaignState, leftOut, excludeCampaign, parseHubAds, HUB_ADS_DEFAULTS: D, noLeadFlags } = roi
+    const TODAY = '2026-12-04', NOW = new Date('2026-12-04T19:00:00.000Z')
+    const FRESH = { today: TODAY, lastImportedAt: '2026-12-04T11:05:00.000Z', now: NOW }
+    const ad = (ad_id, date, extra = {}) => ({ date, ad_id, campaign_name: 'NP Menopause', adset_name: 'S', ad_name: 'NOV26 | Carousel', spend: 10, impressions: 500, clicks: 20, link_clicks: 10, leads_reported: 0, reach: null, video_3s_plays: null, ...extra })
+    const NP = LISTS(['np'])
+    const liveOf = (lines, id) => (lines.find((a) => a.ad_id === id) || {}).live
+
+    // live against today, not the newest row
+    const nov = adTable([ad('A17', '2026-11-16'), ad('A17', '2026-11-17'), ad('A18', '2026-11-18')], NP, FRESH)
+    const dec = adTable([ad('A03', '2026-12-03')], NP, FRESH)
+    run('L_LIVETODAY', [
+      ['last spend Nov 17, today Dec 4', liveOf(nov, 'A17'), 'not live'],
+      ['last spend Nov 18, today Dec 4', liveOf(nov, 'A18'), 'not live'],
+      ['spent Dec 3 (yesterday)', liveOf(dec, 'A03'), 'live'],
+    ])
+
+    // the 36 hour boundary
+    const at = (h, m = 0) => new Date(NOW.getTime() - (h * 60 + m) * 60_000).toISOString()
+    run('L_STALE', [
+      ['exactly 36 hours is recent', importRecent(at(36), NOW), true],
+      ['36 hours and 1 minute is not', importRecent(at(36, 1), NOW), false],
+      ['no import at all is not', importRecent(null, NOW), false],
+      ['By ad reads no recent import', liveOf(adTable([ad('A03', '2026-12-03')], NP, { ...FRESH, lastImportedAt: at(36, 1) }), 'A03'), 'no recent import'],
+      ['By ad at exactly 36 hours reads live', liveOf(adTable([ad('A03', '2026-12-03')], NP, { ...FRESH, lastImportedAt: at(36) }), 'A03'), 'live'],
+    ])
+
+    // link clicks above clicks: the audit's 202 over 122
+    const ctr = adTable([
+      ad('CAR', '2026-11-26', { ad_name: 'NOV26 | Carousel', adset_name: 'Broad Bio-hacking and meditation', impressions: 1015, clicks: 122, link_clicks: 202 }),
+      ad('IMG', '2026-11-26', { ad_name: 'NOV26 | Static', impressions: 5210, clicks: 140, link_clicks: 88 }),
+    ], NP, FRESH)
+    const car = ctr.find((a) => a.ad_id === 'CAR') || {}, img = ctr.find((a) => a.ad_id === 'IMG') || {}
+    run('L_CTRMARK', [
+      ['202 over 122 is marked', car.link_over_clicks, 1],
+      ['its link CTR is 202 over 1,015', car.link_ctr, 202 / 1015],
+      ['its link clicks are kept', car.link_clicks, 202],
+      ['88 over 140 is not marked', img.link_over_clicks, 0],
+    ])
+
+    // exclude wins over include, case ignored
+    const MKT = 'NP marketplace LISTING boosted: Sauna'
+    const exRows = [
+      { date: '2026-10-01', ad_id: 'M1', campaign_name: MKT, adset_name: null, ad_name: 'Sauna', spend: 23.45, impressions: 100, clicks: 1, link_clicks: 1, leads_reported: 0 },
+      { date: '2026-10-01', ad_id: 'C1', campaign_name: 'NP Choose Your Year Dec 15', adset_name: null, ad_name: 'Other', spend: 50, impressions: 100, clicks: 1, link_clicks: 1, leads_reported: 0 },
+    ]
+    const exLists = LISTS(['marketplace', 'choose your year'], D.campaign_name_exclude)
+    const exTables = spendTables(exRows, exLists)
+    run('X_EXCLUDE', [
+      ['the include list matches it, the exclude list wins', countsCampaign(MKT, exLists), false],
+      ['its state is excluded', campaignState(MKT, exLists), 'excluded'],
+      ['left out of the spend tables', exTables.baselineTotal.spend, 50],
+      ['left-out amount equals its spend', leftOut(exRows, exLists), { amount: 23.45, campaigns: 1 }],
+      ['the other campaign counts', countsCampaign('NP Choose Your Year Dec 15', exLists), true],
+    ])
+
+    run('X_EXCDEFAULT', [
+      ['missing key gets the default', parseHubAds({}).campaign_name_exclude, ['Marketplace listing boosted']],
+      ['the default is in HUB_ADS_DEFAULTS', D.campaign_name_exclude, ['Marketplace listing boosted']],
+      ['an empty list saved on purpose stays empty', parseHubAds({ campaign_name_exclude: [] }).campaign_name_exclude, []],
+      ['and excludes nothing', excludeCampaign('Marketplace listing boosted: Sauna', parseHubAds({ campaign_name_exclude: [] }).campaign_name_exclude), false],
+    ])
+
+    // no leads recorded: the 50-view and 3-day boundaries
+    const lp = (campaign, date, views, leads = 0, spend = 10) => ({ date, campaign_name: campaign, adset_name: null, ad_name: 'X', spend, impressions: 100, link_clicks: 5, leads_reported: leads,
+      actions: [{ action_type: 'link_click', value: '5' }, ...(views === null ? [] : [{ action_type: 'landing_page_view', value: String(views) }])] })
+    const nl = noLeadFlags([
+      // NP A: a lead Nov 28, then 20 + 15 + 15 = 50 views over its last 3 days with spend, no lead: flagged since Nov 29
+      lp('NP A', '2026-11-28', 9, 2), lp('NP A', '2026-11-29', 20), lp('NP A', '2026-11-30', 15), lp('NP A', '2026-12-01', 15), lp('NP A', '2026-12-02', 0, 0, 0),
+      // NP B: 49 views
+      lp('NP B', '2026-11-29', 20), lp('NP B', '2026-11-30', 15), lp('NP B', '2026-12-01', 14),
+      // NP C: 2 days of spend, 200 views; a day with views and no spend does not count as a day
+      lp('NP C', '2026-11-30', 100), lp('NP C', '2026-12-01', 100), lp('NP C', '2026-12-02', 50, 0, 0),
+      // NP D: 60 views and 1 lead in the 3 days
+      lp('NP D', '2026-11-29', 20), lp('NP D', '2026-11-30', 20, 1), lp('NP D', '2026-12-01', 20),
+      // NP E: no landing_page_view action at all counts 0
+      lp('NP E', '2026-11-29', null), lp('NP E', '2026-11-30', null), lp('NP E', '2026-12-01', null),
+    ], NP, TODAY)
+    run('N_NOLEAD', [
+      ['only NP A is flagged', nl.map((f) => f.campaign_name), ['NP A']],
+      ['since the day after its last lead', nl[0] && nl[0].since, '2026-11-29'],
+      ['its views', nl[0] && nl[0].views, 50],
+    ])
+
+    // where it shows: a Nov 17 campaign marks its row and makes no banner on Dec 4
+    const meno = []
+    for (let d = 2; d <= 17; d++) meno.push(lp('NP Menopause', `2026-11-${String(d).padStart(2, '0')}`, 26))
+    const where = noLeadFlags([lp('NP Menopause', '2026-11-01', 30, 12), ...meno,
+      lp('NP Fresh', '2026-11-30', 30), lp('NP Fresh', '2026-12-01', 30), lp('NP Fresh', '2026-12-02', 30)], NP, TODAY)
+    const of = (n) => where.find((f) => f.campaign_name === n) || {}
+    run('N_NOLEADWHERE', [
+      ['Menopause is flagged', of('NP Menopause').since, '2026-11-02'],
+      ['Menopause last spent Nov 17', of('NP Menopause').last_spend_day, '2026-11-17'],
+      ['no banner for Menopause on Dec 4', of('NP Menopause').banner, false],
+      ['a campaign that spent Dec 2 is in the banner', of('NP Fresh').banner, true],
     ])
   }
 
