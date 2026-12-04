@@ -24,6 +24,8 @@
 //   F_PRIVATE         an email from a mailbox the viewer may not use: no text in the view, Approve and send is a 404, nothing sent
 //   F_LESSON          an edited follow-up, once sent, leaves one lesson on its row (the shared learning); an unedited one none
 //   F_FAIL_REVERT     a send that fails puts the draft back to pending with its text, and the card stays open
+//   F_MAIL_TAB        the Mail section's Drafts tab (review.listDrafts) lists inbox reply drafts only: a follow-up draft on
+//                     the same mailbox is never listed
 //
 //   inboundfirst their latest inbound message decides before our outbound         {F_LAST_OUTBOUND}
 //   replylast    reply cards follow the last-outbound rule                         {F_REPLY_SAME}
@@ -39,10 +41,11 @@
 //   showprivate  a draft from a mailbox the viewer may not use is shown            {F_PRIVATE}
 //   nolesson     an edit is not marked as an edit                                  {F_LESSON}
 //   norevert     a failed send stays marked sent                                   {F_FAIL_REVERT}
-// TAMPER=1 reddens the sum (14).
+//   listfollowup the Drafts tab lists every kind                                   {F_MAIL_TAB}
+// TAMPER=1 reddens the sum (15).
 const H = require('../agent/lib/harness.cjs')
 
-const CH = 'lib/touchpoints/channel.ts', FU = 'lib/touchpoints/followup.ts', FS = 'lib/touchpoints/followup-send.ts'
+const RV = 'lib/drafts/review.ts', CH = 'lib/touchpoints/channel.ts', FU = 'lib/touchpoints/followup.ts', FS = 'lib/touchpoints/followup-send.ts'
 const TAMPERS = {
   inboundfirst: [[CH, "  const out = latest('outbound')\n", "  const out = latest('inbound') ?? latest('outbound')\n"]],
   replylast: [[CH, "  if (kind === 'text_no_reply') return { channel: 'sms', why: 'they texted us' }\n  if (kind === 'inbound_no_reply') return { channel: 'email', why: 'they emailed us' }\n", '']],
@@ -57,12 +60,13 @@ const TAMPERS = {
   nodnc: [[FS, "  if (await d.isDnc(row.org_id, contact)) return 'This contact is on the do not contact list. Nothing can be sent.'\n", '']],
   showprivate: [[FS, "const hidden = !!row && (row as any).channel === 'email' && !!(row as any).connection_id && !box", 'const hidden = false']],
   nolesson: [[FS, '{ ...(r.draft_shape ?? {}), edited: true }', '{ ...(r.draft_shape ?? {}) }']],
+  listfollowup: [[RV, ".eq('kind', 'support').neq('status', 'skipped')", ".neq('status', 'skipped')"]],
   norevert: [[FS, "    await db.from('hub_drafts').update({ status: 'pending', sent_at: null, reviewed_at: null, reviewed_by: null, updated_at: at }).eq('id', r.id).eq('status', 'sent')\n", '']],
 }
 const RED_OF = {
   inboundfirst: ['F_LAST_OUTBOUND'], replylast: ['F_REPLY_SAME'], nolink: ['F_BOOK_LINK'], noinbound: ['F_INBOUND_ONLY'], nonesms: ['F_NONE'],
   countengine: ['F_ENGINE_IGNORED'], autosent: ['F_RUN_DRAFTS_ONLY'], noclaim: ['F_ONE_SEND'], skipkeeps: ['F_SKIP'], noconsent: ['F_CONSENT'],
-  nodnc: ['F_DNC'], showprivate: ['F_PRIVATE'], nolesson: ['F_LESSON'], norevert: ['F_FAIL_REVERT'],
+  nodnc: ['F_DNC'], showprivate: ['F_PRIVATE'], nolesson: ['F_LESSON'], norevert: ['F_FAIL_REVERT'], listfollowup: ['F_MAIL_TAB'],
 }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-followups')
@@ -71,6 +75,7 @@ const run = load('lib/touchpoints/run.ts')
 const fu = load(FU)
 const fs = load(FS)
 const chan = load(CH)
+const review = load(RV)
 
 const ORG = 'org-1', OWNER = 'owner-1', USER = 'user-1'
 const NOW = Date.parse('2026-12-04T15:00:00Z') // 10:00 AM ET
@@ -286,6 +291,22 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     const s7 = await fs.actFollowup(deps(), 's7', 'send')
     const sit7 = T.hub_touchpoint_situations.find((x) => x.id === 's7')
     check('F_FAIL_REVERT', s7.status === 502 && draft('d7').status === 'pending' && !draft('d7').sent_at && draft('d7').body && !sit7.cleared_at && card('k7').column_id === 'col-rev', { s7, d7: draft('d7') })
+  }
+
+  // ══ the Mail section's Drafts tab never lists a follow-up ══
+  {
+    const T = {
+      org_settings: [],
+      hub_mail_connections: [{ id: 'box1', org_id: ORG, owner_user_id: OWNER, email_address: 'cameron@neuroprogeny.com', visibility: 'private' }],
+      hub_drafts: [
+        { id: 'ds', org_id: ORG, connection_id: 'box1', kind: 'support', source_table: 'hub_mail_messages', source_id: 'm1', status: 'pending', gmail_thread_id: 'a1', created_at: ago(2) },
+        { id: 'df', org_id: ORG, connection_id: 'box1', kind: 'followup', source_table: 'hub_touchpoint_situations', source_id: 's1', status: 'pending', channel: 'email', gmail_thread_id: null, created_at: ago(1) },
+      ],
+      contacts: [],
+    }
+    const r = await review.listDrafts(memDb(T), { userId: OWNER, isSuperadmin: true }, [ORG])
+    const ids = r.drafts.map((x) => x.id)
+    check('F_MAIL_TAB', ids.length === 1 && ids[0] === 'ds', { ids })
   }
 
   H.report(rows, active, RED_OF)
