@@ -53,10 +53,10 @@ const Blocked = ({ routes }: { routes: string[] }) => routes?.length
 /** The call tasks a write would create, or the one line saying they are off. */
 const CallTasksLine = ({ c }: { c: any }) => !c ? null : c.off
   ? <div className="text-sm text-gray-700">{c.off}</div>
-  : <div className="text-sm text-gray-700">Call tasks this write would create: {c.would_create}{Object.keys(c.blocked ?? {}).length ? ` (no task: ${Object.entries(c.blocked).map(([k, v]) => `${k} ${v}`).join(', ')})` : ''}</div>
+  : <div className="text-sm text-gray-700">Call tasks this write would create: {c.would_create}{Object.keys(c.blocked ?? {}).length ? ` (no task: ${Object.entries(c.blocked).map(([k, v]) => `${k} ${v}`).join(', ')})` : ''}. Only a qualified lead gets one: attended, and ready now or in the next few months.{c.would_close ? ` Open call tasks to close (not qualified): ${c.would_close}.` : ''}</div>
 const CallTasksDone = ({ c }: { c: any }) => !c ? null : c.off
-  ? <div className="text-gray-700">{c.off}</div>
-  : <div>Call tasks created {c.created}{c.errors?.length ? `, errors ${c.errors.join(', ')}` : ''}. They are on /ads/calls.</div>
+  ? <div className="text-gray-700">{c.off}{c.closed ? ` Open call tasks closed (not qualified): ${c.closed}.` : ''}</div>
+  : <div>Call tasks created {c.created}{c.closed ? `, closed as not qualified ${c.closed}` : ''}{c.errors?.length ? `, errors ${c.errors.join(', ')}` : ''}. They are on /ads/calls.</div>
 
 function Banner({ env }: { env: Env | null }) {
   if (!env) return <div className="flex items-center gap-2 text-sm rounded-md border bg-gray-50 text-gray-700 p-3"><Loader2 className="w-4 h-4 animate-spin" /> Checking which database this Hub is connected to</div>
@@ -136,7 +136,7 @@ export default function ImportPage() {
     if (mode === 'preview') { if (r.data?.summary) setKPrev(r.data); setKDone(null) } else if (r.ok) setKDone(r.data)
   }
   const ks = kPrev?.summary
-  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && (ks.nothingToWrite < ks.newContacts + ks.matchedContacts || kPrev.call_tasks?.would_create > 0) && !kDone && canWriteEnv
+  const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && (ks.nothingToWrite < ks.newContacts + ks.matchedContacts || kPrev.call_tasks?.would_create > 0 || kPrev.call_tasks?.would_close > 0) && !kDone && canWriteEnv
 
   // ── Registrants ──
   const rRun = async (write: boolean) => {
@@ -145,7 +145,7 @@ export default function ImportPage() {
     if (!write) { if (r.data?.summary) setRPrev(r.data); setRDone(null) } else if (r.ok) setRDone(r.data)
   }
   const rs = rPrev?.summary
-  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && (rs.nothingToWrite < rs.newContacts + rs.alreadyInHub || rPrev.call_tasks?.would_create > 0) && !rDone && canWriteEnv
+  const rCanWrite = !!rPrev && !rPrev.problem && !rPrev.blocked_by?.length && !!rs && (rs.nothingToWrite < rs.newContacts + rs.alreadyInHub || rPrev.call_tasks?.would_create > 0 || rPrev.call_tasks?.would_close > 0) && !rDone && canWriteEnv
 
   // ── Attendance ──
   const aChoose = async (f: File | undefined) => { setAPrev(null); setADone(null); setError(''); setAName(f?.name ?? ''); setACsv(f ? await f.text() : '') }
@@ -156,16 +156,20 @@ export default function ImportPage() {
     if (!write) { if (r.data?.summary) setAPrev(r.data); setADone(null) } else if (r.ok) setADone(r.data)
   }
   const as = aPrev?.summary
-  const aCanWrite = !!aPrev && !aPrev.problem && !aPrev.blocked_by?.length && !!as && as.attended > as.alreadyDone && !aDone && canWriteEnv
-  const downloadUnmatched = () => {
-    const q = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
-    const text = ['name,email,registrant_id,minutes,lines', ...(aPrev?.unmatched ?? []).map((u: any) => [u.name, u.email, u.registrant_id, u.minutes, (u.lines ?? []).join(' ')].map(q).join(','))].join('\n') + '\n'
+  const aCanWrite = !!aPrev && !aPrev.problem && !aPrev.blocked_by?.length && !!as && (as.attended > as.alreadyDone || aPrev.call_tasks?.would_create > 0 || aPrev.call_tasks?.would_close > 0) && !aDone && canWriteEnv
+  const q = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
+  const saveCsv = (name: string, lines: string[]) => {
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }))
-    a.download = 'cyy-unmatched-participants.csv'
+    a.href = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' }))
+    a.download = name
     a.click()
     URL.revokeObjectURL(a.href)
   }
+  const downloadUnmatched = () => saveCsv('cyy-unmatched-participants.csv',
+    ['name,email,registrant_id,minutes,lines', ...(aPrev?.unmatched ?? []).map((u: any) => [u.name, u.email, u.registrant_id, u.minutes, (u.lines ?? []).join(' ')].map(q).join(','))])
+  // a list only: it picks nothing (the winner is not drawn by the Hub)
+  const downloadEligible = () => saveCsv('cyy-giveaway-eligible.csv',
+    ['name,email,minutes,stayed_to_end', ...(aDone?.eligible ?? []).map((e: any) => [e.name, e.email, e.minutes === null ? '' : Math.round(e.minutes * 10) / 10, e.stayed_to_end ? 'yes' : 'no'].map(q).join(','))])
 
   // ── Discovery bookings and purchases ──
   const dRun = async (write: boolean) => {
@@ -238,6 +242,7 @@ export default function ImportPage() {
               {kPrev.headers?.missing_expected?.length > 0 && <div className="text-sm text-gray-700">Not in this export, treated as empty: {kPrev.headers.missing_expected.join(', ')}</div>}
               {kPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {kPrev.headers.unrecognised.join(', ')}</div>}
               {kPrev.headers && !kPrev.headers.has_email_state_column && <div className="text-sm text-gray-700">No email subscription column: every row on this list counts as subscribed to email.</div>}
+              {kPrev.page_versions?.length > 0 && <div className="text-xs text-gray-600">Page versions in force (consent is recorded with the words of the version each person signed up under): {kPrev.page_versions.map((v: any, i: number) => `${i + 1}. from ${v.effective_at}${v.consent_version ? ` (${v.consent_version})` : ''}, SMS ${v.sms_kind}`).join('; ')}. Extra hook codes: {kPrev.extra_hook_codes?.join(', ') || 'none'}.</div>}
               <Blocked routes={kPrev.blocked_by} />
               <CallTasksLine c={kPrev.call_tasks} />
               {ks && (
@@ -250,6 +255,15 @@ export default function ImportPage() {
                   <Counts title="Hooks (organic when cyy_utm_content is missing or empty)" counts={ks.hooks} />
                   <Counts title="Rows skipped (test_profile: cyy_utm_source is test)" counts={ks.skipped} />
                   <Counts title="Consent not recorded" counts={ks.consent.skipped} />
+                  {ks.consent.byVersion?.length > 0 && (
+                    <div>
+                      <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">Consent grants by page version</div>
+                      {ks.consent.byVersion.map((v: any, i: number) => (
+                        <div key={v.effective_at} className="text-xs text-gray-700">Version {i + 1} (from {v.effective_at}{v.consent_version ? `, ${v.consent_version}` : ''}): email marketing {v.email}, SMS service {v.sms_service}, SMS marketing {v.sms_marketing}{v.text_from_profile ? `, text from the Klaviyo profile ${v.text_from_profile}` : ''}</div>
+                      ))}
+                    </div>
+                  )}
+                  <Counts title="cyy_utm_content values read as organic (not a known hook or code)" counts={ks.organicUtm} />
                   {kPrev.skipped?.length > 0 && <div className="text-xs text-gray-500">Skipped lines: {kPrev.skipped.slice(0, 50).map((k: any) => `${k.line} (${k.reason})`).join(', ')}{kPrev.skipped.length > 50 ? ' ...' : ''}</div>}
                   {ks.nothingToWrite === ks.newContacts + ks.matchedContacts && ks.newContacts + ks.matchedContacts > 0 && <div className="text-sm text-gray-700">Every row is already in the Hub. Importing again would write nothing.</div>}
                 </>
@@ -370,6 +384,7 @@ export default function ImportPage() {
               {aPrev.warnings?.includes('no_leave_times') && <div className="text-sm text-red-700">The report has no leave times, so minutes are counted to the latest join only. Use a report taken after the meeting ended.</div>}
               {aPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {aPrev.headers.unrecognised.join(', ')}</div>}
               <Blocked routes={aPrev.blocked_by} />
+              <CallTasksLine c={aPrev.call_tasks} />
               {aPrev.report_end && <div className="text-xs text-gray-500">Report end (open joins close here): {new Date(aPrev.report_end).toLocaleString()}. Drawing time: {aPrev.drawing_time ? new Date(aPrev.drawing_time).toLocaleString() : 'not set'}.</div>}
               {as && (
                 <Tiles items={[
@@ -397,7 +412,12 @@ export default function ImportPage() {
             <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
               <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Attendance written</h2>
               <div>Attended rows {aDone.result.attendedRows}, upgraded {aDone.result.upgraded}, giveaway tags {aDone.result.tagsAdded}, cards moved {aDone.result.cardsMoved}, already recorded {aDone.result.alreadyRecorded}, unchanged {aDone.result.unchanged}.</div>
+              <CallTasksDone c={aDone.call_tasks} />
               {aDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {aDone.result.errors.map((e: any) => `${e.step} (${e.code})`).join(', ')}</div>}
+              <div className="flex items-center gap-2">
+                <button onClick={downloadEligible} disabled={!aDone.eligible?.length} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100 disabled:opacity-40"><Download className="w-3 h-3" /> Download eligible list</button>
+                <span className="text-xs text-gray-500">{aDone.eligible?.length ?? 0} giveaway eligible. A list only: it picks nobody.</span>
+              </div>
             </div>
           )}
         </>

@@ -12,7 +12,9 @@
 //                 attribution; a contact that has one gets the campaign tag only; a raced attribution (23505) adds no
 //                 first-touch tag
 //   A_CONSENT     a grant only for a subscribed row or a ticked box; never over an opt-out, a suppression or
-//                 do_not_contact; never twice; the SMS reminders box is kind service
+//                 do_not_contact; never twice; the SMS reminders box is kind service under the built-in page; a contact
+//                 whose email consent was revoked (the 185 Klaviyo suppressions applied as revocations, Dec 4) gets no
+//                 email grant under either page version
 //   C_HOOK_AD     hookFromAdName reads H0 to H6 and W1 from NP_Live_<hook>_...; anything else is organic; adTags adds
 //                 warm:W1 for a W1 ad or ad set and gives hook:organic for an organic lead
 //   C_ATTENDED    attended is joins summed (rejoins add up) at 10 minutes or more, 10 exactly included
@@ -23,10 +25,14 @@
 //                 consent column, a millisecond UTC timestamp kept as that instant, Phone Number used only when
 //                 cyy_mobile_phone is absent) reads correctly
 //   K_TEST_PROFILE  a row whose cyy_utm_source is test (trimmed, any case) is skipped as test_profile, writes nothing
-//   K_SHOWN_TEXT  each grant is recorded with the page as its source and the exact words of the box ticked as
-//                 text_shown (email box for email, SMS box for SMS); the evidence holds list, custom_source, page,
-//                 line, box and the under-button line with the privacy link
-//   K_HOOK_UTM    hookFromUtm reads H0 to H6 or W1 from cyy_utm_content; W1 gives hook:W1 and warm:W1
+//   K_SHOWN_TEXT  each grant is recorded with the page as its source and, as text_shown, the exact words of its own
+//                 grant (its channel, its page version or the profile's own text); the evidence holds list,
+//                 custom_source, page, line, box or notice, the under-button line with the privacy link, the page
+//                 version's effective_at and the ruling reference coordinator-inbox 033
+//   K_HOOK_UTM    hookFromUtm reads H0 to H6 or W1 from cyy_utm_content; W1 gives hook:W1 and warm:W1; sensorium_dec9
+//                 (whole value, trimmed, any case) is a hook, hook:sensorium_dec9, not organic and not warm; a code from
+//                 hub_cyy.extra_hook_codes is accepted, an unknown code is organic and listed with its count; a
+//                 malformed extra_hook_codes is a problem
 //   K_NO_ENROLL   no import (Klaviyo, Zoom registrants, Zoom attendance) calls enroll, send or entry-event code (source
 //                 scan and recorded writes); each writes only its tables and RPCs; the Zoom imports never record consent;
 //                 a route listening on a tag or a stage it writes blocks the write
@@ -56,9 +62,12 @@
 //                 where null)
 //   B_SKIP        while an active route listens on the target stage the card stays, the event row carries
 //                 stage_move_skipped with the route key, and the row and tag are still written
-//   T_ELIG        a call task only for a contact with a usable phone, not existing_client, not do_not_call, not
+//   T_ELIG        a call task only for a QUALIFIED contact with a usable phone, not existing_client, not do_not_call, not
 //                 do_not_contact, not at Discovery Booked or later, without a call task already; no assignee (empty,
-//                 unknown or inactive, case ignored) means no task at all and the one line saying so
+//                 unknown or inactive, case ignored) means no task at all and the one line saying so; a recorded run: a
+//                 qualified contact gets a task, an unqualified one with a phone does not, the attendance preview counts
+//                 the people it is about to mark attended, and an open task of an unqualified contact is closed
+//                 (cancelled, labelled not_qualified), never deleted
 //   T_ORDER       the queue: Q2 readiness (Ready now first), then Q1 = Trusting my own decisions, then newest first touch
 //   T_OUTCOME     the first attempt writes contacted at that time; later attempts only update its metadata (count, last
 //                 outcome, last time), never its time; do not call tags, closes every open call task and revokes SMS
@@ -80,6 +89,15 @@
 //   D_FORWARD     a derived card move is forward only (no move back from Discovery Held or Enrolled; Not Now reopens),
 //                 and a contact with no Choose Your Year card gets no card
 //   D_WINDOW      a booking or purchase before first touch, or after day 30, writes nothing; day 30 counts
+//   P_QUALIFIED   isQualifiedLead (inbox 009): attended and a qualifying Q2 (ready now, in the next few months) are each
+//                 necessary; just exploring, an empty and an unknown Q2 fail; a label and a slug both read; a Zoom-direct
+//                 contact with no Q2 fails
+//   P_VERSION     consent by page version (inbox 009, coordinator Dec 4): a sign-up before version 2's effective_at
+//                 (2026-12-04T13:58:00Z) gets version 1's texts and SMS kind service; at or after it, version 2's texts
+//                 and SMS kind marketing; no readable cyy_registered_at uses the built-in first version; Klaviyo's
+//                 cyy_consent_version names the version and its cyy_email_notice and cyy_sms_text are preferred; an
+//                 unknown consent version records nothing; a malformed page_versions is refused by planImport with the
+//                 exact reason; email is marketing in every version; the preview counts grants per version
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
@@ -95,7 +113,7 @@
 //   import-never-enrolls       a route listening on a written tag no longer blocks the write  {K_NO_ENROLL}
 //   giveaway-eligible          eligible is attended OR stayed_to_end                          {K_GIVEAWAY}
 //   test-profile-skipped       a test profile is imported like any other row                  {K_TEST_PROFILE}
-//   consent-shown-text         the SMS grant is recorded with the email box's text            {K_SHOWN_TEXT}
+//   consent-shown-text         the grant is recorded without the words the person saw         {K_SHOWN_TEXT}
 //   env-guard                  production writes without the typed word                       {Z_ENV}
 //   zoom-direct-plan           a registrant id already on the row is overwritten              {Z_DIRECT}
 //   one-lead-per-contact       a lead row is written even when the contact has one            {Z_ONE_LEAD}
@@ -116,7 +134,9 @@
 //   idempotent-rerun           an existing booked row is not seen (booked is written again)   {D_RERUN}
 //   forward-only               the derived move ignores the card's current stage              {D_FORWARD}
 //   window-30-days             every booking and purchase is inside the window                {D_WINDOW}
-// TAMPER=1 reddens the sum (32).
+//   qualified-lead             any known Q2 answer qualifies an attendee (just exploring too)  {P_QUALIFIED}
+//   consent-page-version       every sign-up gets the latest page version                     {P_VERSION}
+// TAMPER=1 reddens the sum (34).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -137,7 +157,7 @@ const TAMPERS = {
     '  const keys = new Set([...cyyStageIds.map((id) => `stage:${id}`)])']],
   'giveaway-eligible': [[CT, '  return a.attended && a.stayed_to_end', '  return a.attended || a.stayed_to_end']],
   'test-profile-skipped': [[KI, "    if (String(cell(r, 'cyy_utm_source') ?? '').trim().toLowerCase() === TEST_UTM_SOURCE) { out.skipped.push({ line, reason: 'test_profile' }); continue }\n", '']],
-  'consent-shown-text': [[KI, 'p_text_shown: sms ? CYY_SMS_CONSENT_TEXT : CYY_EMAIL_CONSENT_TEXT', 'p_text_shown: CYY_EMAIL_CONSENT_TEXT']],
+  'consent-shown-text': [[KI, 'p_source: CONSENT_SOURCE, p_text_shown: g.text,', 'p_source: CONSENT_SOURCE, p_text_shown: null,']],
   'env-guard': [[CT, "if (project.kind === 'production') return typed === PRODUCTION_WORD ? { ok: true } : { ok: false, reason: 'production_needs_word' }",
     "if (project.kind === 'production') return { ok: true }"]],
   'zoom-direct-plan': [[ZI, 'if (!f.attribution.zoom_registrant_id && r.id) x.zoom_registrant_id = r.id', 'if (r.id) x.zoom_registrant_id = r.id']],
@@ -161,6 +181,8 @@ const TAMPERS = {
   'idempotent-rerun': [[BE, "  const bookedRow = mine.find((r) => r.event === 'booked'), heldRow", "  const bookedRow = undefined as ExistingRow | undefined, heldRow"]],
   'forward-only': [[BE, 'target && !noCard ? cardMove(person.card, target,', 'target && !noCard ? cardMove(null, target,']],
   'window-30-days': [[BE, '  return at >= ft && at <= ft + ATTRIBUTION.windowDays * DAY_MS', '  return true']],
+  'qualified-lead': [[CT, '  return !!o && (QUALIFIED_Q2 as readonly string[]).includes(o.slug)', '  return !!o']],
+  'consent-page-version': [[CT, '  for (const x of versions) if (Date.parse(x.effective_at) <= t) pick = x', '  for (const x of versions) pick = x']],
 }
 const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
@@ -173,6 +195,7 @@ const RED_OF = {
   'call-task-eligibility': ['T_ELIG'], 'call-queue-order': ['T_ORDER'], 'call-outcome-effects': ['T_OUTCOME'],
   'discovery-type-filter': ['D_TYPE'], 'held-not-noshow': ['D_HELD'], 'comp-excluded': ['D_COMP'], 'family-match': ['D_FAMILY'],
   'idempotent-rerun': ['D_RERUN'], 'forward-only': ['D_FORWARD'], 'window-30-days': ['D_WINDOW'],
+  'qualified-lead': ['P_QUALIFIED'], 'consent-page-version': ['P_VERSION'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -287,6 +310,11 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
       g(d({}, { emailMarketing: 'marketing_granted' })) === '',
       g(d({ cyy_sms_reminders_opt_in: true }, { doNotContact: true })) === '',
       g(d({ email_state: 'unsubscribed', cyy_sms_reminders_opt_in: true }, { smsService: 'marketing_grant_covers_service' })) === '',
+      // inbox 009 section 3 item 6: a Klaviyo suppression applied as a revocation stops the grant under either page version
+      g(d({ cyy_registered_at: '2026-12-04T15:00:00Z' }, { emailMarketing: 'marketing_revoked' })) === '',
+      g(d({ cyy_registered_at: '2026-12-04T15:00:00Z', cyy_consent_version: '2026-12-04' }, { emailMarketing: 'marketing_revoked' })) === '',
+      g(d({ cyy_registered_at: '2026-12-01T15:00:00Z' }, { emailMarketing: 'marketing_revoked' })) === '',
+      g(d({ email_state: 'unsubscribed', cyy_registered_at: '2026-12-04T15:00:00Z', cyy_sms_reminders_opt_in: true }, { smsMarketing: 'marketing_revoked' })) === '',
     ]
     check('A_CONSENT', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
   }
@@ -371,19 +399,25 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const EMAIL = 'Email me my join link, reminders and the replay.'
     const SMS = 'Text me reminders about this session. Message and data rates may apply. Reply STOP to opt out.'
     const row = { email: 'n@example.com', email_state: null, cyy_sms_reminders_opt_in: true, cyy_registered_at: '2026-12-02T15:33:55.942Z' }
-    const e = K.consentArgs({ channel: 'email', kind: C.EMAIL_CONSENT_KIND }, 'X', 7, row, null)
-    const sm = K.consentArgs({ channel: 'sms', kind: C.SMS_CONSENT_KIND }, 'X', 7, row, null)
+    // grants built by hand, so this check does not depend on which page version is picked (P_VERSION owns that)
+    const G = (channel, kind, text, shown_as = 'checkbox') => ({ channel, kind, text, version: '1970-01-01T00:00:00Z', consent_version: null, by: 'registered_at', text_from: 'page_version', shown_as })
+    const e = K.consentArgs(G('email', 'marketing', EMAIL), 'X', 7, row, null)
+    const sm = K.consentArgs(G('sms', 'service', SMS), 'X', 7, row, null)
+    const notice = K.consentArgs(G('email', 'marketing', 'By registering, you agree.', 'notice'), 'X', 7, row, null)
     const ev = e.p_evidence
     const args = e.p_source === 'page:chooseyouryear.neuroprogeny.com' && e.p_text_shown === EMAIL && sm.p_text_shown === SMS && sm.p_source === e.p_source
       && e.p_kind === 'marketing' && sm.p_kind === 'service' && ev.list_id === 'Ry8nWX' && ev.custom_source === 'Choose Your Year landing page'
       && ev.page_url === 'https://chooseyouryear.neuroprogeny.com' && ev.line === 7 && ev.box === 'email_consent' && sm.p_evidence.box === 'sms_consent'
       && ev.under_button === 'Free. We never sell your information.' && ev.privacy_url === 'https://neuroprogeny.com/privacy-policy'
+      && ev.page_version_effective_at === '1970-01-01T00:00:00Z' && ev.ruling === 'coordinator-inbox 033, Dec 4 2026' && e.p_basis === 'express_consent'
+      && notice.p_text_shown === 'By registering, you agree.' && notice.p_evidence.box === 'email_notice'
     // a recorded run: every record_consent call carries the page source and the text of its own channel's box
     const db = H.stubDb({})
     const p1 = K.planRow(parsed(row, 2, '+18285550123'), ORG, facts(), NOW)
     await K.writeImport(db, ORG, { problem: null, blockedBy: [], registeredStageId: 'S-REG', read: { rows: [parsed(row, 2, '+18285550123')] }, plans: [p1] }, null)
     const calls = db.calls.filter((c) => c.rpc === 'record_consent').map((c) => c.args)
-    const recorded = calls.length === 2 && calls.every((a) => a.p_source === 'page:chooseyouryear.neuroprogeny.com' && a.p_text_shown === (a.p_channel === 'sms' ? SMS : EMAIL))
+    const own = (ch) => p1.consent.find((x) => x.channel === ch).text
+    const recorded = calls.length === 2 && calls.every((a) => a.p_source === 'page:chooseyouryear.neuroprogeny.com' && !!a.p_text_shown && a.p_text_shown === own(a.p_channel))
     check('K_SHOWN_TEXT', args && recorded, { args, recorded: calls.map((a) => `${a.p_channel}:${a.p_kind}:${String(a.p_text_shown).slice(0, 12)}`) })
   }
 
@@ -391,8 +425,28 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   {
     const u = C.hookFromUtm
     const cases = [u('NP_Live_H3_cold') === 'H3', u('h5') === 'H5', u('W1') === 'W1', u('NP_Live_W1_x') === 'W1', u('') === 'organic', u(null) === 'organic',
-      u('H7') === 'organic', u('spring_sale') === 'organic', eq(C.hookTags('W1'), ['hook:W1', 'warm:W1']), eq(C.hookTags('H2'), ['hook:H2']), eq(C.hookTags('organic'), ['hook:organic'])]
-    check('K_HOOK_UTM', cases.every(Boolean), cases.map((x) => (x ? 1 : 0)).join(''))
+      u('H7') === 'organic', u('spring_sale') === 'organic', eq(C.hookTags('W1'), ['hook:W1', 'warm:W1']), eq(C.hookTags('H2'), ['hook:H2']), eq(C.hookTags('organic'), ['hook:organic']),
+      // inbox 009 section 4: the sensorium_dec9 code, extra codes from hub_cyy, unknown codes organic
+      u('sensorium_dec9') === 'sensorium_dec9', u(' Sensorium_DEC9 ') === 'sensorium_dec9', eq(C.hookTags(u('sensorium_dec9')), ['hook:sensorium_dec9']),
+      u('sensorium_dec9_extra') === 'organic', u('spring_dec10') === 'organic', u('Spring_Dec10', ['spring_dec10']) === 'spring_dec10',
+      eq(C.hookCodes([' Spring_Dec10 ', 7, '']), ['sensorium_dec9', 'spring_dec10']),
+      eq(C.readExtraHookCodes(['A1', ' b2 ']), { codes: ['a1', 'b2'], problem: null }), C.readExtraHookCodes('a1').problem !== null,
+      C.readExtraHookCodes(['ok', '']).problem !== null, eq(C.readExtraHookCodes(undefined), { codes: [], problem: null })]
+    // through the import: the tag as written, utm_content kept as received, organic values listed with their counts
+    const kr = (utm, line) => parsed({ email: `h${line}@x.com`, cyy_utm_content: utm }, line)
+    const reads = [kr('sensorium_dec9', 2), kr('spring_dec10', 3), kr('spring_dec10', 4), kr('NP_Live_H3_x', 5), kr(null, 6)]
+    const cfg = { versions: C.CYY_PAGE_VERSIONS, extraHookCodes: [] }
+    const plans = reads.map((p) => K.planRow(p, ORG, facts(), NOW, cfg))
+    const sum = K.summarise({ rows: reads, skipped: [], unrecognisedEmailState: 0 }, plans)
+    const withExtra = K.planRow(kr('spring_dec10', 3), ORG, facts(), NOW, { versions: C.CYY_PAGE_VERSIONS, extraHookCodes: ['spring_dec10'] })
+    const viaImport = plans[0].hook === 'sensorium_dec9' && plans[0].create.tags.includes('hook:sensorium_dec9') && !plans[0].create.tags.includes('warm:W1')
+      && !plans[0].create.tags.includes('hook:organic') && plans[0].attribution.utm_content === 'sensorium_dec9'
+      && eq(sum.organicUtm, { spring_dec10: 2 }) && sum.hooks.sensorium_dec9 === 1 && withExtra.hook === 'spring_dec10'
+    // the University events route reads the same codes through the same function
+    const bev = B.planBookingEvent({ kind: 'booked', external_id: 'booking:BKH', email: 'u@x.com', at: '2026-12-05T10:00:00Z', utm_content: 'sensorium_dec9' }, ORG,
+      { contact: null, attribution: null, card: null, booked: null, has: { held: false, enrolled: false }, routeKeys: [], stageIds: {} }, NOW)
+    const viaEvents = bev.create && bev.create.tags.includes('hook:sensorium_dec9')
+    check('K_HOOK_UTM', cases.every(Boolean) && viaImport && viaEvents, { cases: cases.map((x) => (x ? 1 : 0)).join(''), viaImport, viaEvents, organic: sum.organicUtm })
   }
 
   // ── K_NO_ENROLL ──
@@ -446,7 +500,7 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const tWrites = Array.from(tcode.matchAll(/from\('([a-z_]+)'\)\.(insert|update|upsert|delete)/g)).map((m) => m[1]).filter((t) => !T.CALL_WRITE_TABLES.includes(t))
     // the imports' call-task step writes tasks only
     const tdb = H.stubDb({})
-    await T.writeCallTasks(tdb, { rows: [{ org_id: ORG, contact_id: 'E', source: 'campaign', source_id: 'P-CYY' }] })
+    await T.writeCallTasks(tdb, { rows: [{ org_id: ORG, contact_id: 'E', source: 'campaign', source_id: 'P-CYY' }], close: [{ id: 'T9', labels: [] }] })
     const taskTables = Array.from(new Set(tdb.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
     // inbox 007: the derivation writes only ad_events, contacts (no_show tag) and the card; its one delete is an inferred held row
     const ddb = H.stubDb({ ...CYY_DB, contacts: [{ id: 'A', tags: [] }] })
@@ -684,8 +738,8 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
 
   // ── T_ELIG ──
   {
-    const c = (o = {}) => T.callTaskBlock({ contactId: 'E', phone: '+18285550123', tags: [], doNotContact: false, card: 'Registered', hasTask: false, ...o })
-    const cases = [c() === null, c({ phone: null }) === 'no_phone', c({ phone: '555' }) === 'no_phone', c({ tags: ['existing_client'] }) === 'existing_client',
+    const c = (o = {}) => T.callTaskBlock({ contactId: 'E', phone: '+18285550123', tags: [], doNotContact: false, card: 'Registered', hasTask: false, qualified: true, ...o })
+    const cases = [c() === null, c({ qualified: false }) === 'not_qualified', c({ qualified: false, hasTask: true }) === 'already_has_task', c({ phone: null }) === 'no_phone', c({ phone: '555' }) === 'no_phone', c({ tags: ['existing_client'] }) === 'existing_client',
       c({ tags: ['do_not_call'] }) === 'do_not_call', c({ doNotContact: true }) === 'do_not_contact', c({ card: 'Discovery Booked' }) === 'booked_or_later',
       c({ card: 'Enrolled' }) === 'booked_or_later', c({ card: 'Not Now' }) === null, c({ card: 'Stayed to End' }) === null, c({ hasTask: true }) === 'already_has_task']
     const M = [{ id: 'M1', user_id: 'U1', email: 'Shane@Example.com', is_active: true }, { id: 'M2', user_id: 'U2', email: 'gone@example.com', is_active: false }]
@@ -695,8 +749,26 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const db = H.stubDb({ ...CYY_DB, team_members: [{ id: 'M1', user_id: 'U1', email: 'shane@example.com', is_active: true, org_id: ORG }] })
     const off = await T.planCallTasks(db, ORG, { call_assignee_email: '' }, ['E'])
     const offOk = off.assignee === null && off.rows.length === 0 && off.off === T.NO_ASSIGNEE_TEXT && !db.calls.some((x) => x.table === 'contacts')
-    const fresh = T.newContactTasks([{ phone: '+18285550123', existingClient: false }, { phone: null, existingClient: false }, { phone: '+18285550124', existingClient: true }]) === 1
-    check('T_ELIG', cases.every(Boolean) && who.every(Boolean) && offOk && fresh, { cases: cases.map((x) => (x ? 1 : 0)).join(''), who: who.map((x) => (x ? 1 : 0)).join(''), offOk, fresh })
+    // a recorded run (inbox 009): Q attended and is ready now; U has a phone and is ready now but did not attend; X did
+    // not attend and has an open task made under the old rule
+    const qdb = () => H.stubDb({ ...CYY_DB, team_members: [{ id: 'M1', user_id: 'U1', email: 'shane@example.com', is_active: true, org_id: ORG }],
+      contacts: ['Q', 'U', 'X'].map((id) => ({ id, first_name: id, last_name: 'Test', phone: '+1828555012' + id.charCodeAt(0) % 10, tags: [], do_not_contact: false })),
+      contact_attribution: ['Q', 'U', 'X'].map((id) => ({ contact_id: id, q1: null, q2: 'ready-now', first_touch_at: '2026-12-02T12:00:00Z' })),
+      ad_events: [{ contact_id: 'Q', event: 'attended', external_id: `zoom:${MEET}`, metadata: { minutes: 42, stayed_to_end: true } },
+        { contact_id: 'U', event: 'attended', external_id: 'zoom:00000000000', metadata: { minutes: 50 } }],
+      tasks: [{ id: 'T-X', org_id: ORG, contact_id: 'X', source: 'campaign', source_id: 'P-CYY', status: 'todo', labels: ['mine'] }] })
+    const ST = { call_assignee_email: 'shane@example.com', meeting_id: MEET }
+    const db1 = qdb()
+    const p1 = await T.planCallTasks(db1, ORG, ST, ['Q', 'U'])
+    const p2 = await T.planCallTasks(qdb(), ORG, ST, ['Q', 'U'], { attendedNow: ['U'] })
+    const w = await T.writeCallTasks(db1, p1)
+    const upd = db1.calls.find((x) => x.table === 'tasks' && x.ops.some((o) => o[0] === 'update'))
+    const set = upd ? upd.ops.find((o) => o[0] === 'update')[1][0] : {}
+    const runOk = eq(p1.rows.map((r) => r.contact_id), ['Q']) && p1.blocked.not_qualified === 1 && eq(p1.close.map((t) => t.id), ['T-X'])
+      && eq(p2.rows.map((r) => r.contact_id).sort(), ['Q', 'U']) && w.closed === 1 && w.created === 1 && set.status === 'cancelled'
+      && eq(set.labels, ['mine', 'not_qualified']) && !db1.calls.some((x) => x.ops && x.ops.some((o) => o[0] === 'delete'))
+    check('T_ELIG', cases.every(Boolean) && who.every(Boolean) && offOk && runOk, { cases: cases.map((x) => (x ? 1 : 0)).join(''), who: who.map((x) => (x ? 1 : 0)).join(''), offOk, runOk,
+      rows: p1.rows.map((r) => r.contact_id), blocked: p1.blocked, close: p1.close, closed: w.closed })
   }
 
   // ── T_ORDER ──
@@ -879,6 +951,63 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
       && f('Contacted', 'Attended') === 'move' && f('Enrolled', 'Not Now') === null && f('Discovery Held', 'Enrolled') === 'move'
       && f('Not Now', 'Discovery Booked') === 'move' && f('Not Now', 'Discovery Held') === 'move' && f('Not Now', 'Enrolled') === 'move'
       && f('Not Now', 'Contacted') === null && f('Not Now', 'Stayed to End') === null && f('Enrolled', 'Discovery Booked') === null)
+  }
+
+  // ── P_QUALIFIED ──
+  {
+    const q = C.isQualifiedLead
+    const cases = [q(true, 'ready_now') === true, q(true, 'Ready now') === true, q(true, 'in_the_next_few_months') === true, q(true, 'In the next few months') === true,
+      q(true, 'ready-now') === true, q(true, 'just_exploring') === false, q(true, 'Just exploring') === false, q(true, '') === false, q(true, null) === false,
+      q(true, 'someday') === false, q(false, 'ready_now') === false, q(false, null) === false, eq(Array.from(C.QUALIFIED_Q2), ['ready_now', 'in_the_next_few_months'])]
+    // a Zoom-direct contact: attended, no attribution answers, so no Q2
+    const zoomDirect = q(true, undefined) === false
+    check('P_QUALIFIED', cases.every(Boolean) && zoomDirect, { cases: cases.map((x) => (x ? 1 : 0)).join(''), zoomDirect })
+  }
+
+  // ── P_VERSION ──
+  {
+    const V1E = 'Email me my join link, reminders and the replay.'
+    const V1S = 'Text me reminders about this session. Message and data rates may apply. Reply STOP to opt out.'
+    const V2E = "By registering, you'll receive emails from Neuro Progeny about this session, future webinars and occasional updates. You can unsubscribe at any time."
+    const V2S = 'Text me reminders about this and future webinars. Message and data rates may apply. Reply STOP to opt out.'
+    const d = (row, versions) => K.decideConsent({ email: 'v@x.com', email_state: null, cyy_sms_reminders_opt_in: true, ...row }, noConsent, versions)
+    const sig = (r) => r.grants.map((x) => `${x.channel}:${x.kind}:${x.text === V1E || x.text === V1S ? 1 : x.text === V2E || x.text === V2S ? 2 : x.text}:${x.version.slice(0, 4)}`).join(',')
+    const builtIn = C.readPageVersions(undefined)
+    const cases = [
+      builtIn.problem === null && builtIn.versions.length === 2 && builtIn.versions[1].effective_at === '2026-12-04T13:58:00Z',
+      sig(d({ cyy_registered_at: '2026-12-04T13:57:59.999Z' })) === 'email:marketing:1:1970,sms:service:1:1970',
+      sig(d({ cyy_registered_at: '2026-12-04T13:58:00.000Z' })) === 'email:marketing:2:2026,sms:marketing:2:2026',
+      sig(d({ cyy_registered_at: '2026-12-04T08:59:00-05:00' })) === 'email:marketing:2:2026,sms:marketing:2:2026',
+      sig(d({ cyy_registered_at: '2026-12-02T15:33:55.942Z' })) === 'email:marketing:1:1970,sms:service:1:1970',
+      sig(d({})) === 'email:marketing:1:1970,sms:service:1:1970' && d({}).grants[0].by === 'no_time',
+      sig(d({ cyy_registered_at: 'soon' })) === 'email:marketing:1:1970,sms:service:1:1970',
+      // Klaviyo's own properties: the version by name, and its texts preferred
+      sig(d({ cyy_registered_at: '2026-12-04T13:00:00Z', cyy_consent_version: '2026-12-04' })) === 'email:marketing:2:2026,sms:marketing:2:2026',
+      d({ cyy_consent_version: '2026-12-04', cyy_email_notice: 'Notice as sent.', cyy_sms_text: 'Box as sent.' }).grants.map((x) => `${x.text}|${x.text_from}`).join(',') === 'Notice as sent.|profile,Box as sent.|profile',
+      d({ cyy_consent_version: '2027-01-01' }).grants.length === 0 && eq(d({ cyy_consent_version: '2027-01-01' }).skipped, ['email:consent_version_unknown', 'sms:consent_version_unknown']),
+      // a hub_cyy list of its own
+      sig(d({ cyy_registered_at: '2026-12-20T00:00:00Z' }, C.readPageVersions([{ effective_at: '2026-01-01T00:00:00Z', email_text: 'E1', sms_text: 'S1', sms_kind: 'marketing' }]).versions)) === 'email:marketing:E1:2026,sms:marketing:S1:2026',
+    ]
+    const bad = [
+      C.readPageVersions([]), C.readPageVersions('x'), C.readPageVersions([{ effective_at: 'later', email_text: 'E', sms_text: 'S', sms_kind: 'service' }]),
+      C.readPageVersions([{ effective_at: '2026-01-01T00:00:00Z', email_text: 'E', sms_kind: 'service' }]),
+      C.readPageVersions([{ effective_at: '2026-01-01T00:00:00Z', email_text: 'E', sms_text: 'S', sms_kind: 'promo' }]),
+      C.readPageVersions([{ effective_at: '2026-02-01T00:00:00Z', email_text: 'E', sms_text: 'S', sms_kind: 'service' }, { effective_at: '2026-01-01T00:00:00Z', email_text: 'E', sms_text: 'S', sms_kind: 'service' }]),
+      C.readPageVersions([{ effective_at: '2026-01-01T00:00:00Z', email_text: 'E', sms_text: 'S', sms_kind: 'service', consent_version: 'a' }, { effective_at: '2026-02-01T00:00:00Z', email_text: 'E', sms_text: 'S', sms_kind: 'service', consent_version: 'a' }]),
+    ]
+    const badOk = bad.every((r) => r.problem && !r.versions.length) && /sms_kind must be service or marketing/.test(bad[4].problem) && /out of order/.test(bad[5].problem)
+    // the import refuses, saying exactly what is wrong
+    const sdb = H.stubDb({ org_settings: [{ org_id: ORG, setting_key: 'hub_cyy', setting_value: { meeting_id: MEET, page_versions: [{ effective_at: '2026-01-01T00:00:00Z', email_text: 'E', sms_text: 'S', sms_kind: 'promo' }] } }] })
+    const refused = await K.planImport(sdb, ORG, 'email\nr@x.com\n')
+    const refusedOk = refused.problem === 'settings_malformed' && /page_versions\[0\]\.sms_kind/.test(refused.problemDetail) && refused.plans.length === 0
+    // email is marketing in every version; the preview counts grants per version
+    const reads = [['2026-12-03T10:00:00Z', 2], ['2026-12-04T14:00:00Z', 3], ['2026-12-04T15:00:00Z', 4]].map(([t, line]) => parsed({ email: `v${line}@x.com`, cyy_registered_at: t, cyy_sms_reminders_opt_in: true }, line, `+1828555013${line}`))
+    const plans = reads.map((p) => K.planRow(p, ORG, facts(), NOW))
+    const sum = K.summarise({ rows: reads, skipped: [], unrecognisedEmailState: 0 }, plans)
+    const perVersion = eq(sum.consent.byVersion.map((v) => [v.email, v.sms_service, v.sms_marketing]), [[1, 1, 0], [2, 0, 2]])
+      && plans.every((p) => p.consent.filter((g) => g.channel === 'email').every((g) => g.kind === 'marketing'))
+    check('P_VERSION', cases.every(Boolean) && badOk && refusedOk && perVersion,
+      { cases: cases.map((x) => (x ? 1 : 0)).join(''), badOk, refused: [refused.problem, refused.problemDetail], byVersion: sum.consent.byVersion })
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

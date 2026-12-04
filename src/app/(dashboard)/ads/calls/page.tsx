@@ -1,7 +1,8 @@
 'use client'
 
 // Choose Your Year Dec 15: the speed-to-lead call queue. Staff only (POST /api/intake/calls, withStaff).
-// The open call tasks in queue order: Q2 readiness (Ready now first), then Q1 = Trusting my own decisions, then the
+// Qualified leads only (Cameron, Dec 4 2026): attended and Q2 ready now or in the next few months. Each row shows the
+// minutes attended and whether they stayed to the end. The open call tasks in queue order: Q2 readiness (Ready now first), then Q1 = Trusting my own decisions, then the
 // newest first touch. Each outcome button writes through the server (src/lib/ads/call-tasks.ts): the first attempt
 // records the contacted event, whose time never changes. Below the queue, the events whose stage move an active
 // campaign route kept back. Call outcomes need no typed word; an unknown project never writes.
@@ -77,6 +78,8 @@ export default function CallsPage() {
         </button>
       </div>
       <Banner env={env} />
+      {view?.rule && <div className="text-sm text-gray-800 border rounded-md p-3 bg-blue-50 border-blue-200">{view.rule}</div>}
+      {view?.notQualified > 0 && <div className="text-sm text-gray-700">{view.notQualified} open call task{view.notQualified === 1 ? ' is' : 's are'} not listed because the contact is not a qualified lead. The next import closes them (cancelled, labelled not_qualified); none is deleted.</div>}
       {view?.off && <div className="text-sm text-gray-700 border rounded-md p-3 bg-gray-50">{view.off}</div>}
       {error && <div className="flex items-start gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-md p-3"><AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />{error}</div>}
       {note && <div className="text-sm text-green-800 bg-green-50 border border-green-200 rounded-md p-3">{note}</div>}
@@ -92,6 +95,8 @@ export default function CallsPage() {
               <span className="text-gray-700">Q2: {t.q2 ?? 'not answered'}</span>
               <span className="text-gray-700">Q1: {t.q1 ?? 'not answered'}</span>
               <span className="text-gray-700">Hook: {t.hook ?? 'organic'}</span>
+              <span className="text-gray-700">Attended: {t.minutes === null ? 'yes' : `${Math.round(t.minutes)} min`}</span>
+              <span className="text-gray-700">Stayed to end: {t.stayedToEnd ? 'yes' : 'no'}</span>
               <span className="text-gray-500">Attempts: {t.attempts}</span>
               <span className="text-gray-500">Due: {when(t.dueAt)}</span>
             </div>

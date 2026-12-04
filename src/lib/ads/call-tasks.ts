@@ -1,6 +1,14 @@
 // src/lib/ads/call-tasks.ts
 // Speed-to-lead call tasks for Choose Your Year Dec 15 (inbox 006 section 4).
 //
+// WHO: a QUALIFIED lead only (Cameron, Dec 4 2026, hub-ingest-chat-inbox 012 item 1): "Qualified lead = attended AND q2 in
+// (ready_now, in_the_next_few_months)" (isQualifiedLead in contract.ts). Attended means the contact has the attended
+// ad_events row for hub_cyy.meeting_id (external_id zoom:<meeting id>, written by the attendance import), nothing else.
+// Most tasks now come from the attendance write; the Klaviyo import and the registrant sync still run the step, and it
+// creates a task there only for someone who has already attended. An open call task whose contact is not qualified
+// (made under the old rule) is closed by the next step: status cancelled (the live tasks check allows todo,
+// in_progress, done, cancelled) and the label not_qualified (tasks has no metadata column). It is never deleted.
+//
 // THE OFF SWITCH: hub_cyy.call_assignee_email. Empty, or not an active team member of the org (case ignored), means no
 // call task is created anywhere, and every preview says so in one line.
 //
@@ -20,7 +28,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { last10 } from '@/lib/contacts/same-person'
 import {
-  CALL_TASK_SOURCE, CALL_EVENT_SOURCE, CALL_TASK_DUE_HOURS, CALL_PRIORITY_Q1, TAGS, q2Rank, slugPart,
+  CALL_TASK_SOURCE, CALL_EVENT_SOURCE, CALL_TASK_DUE_HOURS, CALL_PRIORITY_Q1, TAGS, q2Rank, slugPart, isQualifiedLead,
   type CallOutcome, type HubCyySettings, type PipelineStageName,
 } from '@/lib/ads/contract'
 import { cyyPipeline, forwardMove, moveForward, stageRank } from '@/lib/pipelines/live-show'
@@ -34,6 +42,10 @@ export const CALL_WRITE_RPCS = ['hub_pipeline_place', 'record_consent'] as const
 const fail = (what: string, e: { code?: string } | null) => new Error(`${what} read: ${e?.code ?? 'unknown'}`)
 
 export const NO_ASSIGNEE_TEXT = 'Call tasks are off: hub_cyy.call_assignee_email is empty or is not an active team member, so no call task is created.'
+/** The one line at the top of /ads/calls. */
+export const QUEUE_RULE_TEXT = 'This queue holds only qualified leads: people who attended the Choose Your Year session (10 minutes or more) and said they are ready now or in the next few months. Everyone else who registered stays in the email drip and gets no call.'
+/** The label an unqualified open call task gets when the step closes it (tasks has no metadata column). */
+export const NOT_QUALIFIED_LABEL = 'not_qualified'
 
 // ─── Assignee ────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -57,12 +69,15 @@ export interface CallCandidate {
   card: string | null
   /** the contact already has a call task for this campaign, any status */
   hasTask: boolean
+  /** isQualifiedLead(attended, q2) */
+  qualified: boolean
 }
-export type CallBlock = 'no_phone' | 'existing_client' | 'do_not_call' | 'do_not_contact' | 'booked_or_later' | 'already_has_task'
+export type CallBlock = 'not_qualified' | 'no_phone' | 'existing_client' | 'do_not_call' | 'do_not_contact' | 'booked_or_later' | 'already_has_task'
 
 /** Pure: why this contact gets no call task, or null when it gets one. */
 export function callTaskBlock(c: CallCandidate): CallBlock | null {
   if (c.hasTask) return 'already_has_task'
+  if (!c.qualified) return 'not_qualified'
   if (!last10(c.phone)) return 'no_phone'
   const tags = c.tags ?? []
   if (tags.includes(TAGS.existingClient)) return 'existing_client'
@@ -85,6 +100,9 @@ export interface QueueItem {
   firstTouchAt: string | null
   dueAt: string | null
   attempts: number
+  /** minutes attended (the attended row), and whether they stayed to the end */
+  minutes: number | null
+  stayedToEnd: boolean
 }
 
 const isPriorityQ1 = (q1: string | null | undefined) => !!q1 && slugPart(q1) === slugPart(CALL_PRIORITY_Q1)
@@ -195,7 +213,45 @@ export interface CallTaskPlan {
   pipelineId: string | null
   rows: Array<Record<string, unknown>>
   blocked: Record<string, number>
+  /** open call tasks whose contact is not qualified: closed (cancelled, labelled not_qualified), never deleted */
+  close: Array<{ id: string; labels: string[] }>
 }
+
+export interface Attendance { attended: boolean; minutes: number | null; stayedToEnd: boolean }
+
+/**
+ * The attended rows of this campaign's meeting for these contacts (ad_events event attended, external_id
+ * zoom:<meeting id>). `attendedNow` are contacts the attendance write about to run marks attended (its preview).
+ */
+export async function attendanceOf(db: SupabaseClient, meetingId: string | null | undefined, ids: string[], attendedNow: string[] = []): Promise<Map<string, Attendance>> {
+  const out = new Map<string, Attendance>()
+  const meeting = String(meetingId ?? '').trim()
+  if (meeting) {
+    for (const ch of chunks(Array.from(new Set(ids.filter(Boolean))), 200)) {
+      const { data, error } = await db.from('ad_events').select('contact_id, metadata').eq('event', 'attended').eq('external_id', `zoom:${meeting}`).in('contact_id', ch)
+      if (error) throw fail('ad_events', error)
+      ;((data ?? []) as any[]).forEach((r) => {
+        const m = Number(r.metadata?.minutes)
+        out.set(r.contact_id, { attended: true, minutes: Number.isFinite(m) ? m : null, stayedToEnd: r.metadata?.stayed_to_end === true })
+      })
+    }
+  }
+  for (const id of attendedNow) if (!out.has(id)) out.set(id, { attended: true, minutes: null, stayedToEnd: false })
+  return out
+}
+
+async function q2Of(db: SupabaseClient, ids: string[]): Promise<Map<string, any>> {
+  const out = new Map<string, any>()
+  for (const ch of chunks(Array.from(new Set(ids.filter(Boolean))), 200)) {
+    const { data, error } = await db.from('contact_attribution').select('contact_id, q1, q2, first_touch_at').in('contact_id', ch)
+    if (error) throw fail('contact_attribution', error)
+    ;((data ?? []) as any[]).forEach((r) => out.set(r.contact_id, r))
+  }
+  return out
+}
+
+export type CallSettings = Pick<HubCyySettings, 'call_assignee_email'> & Partial<Pick<HubCyySettings, 'meeting_id'>>
+export interface PlanOptions { pipelines?: PipelineRef[]; now?: Date; attendedNow?: string[] }
 
 async function membersOf(db: SupabaseClient, orgId: string): Promise<Member[]> {
   const { data, error } = await db.from('team_members').select('id, user_id, email, is_active').eq('org_id', orgId)
@@ -204,16 +260,34 @@ async function membersOf(db: SupabaseClient, orgId: string): Promise<Member[]> {
 }
 
 /**
- * The call tasks to create for these contacts (the contacts an import has just written or matched). Reads only. With no
- * assignee it plans nothing and says so.
+ * The call tasks to create for these contacts (the contacts an import has just written or matched), and the open call
+ * tasks to close because their contact is not qualified (every open call task of the campaign is checked). Reads only.
+ * With no assignee it plans no new task and says so; the closing still runs.
  */
-export async function planCallTasks(db: SupabaseClient, orgId: string, settings: Pick<HubCyySettings, 'call_assignee_email'> | null,
-  contactIds: string[], pipelines?: PipelineRef[], now = new Date()): Promise<CallTaskPlan> {
+export async function planCallTasks(db: SupabaseClient, orgId: string, settings: CallSettings | null,
+  contactIds: string[], opts: PlanOptions = {}): Promise<CallTaskPlan> {
+  const now = opts.now ?? new Date()
   const assignee = resolveAssignee(settings?.call_assignee_email, await membersOf(db, orgId))
-  const cyy = cyyPipeline(pipelines ?? await loadPipelines(db, orgId))
-  const out: CallTaskPlan = { assignee, off: assignee ? null : NO_ASSIGNEE_TEXT, pipelineId: cyy?.pipeline.id ?? null, rows: [], blocked: {} }
-  if (!assignee || !cyy) return out
+  const cyy = cyyPipeline(opts.pipelines ?? await loadPipelines(db, orgId))
+  const out: CallTaskPlan = { assignee, off: assignee ? null : NO_ASSIGNEE_TEXT, pipelineId: cyy?.pipeline.id ?? null, rows: [], blocked: {}, close: [] }
+  if (!cyy) return out
+  const meeting = settings?.meeting_id
+
+  // open call tasks of a contact who is not qualified: closed, never deleted
+  const { data: open, error: oErr } = await db.from('tasks').select('id, contact_id, labels').eq('org_id', orgId).eq('source', CALL_TASK_SOURCE)
+    .eq('source_id', cyy.pipeline.id).in('status', ['todo', 'in_progress']).limit(5000)
+  if (oErr) throw fail('tasks', oErr)
+  const openRows = (open ?? []) as Array<{ id: string; contact_id: string | null; labels: string[] | null }>
+  const openIds = openRows.map((r) => r.contact_id).filter((x): x is string => !!x)
+  const [oAtt, oQ] = await Promise.all([attendanceOf(db, meeting, openIds, opts.attendedNow), q2Of(db, openIds)])
+  for (const r of openRows) {
+    if (r.contact_id && isQualifiedLead(oAtt.get(r.contact_id)?.attended === true, oQ.get(r.contact_id)?.q2)) continue
+    out.close.push({ id: r.id, labels: r.labels ?? [] })
+  }
+
+  if (!assignee) return out
   const ids = Array.from(new Set(contactIds.filter(Boolean)))
+  const att = await attendanceOf(db, meeting, ids, opts.attendedNow)
   for (const ch of chunks(ids, 200)) {
     const [c, pos, t, a] = await Promise.all([
       db.from('contacts').select('id, first_name, last_name, phone, tags, do_not_contact').in('id', ch),
@@ -229,7 +303,8 @@ export async function planCallTasks(db: SupabaseClient, orgId: string, settings:
     const has = new Set(((t.data ?? []) as any[]).map((r) => r.contact_id))
     const attr = new Map(((a.data ?? []) as any[]).map((r) => [r.contact_id, r]))
     for (const x of (c.data ?? []) as any[]) {
-      const block = callTaskBlock({ contactId: x.id, phone: x.phone, tags: x.tags, doNotContact: !!x.do_not_contact, card: card.get(x.id) ?? null, hasTask: has.has(x.id) })
+      const qualified = isQualifiedLead(att.get(x.id)?.attended === true, attr.get(x.id)?.q2)
+      const block = callTaskBlock({ contactId: x.id, phone: x.phone, tags: x.tags, doNotContact: !!x.do_not_contact, card: card.get(x.id) ?? null, hasTask: has.has(x.id), qualified })
       if (block) { out.blocked[block] = (out.blocked[block] ?? 0) + 1; continue }
       const hook = ((x.tags ?? []) as string[]).find((g) => g.startsWith('hook:'))?.slice(5) ?? null
       const at = attr.get(x.id)
@@ -240,9 +315,19 @@ export async function planCallTasks(db: SupabaseClient, orgId: string, settings:
   return out
 }
 
-/** Inserts the planned tasks, re-checking the key just before each insert. */
-export async function writeCallTasks(db: SupabaseClient, plan: CallTaskPlan): Promise<{ created: number; errors: string[] }> {
-  const res = { created: 0, errors: [] as string[] }
+/**
+ * Closes the planned unqualified tasks (cancelled, labelled not_qualified, only while still open; never deleted), then
+ * inserts the planned tasks, re-checking the key just before each insert.
+ */
+export async function writeCallTasks(db: SupabaseClient, plan: CallTaskPlan, now = new Date()): Promise<{ created: number; closed: number; errors: string[] }> {
+  const res = { created: 0, closed: 0, errors: [] as string[] }
+  const nowIso = now.toISOString()
+  for (const t of plan.close) {
+    const labels = t.labels.includes(NOT_QUALIFIED_LABEL) ? t.labels : [...t.labels, NOT_QUALIFIED_LABEL]
+    const { data, error } = await db.from('tasks').update({ status: 'cancelled', labels, updated_at: nowIso }).eq('id', t.id)
+      .eq('source', CALL_TASK_SOURCE).in('status', ['todo', 'in_progress']).select('id')
+    if (error) res.errors.push(error.code ?? 'unknown'); else res.closed += (data ?? []).length
+  }
   for (const row of plan.rows) {
     const { data: seen, error: sErr } = await db.from('tasks').select('id').eq('org_id', row.org_id as string).eq('source', CALL_TASK_SOURCE)
       .eq('source_id', row.source_id as string).eq('contact_id', row.contact_id as string).limit(1)
@@ -256,9 +341,17 @@ export async function writeCallTasks(db: SupabaseClient, plan: CallTaskPlan): Pr
 
 // ─── Database: the queue and the outcomes (/ads/calls) ───────────────────────────────────────────────────────────
 
-export interface QueueView { off: string | null; items: QueueItem[]; skipped: Array<{ contactId: string; name: string; event: string; route: string; at: string }> }
+export interface QueueView {
+  off: string | null
+  rule: string
+  items: QueueItem[]
+  /** open call tasks not listed because their contact is not qualified (the next call-task step closes them) */
+  notQualified: number
+  skipped: Array<{ contactId: string; name: string; event: string; route: string; at: string }>
+}
 
-export async function loadQueue(db: SupabaseClient, orgId: string, settings: Pick<HubCyySettings, 'call_assignee_email'> | null): Promise<QueueView | null> {
+/** The queue: open call tasks of QUALIFIED contacts only, in queue order, with minutes attended and stayed to end. */
+export async function loadQueue(db: SupabaseClient, orgId: string, settings: CallSettings | null): Promise<QueueView | null> {
   const cyy = cyyPipeline(await loadPipelines(db, orgId))
   if (!cyy) return null
   const assignee = resolveAssignee(settings?.call_assignee_email, await membersOf(db, orgId))
@@ -282,11 +375,14 @@ export async function loadQueue(db: SupabaseClient, orgId: string, settings: Pic
     ;((e.data ?? []) as any[]).forEach((x) => tries.set(String(x.external_id), Number(x.metadata?.attempts) || 1))
   }
   const nameOf = (p: any) => [p?.first_name, p?.last_name].map((s) => String(s ?? '').trim()).filter((s) => s && s !== 'Unknown').join(' ') || 'Registrant'
-  const items = sortQueue(ts.map((t) => {
-    const p = people.get(t.contact_id), a = attr.get(t.contact_id)
+  const att = await attendanceOf(db, settings?.meeting_id, ids)
+  const shown = ts.filter((t) => isQualifiedLead(att.get(t.contact_id)?.attended === true, attr.get(t.contact_id)?.q2))
+  const items = sortQueue(shown.map((t) => {
+    const p = people.get(t.contact_id), a = attr.get(t.contact_id), at = att.get(t.contact_id)
     return { taskId: t.id, contactId: t.contact_id, name: nameOf(p), phone: p?.phone ?? null, q1: a?.q1 ?? null, q2: a?.q2 ?? null,
       hook: ((p?.tags ?? []) as string[]).find((g) => g.startsWith('hook:'))?.slice(5) ?? null,
-      firstTouchAt: a?.first_touch_at ?? null, dueAt: t.due_date, attempts: tries.get(`task:${t.id}`) ?? 0 }
+      firstTouchAt: a?.first_touch_at ?? null, dueAt: t.due_date, attempts: tries.get(`task:${t.id}`) ?? 0,
+      minutes: at?.minutes ?? null, stayedToEnd: at?.stayedToEnd === true }
   }))
   const { data: sk, error: kErr } = await db.from('ad_events').select('contact_id, event, at, metadata').eq('org_id', orgId)
     .not('metadata->>stage_move_skipped', 'is', null).order('at', { ascending: false }).limit(100)
@@ -299,7 +395,7 @@ export async function loadQueue(db: SupabaseClient, orgId: string, settings: Pic
   }
   const skipped = ((sk ?? []) as any[]).map((r) => ({ contactId: r.contact_id, name: nameOf(people.get(r.contact_id)), event: r.event,
     route: String(r.metadata?.stage_move_skipped ?? ''), at: r.at }))
-  return { off: assignee ? null : NO_ASSIGNEE_TEXT, items, skipped }
+  return { off: assignee ? null : NO_ASSIGNEE_TEXT, rule: QUEUE_RULE_TEXT, items, notQualified: ts.length - shown.length, skipped }
 }
 
 export interface OutcomeResult { done: boolean; closed: number; contacted: 'first' | 'again'; moved: string | null; move_skipped: string | null; errors: string[] }
@@ -377,9 +473,4 @@ export async function applyOutcome(db: SupabaseClient, orgId: string, taskId: st
     if (e) err('task', e); else res.closed = (closed ?? []).length
   }
   return res
-}
-
-/** Pure: how many contacts an import is about to CREATE would get a call task (a usable phone, not an existing client). */
-export function newContactTasks(rows: Array<{ phone: string | null; existingClient: boolean }>): number {
-  return rows.filter((r) => !!last10(r.phone) && !r.existingClient).length
 }

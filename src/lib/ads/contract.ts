@@ -22,10 +22,14 @@
 //   ATTENDED   A registrant attended when their joins sum to 10 minutes or more (ATTENDED_MIN_MINUTES). Rejoins sum:
 //              the participant import has one row per join.
 //   STAYED TO END  Present at or after drawing_time (hub_cyy.drawing_time): any join with no leave_time, or with a
-//              leave_time at or after drawing_time. (A join that starts after drawing_time also counts; the late
-//              joiner question is with the coordinator for Cameron, and no rule of our own is added.)
+//              leave_time at or after drawing_time. (A join that starts after drawing_time also counts; a late
+//              joiner counts as stayed to end: RULED by Cameron, Dec 4 2026, hub-ingest-chat-inbox 012 item 2.)
 //   GIVEAWAY   One prize only, giveaway_winner:phase1 (Cameron, Dec 2 2026). giveaway_eligible = attended AND
-//              stayed_to_end (giveawayEligible). BUILT TO THE RECOMMENDATION, PENDING CAMERON.
+//              stayed_to_end (giveawayEligible). RULED by Cameron, Dec 4 2026 (hub-ingest-chat-inbox 012 item 2): "Giveaway
+//              eligibility = attended AND present at or after 12:50 PM ET; a late joiner counts as stayed to end." The
+//              winner is NOT drawn by the Hub: nothing here draws, and hub_cyy.giveaway_copy_enabled is not read.
+//   QUALIFIED  A qualified lead attended AND answered Q2 ready now or in the next few months (isQualifiedLead). RULED by
+//              Cameron, Dec 4 2026 (hub-ingest-chat-inbox 012 item 1). Only a qualified lead gets a call task.
 //   NO SENDS   For Dec 15 Klaviyo captures the sign-ups and sends every email (Cameron, Dec 2 2026, "Klaviyo for
 //              everything"). The Hub never emails or texts these contacts for this event; an import never enrolls.
 //
@@ -129,6 +133,13 @@ export interface HubCyySettings {
   discovery_appointment_types?: string[]
   /** Optional override of HELD_STATUSES: booking status values that mean the call was held. */
   held_statuses?: string[]
+  /**
+   * Optional: the sign-up page's consent wording by time, oldest first (PageVersion). When set it REPLACES
+   * CYY_PAGE_VERSIONS whole. Malformed, the Klaviyo import refuses to write and says why (readPageVersions).
+   */
+  page_versions?: PageVersion[]
+  /** Optional: more hook codes accepted from utm_content, beyond HOOK_CODES (exact value, trimmed, case ignored). */
+  extra_hook_codes?: string[]
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -184,17 +195,50 @@ export function hookFromAdName(adName: string | null | undefined): HookTag {
 }
 
 /**
- * The hook from a Klaviyo row's cyy_utm_content: the first token (split on anything not a letter or digit) that is
- * H0 to H6 or W1, else 'organic'. Reads an ad name (NP_Live_H3_...) or a bare value (h3, W1) alike.
+ * Hook codes that are not an ad hook: the utm_content of a link in an email or a post, matched as the WHOLE value
+ * (trimmed, case ignored) and kept in lower case. sensorium_dec9: the Dec 9 Sensorium email's sign-up link
+ * (hub-ingest-chat-inbox 012 item 4). Not W1, no warm tag. hub_cyy.extra_hook_codes adds more with no code change.
  */
-export function hookFromUtm(utmContent: string | null | undefined): Hook | 'organic' {
+export const HOOK_CODES = ['sensorium_dec9'] as const
+/** An ad hook (H0 to H6, W1), a hook code in lower case, or 'organic'. */
+export type HookValue = Hook | string
+
+const normCode = (s: unknown) => String(s ?? '').trim().toLowerCase()
+
+/**
+ * Pure: hub_cyy.extra_hook_codes read strictly. Absent is []. Anything that is not an array of non-empty strings is a
+ * problem, stated in words; the Klaviyo import refuses to write on it. Valid codes come back trimmed and lower case.
+ */
+export function readExtraHookCodes(v: unknown): { codes: string[]; problem: string | null } {
+  if (v === undefined || v === null) return { codes: [], problem: null }
+  if (!Array.isArray(v)) return { codes: [], problem: 'hub_cyy.extra_hook_codes must be an array of strings.' }
+  const bad = v.findIndex((c) => typeof c !== 'string' || !c.trim())
+  if (bad !== -1) return { codes: [], problem: `hub_cyy.extra_hook_codes[${bad}] must be a non-empty string.` }
+  return { codes: Array.from(new Set(v.map(normCode))), problem: null }
+}
+
+/** Pure: the codes in force: HOOK_CODES plus the valid extra codes (anything invalid in the extras is left out). */
+export function hookCodes(extra?: unknown): string[] {
+  const list = Array.isArray(extra) ? extra.filter((c) => typeof c === 'string' && c.trim()).map(normCode) : []
+  return Array.from(new Set([...HOOK_CODES, ...list]))
+}
+
+/**
+ * THE hook from a utm_content value, for every reader (the Klaviyo import, the University events route): a known hook
+ * code (HOOK_CODES or `extraCodes`), matched as the whole value, trimmed and case ignored, comes back in lower case.
+ * Otherwise the first token (split on anything not a letter or digit) that is H0 to H6 or W1. Else 'organic'.
+ * Reads an ad name (NP_Live_H3_...) or a bare value (h3, W1) alike.
+ */
+export function hookFromUtm(utmContent: string | null | undefined, extraCodes: readonly string[] = []): HookValue | 'organic' {
+  const whole = normCode(utmContent)
+  if (whole && hookCodes(extraCodes).includes(whole)) return whole
   const tokens = String(utmContent ?? '').split(/[^A-Za-z0-9]+/).map((t) => t.toUpperCase())
   const hit = tokens.find((t) => (HOOKS as readonly string[]).includes(t))
   return (hit as Hook | undefined) ?? 'organic'
 }
 
-/** The tags for a hook: hook:<hook>, plus warm:W1 when the hook is W1. */
-export function hookTags(hook: Hook | 'organic'): string[] {
+/** The tags for a hook: hook:<hook>, plus warm:W1 when the hook is W1. A code gives hook:<code>, e.g. hook:sensorium_dec9. */
+export function hookTags(hook: HookValue | 'organic'): string[] {
   return hook === 'organic' ? [TAGS.hookOrganic] : [`hook:${hook}`, ...(hook === 'W1' ? [TAGS.warmW1] : [])]
 }
 
@@ -254,6 +298,21 @@ export function q2Rank(answer: string | null | undefined): number {
   const k = slugPart(String(answer ?? ''))
   const i = QUALIFIER_OPTIONS.q2.findIndex((o) => slugPart(o.label) === k || slugPart(o.slug) === k)
   return i === -1 ? QUALIFIER_OPTIONS.q2.length : i
+}
+
+/** The Q2 answers that make an attendee a qualified lead (Cameron, Dec 4 2026, hub-ingest-chat-inbox 012 item 1). */
+export const QUALIFIED_Q2 = ['ready_now', 'in_the_next_few_months'] as const
+
+/**
+ * Pure, no I/O (Hub Analytics imports it for the scorecard): a qualified lead attended AND answered Q2 ready now or in
+ * the next few months. Q2 as a label or a slug, read through the same normaliser as q2Rank. Just exploring, an empty
+ * and an unknown Q2 are not qualified; a person who did not attend never is. `attended` means the contact has the
+ * attended ad_events row for this campaign's meeting (the row the attendance import writes), and nothing else.
+ */
+export function isQualifiedLead(attended: boolean, q2: string | null | undefined): boolean {
+  if (attended !== true) return false
+  const o = QUALIFIER_OPTIONS.q2[q2Rank(q2)]
+  return !!o && (QUALIFIED_Q2 as readonly string[]).includes(o.slug)
 }
 
 /** The Hub's slug rule (slugPart in src/lib/marketing/ui-logic.ts, public.hub_slug in SQL), repeated so this file imports nothing. */
@@ -489,7 +548,7 @@ export function attendance(rows: ParticipantRow[], drawingTime: string, reportTa
 
 /**
  * giveaway_eligible: attended (10 minutes or more in total) AND stayed_to_end (present at or after drawing_time).
- * BUILT TO THE RECOMMENDATION, PENDING CAMERON (the coordinator sent it to him as a question).
+ * RULED by Cameron, Dec 4 2026 (hub-ingest-chat-inbox 012 item 2). A list only: the Hub never draws the winner.
  */
 export function giveawayEligible(a: { attended: boolean; stayed_to_end: boolean }): boolean {
   return a.attended && a.stayed_to_end
@@ -516,7 +575,7 @@ export interface KlaviyoProfileRow {
   /** ready_now, in_the_next_few_months or just_exploring. */
   cyy_q2_slug?: string | null
   cyy_mobile_phone?: string | null
-  /** The reminders box (exported as True or False): true records an SMS grant of SMS_CONSENT_KIND; false or absent records nothing. */
+  /** The reminders box (exported as True or False): true records an SMS grant of its page version's sms_kind; false or absent records nothing. */
   cyy_sms_reminders_opt_in?: boolean | null
   cyy_utm_source?: string | null
   cyy_utm_medium?: string | null
@@ -533,6 +592,12 @@ export interface KlaviyoProfileRow {
   profile_id?: string | null
   /** When the export has no subscription column this is null, and a row on this list is treated as subscribed. */
   email_state?: KlaviyoEmailState | null
+  /** The page's consent version, sent on sign-ups from Dec 4 2026 (2026-12-04): names the page version (pickPageVersion). */
+  cyy_consent_version?: string | null
+  /** The email notice the page showed, sent with cyy_consent_version: preferred over the version's email_text. */
+  cyy_email_notice?: string | null
+  /** The SMS box text the page showed, sent with cyy_consent_version: preferred over the version's sms_text. */
+  cyy_sms_text?: string | null
 }
 
 /**
@@ -568,9 +633,111 @@ export const KLAVIYO_CUSTOM_SOURCE = 'Choose Your Year landing page'
 /** consent_events.source for a grant made on the page (the form:<slug> pattern; record_consent takes any source with text shown). */
 export const CYY_CONSENT_SOURCE = 'page:chooseyouryear.neuroprogeny.com'
 
-/** The kind each box grants. BOTH PENDING CAMERON: a ruling flips one here and nowhere else. */
-export const EMAIL_CONSENT_KIND: 'marketing' | 'service' = 'marketing'
-export const SMS_CONSENT_KIND: 'marketing' | 'service' = 'service'
+/**
+ * Email is marketing in every page version. RULED by Cameron, Dec 4 2026 (coordinator-inbox 033 item 1): "Email is
+ * opt-out for this US list ... record every sign-up as consent_events email / marketing / granted, basis
+ * express_consent". The SMS kind comes from the sign-up's page version (PageVersion.sms_kind), not from a constant.
+ */
+export const EMAIL_CONSENT_KIND = 'marketing' as const
+export type ConsentKind = 'marketing' | 'service'
+/** The ruling every consent event of this import cites in its evidence. */
+export const CONSENT_RULING_REF = 'coordinator-inbox 033, Dec 4 2026'
+
+// ─── Page versions: the consent wording a sign-up saw, by the time it signed up ──────────────────────────────────
+
+export interface PageVersion {
+  /** ISO 8601 with offset: from this instant on, the page said what is below. */
+  effective_at: string
+  /** What the page said about email: the email box's text, or the notice under the form when there is no box. */
+  email_text: string
+  /** 'checkbox' (a box to tick) or 'notice' (a sentence, no box). Optional in hub_cyy; default 'checkbox'. */
+  email_shown_as?: 'checkbox' | 'notice'
+  /** The SMS box's text. */
+  sms_text: string
+  /** What a ticked SMS box grants. */
+  sms_kind: ConsentKind
+  /** Klaviyo's cyy_consent_version for sign-ups under this version, when the page sends one. Optional; default null. */
+  consent_version?: string | null
+}
+
+/**
+ * THE built-in page versions, oldest first (the default of hub_cyy.page_versions). Version 1 is the page as read by the
+ * Ads chat on Dec 3 2026 at 2:20 PM ET (CYY_PAGE_READ_AT), in force from the beginning. Version 2 is the page from
+ * 2026-12-04T13:58:00Z (8:58 AM ET), reported by the Ads chat through the coordinator on Dec 4 2026: no email box, an
+ * email notice, and the widened SMS box (coordinator-inbox 033 item 2: ticks after the change are marketing).
+ */
+export const CYY_PAGE_VERSIONS: readonly PageVersion[] = [
+  {
+    effective_at: '1970-01-01T00:00:00Z',
+    email_text: CYY_EMAIL_CONSENT_TEXT,
+    email_shown_as: 'checkbox',
+    sms_text: CYY_SMS_CONSENT_TEXT,
+    sms_kind: 'service',
+    consent_version: null,
+  },
+  {
+    effective_at: '2026-12-04T13:58:00Z',
+    email_text: "By registering, you'll receive emails from Neuro Progeny about this session, future webinars and occasional updates. You can unsubscribe at any time.",
+    email_shown_as: 'notice',
+    sms_text: 'Text me reminders about this and future webinars. Message and data rates may apply. Reply STOP to opt out.',
+    sms_kind: 'marketing',
+    consent_version: '2026-12-04',
+  },
+]
+
+/**
+ * Pure: hub_cyy.page_versions read strictly. Absent (undefined or null) is the built-in CYY_PAGE_VERSIONS. Present, it
+ * must be a non-empty array, oldest first with strictly increasing effective_at, each entry with a readable
+ * effective_at, a non-empty email_text and sms_text, sms_kind service or marketing, an email_shown_as of checkbox or
+ * notice when given, and a consent_version that is a non-empty string, unique, when given. Anything else is a problem
+ * stated in words, and the Klaviyo import refuses to write. It never falls back silently.
+ */
+export function readPageVersions(v: unknown): { versions: PageVersion[]; problem: string | null } {
+  if (v === undefined || v === null) return { versions: CYY_PAGE_VERSIONS.slice(), problem: null }
+  const no = (problem: string) => ({ versions: [] as PageVersion[], problem })
+  if (!Array.isArray(v) || !v.length) return no('hub_cyy.page_versions must be a non-empty array of page versions, oldest first.')
+  const out: PageVersion[] = [], seen = new Set<string>()
+  for (let i = 0; i < v.length; i++) {
+    const x = v[i], at = `hub_cyy.page_versions[${i}]`
+    if (!x || typeof x !== 'object' || Array.isArray(x)) return no(`${at} must be an object.`)
+    const t = Date.parse(String(x.effective_at ?? ''))
+    if (typeof x.effective_at !== 'string' || !Number.isFinite(t)) return no(`${at}.effective_at is missing or not a readable time.`)
+    if (typeof x.email_text !== 'string' || !x.email_text.trim()) return no(`${at}.email_text is missing or empty.`)
+    if (typeof x.sms_text !== 'string' || !x.sms_text.trim()) return no(`${at}.sms_text is missing or empty.`)
+    if (x.sms_kind !== 'service' && x.sms_kind !== 'marketing') return no(`${at}.sms_kind must be service or marketing.`)
+    if (x.email_shown_as !== undefined && x.email_shown_as !== 'checkbox' && x.email_shown_as !== 'notice') return no(`${at}.email_shown_as must be checkbox or notice.`)
+    const cv = x.consent_version
+    if (cv !== undefined && cv !== null && (typeof cv !== 'string' || !cv.trim())) return no(`${at}.consent_version must be a non-empty string or null.`)
+    if (typeof cv === 'string' && seen.has(cv.trim())) return no(`${at}.consent_version ${cv.trim()} is used twice.`)
+    if (typeof cv === 'string') seen.add(cv.trim())
+    if (i > 0 && t <= Date.parse(out[i - 1].effective_at)) return no(`hub_cyy.page_versions is out of order: entry ${i} is not later than entry ${i - 1}.`)
+    out.push({ effective_at: x.effective_at, email_text: x.email_text, email_shown_as: x.email_shown_as ?? 'checkbox', sms_text: x.sms_text,
+      sms_kind: x.sms_kind, consent_version: typeof cv === 'string' ? cv.trim() : null })
+  }
+  return { versions: out, problem: null }
+}
+
+export type VersionBy = 'consent_version' | 'registered_at' | 'no_time'
+
+/**
+ * Pure: the page version a sign-up saw. Klaviyo's cyy_consent_version, when present, names it (matched to
+ * consent_version); a value that matches no version is unknown (null: nothing is recorded for the row). Without one, the
+ * latest version whose effective_at is at or before cyy_registered_at. No readable cyy_registered_at, or a time before
+ * every version: the first (built-in) version.
+ */
+export function pickPageVersion(versions: readonly PageVersion[], registeredAt: string | null | undefined,
+  consentVersion?: string | null): { version: PageVersion; by: VersionBy } | null {
+  const cv = String(consentVersion ?? '').trim()
+  if (cv) {
+    const hit = versions.find((x) => x.consent_version === cv)
+    return hit ? { version: hit, by: 'consent_version' } : null
+  }
+  const t = Date.parse(String(registeredAt ?? ''))
+  if (!Number.isFinite(t)) return { version: versions[0], by: 'no_time' }
+  let pick = versions[0]
+  for (const x of versions) if (Date.parse(x.effective_at) <= t) pick = x
+  return { version: pick, by: 'registered_at' }
+}
 
 /** ad_events.external_id for a Klaviyo lead: klaviyo:<profile id>, or klaviyo:<lowercased email> without one. */
 export function klaviyoExternalId(row: Pick<KlaviyoProfileRow, 'profile_id' | 'email'>): string {
