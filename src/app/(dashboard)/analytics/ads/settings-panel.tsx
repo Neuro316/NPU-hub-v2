@@ -3,8 +3,9 @@
 // The hub_ads settings panel on the Ads page, collapsed by default. Saves the whole hub_ads object, merged over the
 // current value so unknown keys survive, through the existing PUT /api/settings (org admins; credentials refused).
 // No secret field exists here and none is ever added: the token and the ad account id are environment variables.
+// The Conversions API switch is off by default; turning it on needs Cameron's go (it sends a hashed email and phone).
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, Save, Loader2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, Save, Loader2, Send } from 'lucide-react'
 import { includeCampaign, perPerson, HUB_ADS_VALID, type HubAds } from '@/lib/ads/roi'
 
 export interface CampaignSpend { campaign_name: string | null; spend: number; kept: boolean }
@@ -17,12 +18,14 @@ const INPUT = 'w-full px-2 py-1 text-xs border border-gray-200 rounded-lg'
 interface Form {
   dataset_id: string; attribution_window_days: string; phase1_cost: string; phase2_cohort_cost: string; phase3_cohort_cost: string
   cohort_size: string; phase1_price: string; series_price: string; complaint_pct: string; include: string
+  capi_enabled: boolean; capi_test_event_code: string
 }
 const toForm = (s: HubAds): Form => ({
   dataset_id: s.dataset_id, attribution_window_days: String(s.attribution_window_days),
   phase1_cost: String(s.phase1_cost), phase2_cohort_cost: String(s.phase2_cohort_cost), phase3_cohort_cost: String(s.phase3_cohort_cost),
   cohort_size: String(s.cohort_size), phase1_price: String(s.program_prices.phase1), series_price: String(s.program_prices.series),
   complaint_pct: String(Math.round(s.complaint_alert_rate * 100 * 10000) / 10000), include: s.campaign_name_include.join('\n'),
+  capi_enabled: s.capi_enabled === true, capi_test_event_code: s.capi_test_event_code ?? '',
 })
 const n = (v: string) => (v.trim() === '' ? NaN : Number(v))
 const usd = (v: number | null) => (v == null || !Number.isFinite(v) ? '-' : `$${v.toLocaleString('en-US', { maximumFractionDigits: 2 })}`)
@@ -32,9 +35,11 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
   const [f, setF] = useState<Form>(() => toForm(settings))
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [testing, setTesting] = useState(false)
+  const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null)
   useEffect(() => { setF(toForm(settings)) }, [settings])
 
-  const set = (k: keyof Form) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
+  const set = (k: Exclude<keyof Form, 'capi_enabled'>) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value })
   const include = f.include.split('\n').map((x) => x.trim()).filter(Boolean)
   const size = n(f.cohort_size)
 
@@ -62,6 +67,8 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
       program_prices: { ...settings.program_prices, phase1: n(f.phase1_price), series: n(f.series_price) },
       complaint_alert_rate: n(f.complaint_pct) / 100,
       campaign_name_include: include,
+      capi_enabled: f.capi_enabled === true,
+      capi_test_event_code: f.capi_test_event_code.trim(),
     }
     try {
       const r = await fetch('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ org_id: orgId, setting_key: 'hub_ads', setting_value: value }) })
@@ -75,7 +82,26 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
     }
   }
 
-  const field = (label: string, k: keyof Form, type = 'number') => (
+  // the run uses the SAVED settings, so a test needs the code saved first
+  const savedCode = (settings.capi_test_event_code ?? '').trim()
+  const canTest = !!f.capi_test_event_code.trim() && f.capi_test_event_code.trim() === savedCode
+  async function sendTest() {
+    setTesting(true); setTestMsg(null)
+    try {
+      const r = await fetch('/api/analytics/ads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'capi' }) })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) setTestMsg({ ok: false, text: d.error || `The test was refused (${r.status}).` })
+      else if (d.skipped) setTestMsg({ ok: false, text: `Nothing sent: ${d.skipped}.` })
+      else if (d.meta_error) setTestMsg({ ok: false, text: `Meta refused it (code ${d.meta_error.code ?? d.meta_error.http ?? 'unknown'}): ${d.meta_error.message}` })
+      else setTestMsg({ ok: true, text: `Sent ${d.sent ?? 0} of ${d.queued ?? 0} queued events to Test Events. No row was marked.` })
+    } catch {
+      setTestMsg({ ok: false, text: 'The test failed. Try again.' })
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const field = (label: string, k: Exclude<keyof Form, 'capi_enabled'>, type = 'number') => (
     <label className="block space-y-1"><span className={LABEL}>{label}</span><input type={type} value={f[k]} onChange={set(k)} className={INPUT} /></label>
   )
 
@@ -103,6 +129,21 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
               {field('Series price ($)', 'series_price')}
             </div>
             {field('Complaint alert rate (%)', 'complaint_pct')}
+            <div className="space-y-1 border-t border-gray-100 pt-2">
+              <label className="flex items-center gap-2 text-xs text-np-dark">
+                <input type="checkbox" checked={f.capi_enabled} onChange={(e) => setF({ ...f, capi_enabled: e.target.checked })} />
+                Send booked calls and purchases to Meta
+              </label>
+              <p className="text-[11px] text-gray-500">Sends a hashed email and phone for each booked call and purchase. Needs Cameron&apos;s go.</p>
+              {field('Test event code (Meta Test Events)', 'capi_test_event_code', 'text')}
+              <div className="flex items-center gap-2">
+                <button onClick={sendTest} disabled={!canTest || testing} className="px-3 py-1.5 text-xs rounded-lg border border-gray-200 text-gray-700 inline-flex items-center gap-1 disabled:opacity-50">
+                  {testing ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />} Send test
+                </button>
+                {!canTest && <span className="text-[11px] text-gray-400">Fill in and save a test event code first.</span>}
+                {testMsg && <span className="text-[11px]" style={{ color: testMsg.ok ? GOOD : ERROR }}>{testMsg.text}</span>}
+              </div>
+            </div>
             <div className="flex items-center gap-2">
               <button onClick={save} disabled={saving} className="px-3 py-1.5 text-xs rounded-lg bg-np-blue text-white inline-flex items-center gap-1 disabled:opacity-50">
                 {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />} Save

@@ -9,6 +9,8 @@
 //     tags), their contact_attribution and ad_events rows (hub_255), the webinar's settings key and ad_spend_daily up
 //     to its start date, and their outbound call_logs (speed to first call). Writes nothing. Never calls hub_contact_facts or loadSamePerson (a whole-org contacts read).
 //     A failed read or a missing pipeline or settings key gives that entry state 'unavailable'; the rest still loads.
+//   POST { action: 'capi' }: runs the Conversions API queue now (job ads-capi); sends nothing while hub_ads.capi_enabled
+//     is off, and with a test event code it sends to Meta's Test Events without marking any row.
 //   POST { action: 'import', days?: 1..90 }: runs the spend import now, recorded in job_runs as ads-spend. Without days
 //     it runs the scheduled plan (last 7 days, then the backfill from where it stopped).
 // The Neuro Progeny org is the only one with an ad account (META_AD_ACCOUNT_ID), so every read is for it.
@@ -18,6 +20,7 @@ import { withStaff, forbidden, bad } from '@/lib/api-guard'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
+import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import {
   parseHubAds, spendTables, adTable, includeCampaign, ratio, complaintAlert, webinarSpend, scorecard, speedToFirstCall, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type WebinarSpend, type DatedSpend,
@@ -223,6 +226,16 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
 export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (!ctx.isSuperadmin) return forbidden(ONLY)
   const body = await req.json().catch(() => ({}))
+  if (body?.action === 'capi') {
+    try {
+      const { data, error } = await ctx.db.from('org_settings').select('setting_value').eq('org_id', NP_ORG).eq('setting_key', 'hub_ads').maybeSingle()
+      if (error) throw new Error('settings')
+      const r = await withJobRun(ctx.db, CAPI_JOB, () => sendConversions(ctx.db, parseHubAds((data as any)?.setting_value)))
+      return NextResponse.json({ rows: r.rows, ...r.detail })
+    } catch {
+      return NextResponse.json({ error: 'The Conversions API run failed. The job record has the reason.' }, { status: 500 })
+    }
+  }
   // days 1 to 90 imports exactly that many days; no days runs what the 6 AM cron runs (the last 7 days, then the
   // backfill from where it stopped), so the backfill can be finished from the page over several runs
   const days = body?.days === undefined || body?.days === null ? undefined : Number(body.days)

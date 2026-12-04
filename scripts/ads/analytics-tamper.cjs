@@ -44,6 +44,12 @@
 //                minutes waited so far in the median
 //   M_MARGIN     one Phase 1 buyer plus one series buyer cost 550 plus 550 plus 850 to deliver (cohort costs divided
 //                by cohort size); a buyer with no amount adds no revenue, is costed as Phase 1 and is counted
+//   Conversions API (src/lib/ads/capi.ts, fake fetch, fake table):
+//   C_OFF        with capi_enabled false, or dataset_id empty, no row is read for sending and fetch is never called
+//   C_HASH       email is trimmed and lowercased before SHA-256; phone becomes digits with country code
+//   C_CLEAN      a contact carrying q2 tags, booking answers and a name yields a payload with only the hashed email
+//                and phone (and value and USD for Purchase)
+//   C_MARK       sent_to_meta_at is set only after Meta accepts the batch, and never with a test event code
 //   P_SPEEDWHO   persons tagged do_not_call or existing_client, or with no phone, are left out and counted as such
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
@@ -67,6 +73,10 @@
 //   marks       decision ready needs leads AND spend                   {R_MARKS}
 //   freq        frequency divides by the largest daily reach           {R_FREQ}
 //   csv         cells are written unescaped                            {R_CSV}
+//   capioff     the capi_enabled check is gone                         {C_OFF}
+//   capihash    the email is hashed without trim and lowercase         {C_HASH}
+//   capiclean   the contact's own fields are copied into user_data     {C_CLEAN}
+//   capimark    rows are marked whatever Meta answers, test or not     {C_MARK}
 //   margin      the cohort cost is not divided by cohort size          {M_MARGIN}
 //   speed       the 24 hour boundary drops out                         {P_SPEED}
 //   speedwho    the do_not_call and existing_client exclusion is gone  {P_SPEEDWHO}
@@ -80,7 +90,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts'
+const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-6]$/', 'const H_TOKEN = /^h[0-6]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -103,6 +113,10 @@ const TAMPERS = {
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
   marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
   freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],
+  capioff: [[CAPI, "  if (!ads.capi_enabled) return 'capi_enabled is off'\n", '']],
+  capihash: [[CAPI, "  const e = String(email ?? '').trim().toLowerCase()\n", "  const e = String(email ?? '')\n"]],
+  capiclean: [[CAPI, '  const user_data: Record<string, string[]> = {}\n', '  const user_data: Record<string, any> = { ...(contact as any) }\n']],
+  capimark: [[CAPI, '    if (ok && !test) {\n', '    if (true) {\n']],
   margin: [[ROI, "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) / ads.cohort_size : 0\n", "  const later = program === 'series' ? (ads.phase2_cohort_cost + ads.phase3_cohort_cost) : 0\n"]],
   speed: [[ROI, '  return { minutes, within: first !== null && first - start <= H24_MS, called: first !== null }\n', '  return { minutes, within: first !== null && first - start < H24_MS, called: first !== null }\n']],
   speedwho: [[ROI, '    const excluded = SPEED_EXCLUDE_TAGS.some((t) => tags.has(t)) || noPhone\n', '    const excluded = noPhone\n']],
@@ -114,13 +128,14 @@ const RED_OF = {
   tokenleak: ['A_SECRET'], window: ['S_WINDOW'], once: ['S_ONCE'], rowsource: ['S_ROWSOURCE'], qualified: ['S_QUALIFIED'],
   closerate: ['S_CLOSERATE'], webspend: ['S_WEBSPEND'], hooksum: ['S_HOOKSUM'],
   marks: ['R_MARKS'], freq: ['R_FREQ'], csv: ['R_CSV'], speed: ['P_SPEED'], speedwho: ['P_SPEEDWHO'], margin: ['M_MARGIN'],
+  capioff: ['C_OFF'], capihash: ['C_HASH'], capiclean: ['C_CLEAN'], capimark: ['C_MARK'],
 }
 
 const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, SP]) {
+for (const rel of [ROI, SP, CAPI]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -136,6 +151,7 @@ for (const t of active) if (hits[t] < TAMPERS[t].length) { console.error(`dead a
 const load = H.install(out)
 const roi = load(ROI)
 const spend = load(SP)
+const capi = load(CAPI)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -424,6 +440,83 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['nine hook rows', card.hooks.length, 9],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
+    ])
+  }
+
+  // ── Conversions API ──
+  {
+    const crypto = require('crypto')
+    const hash = (x) => crypto.createHash('sha256').update(x, 'utf8').digest('hex')
+    const { sendConversions, buildEvent, normEmail, normPhone } = capi
+    const ADS = { ...roi.HUB_ADS_DEFAULTS, dataset_id: '123456789', capi_enabled: true }
+    const QNOW = new Date('2026-12-20T15:00:00Z')
+    const queue = [
+      { id: 'E1', contact_id: 'K1', event: 'booked', at: '2026-12-18T15:00:00Z', value: null },
+      { id: 'E2', contact_id: 'K1', event: 'enrolled', at: '2026-12-19T15:00:00Z', value: 3297 },
+    ]
+    const setup = (status, body) => {
+      const posts = [], updates = [], reads = []
+      const db = H.stubDb({}, {
+        table: (name, ops) => {
+          const up = ops.find((o) => o[0] === 'update')
+          if (up) { updates.push({ name, set: up[1][0], ids: (ops.find((o) => o[0] === 'in') || [])[1] }); return { error: null } }
+          reads.push(name)
+          if (name === 'ad_events') return { data: queue, error: null }
+          if (name === 'contacts') return { data: [{ id: 'K1', email: 'pat@example.com', phone: '8284215174' }], error: null }
+          return { data: [], error: null }
+        },
+      })
+      const fetchImpl = async (url, init) => { posts.push({ url, body: JSON.parse(init.body) }); return { status, json: async () => body } }
+      return { db, posts, updates, reads, fetchImpl, sleep: () => Promise.resolve() }
+    }
+
+    const off = setup(200, { events_received: 2 })
+    const r1 = await sendConversions(off.db, { ...ADS, capi_enabled: false }, { now: QNOW, fetchImpl: off.fetchImpl, sleep: off.sleep })
+    const r2 = await sendConversions(off.db, { ...ADS, dataset_id: '  ' }, { now: QNOW, fetchImpl: off.fetchImpl, sleep: off.sleep })
+    run('C_OFF', [
+      ['switch off: skipped', r1.detail.skipped, 'capi_enabled is off'],
+      ['no dataset: skipped', r2.detail.skipped, 'dataset_id is empty'],
+      ['fetch never called', off.posts.length, 0],
+      ['no table read', off.reads.length, 0],
+    ])
+
+    const ev = buildEvent({ id: 'E9', contact_id: 'K', event: 'booked', at: '2026-12-18T15:00:00Z' }, { id: 'K', email: '  Pat.Smith@Example.COM ', phone: '(828) 421-5174' })
+    run('C_HASH', [
+      ['email normalised', normEmail('  Pat.Smith@Example.COM '), 'pat.smith@example.com'],
+      ['email hash', ev.user_data && ev.user_data.em && ev.user_data.em[0], hash('pat.smith@example.com')],
+      ['phone normalised', normPhone('(828) 421-5174'), '18284215174'],
+      ['phone hash', ev.user_data && ev.user_data.ph && ev.user_data.ph[0], hash('18284215174')],
+    ])
+
+    const nosy = { id: 'K', email: 'pat@example.com', phone: '8284215174', first_name: 'Pat', tags: ['q2:ready-now', 'q1:better-sleep-and-energy'],
+      booking_answers: { goal: 'sleep better' }, q2: 'ready_now', qualifiers: { q2: 'Ready now' }, metadata: { note: 'x' } }
+    const buy = buildEvent({ id: 'E7', contact_id: 'K', event: 'enrolled', at: '2026-12-18T15:00:00Z', value: '5747' }, nosy)
+    const sch = buildEvent({ id: 'E8', contact_id: 'K', event: 'booked', at: '2026-12-18T15:00:00Z' }, nosy)
+    const text = JSON.stringify([buy, sch])
+    run('C_CLEAN', [
+      ['purchase keys', Object.keys(buy).sort(), ['action_source', 'custom_data', 'event_id', 'event_name', 'event_time', 'user_data']],
+      ['schedule keys', Object.keys(sch).sort(), ['action_source', 'event_id', 'event_name', 'event_time', 'user_data']],
+      ['user_data keys', Object.keys(buy.user_data).sort(), ['em', 'ph']],
+      ['custom_data', buy.custom_data, { value: 5747, currency: 'USD' }],
+      ['no q tag, answer, name or plain email', /ready|sleep|Pat|pat@|q2|q1|booking|metadata/.test(text), false],
+      ['event names', [buy.event_name, sch.event_name, buy.event_id], ['Purchase', 'Schedule', 'E7']],
+    ])
+
+    const refused = setup(400, { error: { message: 'Invalid parameter', type: 'OAuthException', code: 100 } })
+    const rr = await sendConversions(refused.db, ADS, { now: QNOW, fetchImpl: refused.fetchImpl, sleep: refused.sleep })
+    const tested = setup(200, { events_received: 2 })
+    const rt = await sendConversions(tested.db, { ...ADS, capi_test_event_code: 'TEST123' }, { now: QNOW, fetchImpl: tested.fetchImpl, sleep: tested.sleep })
+    const live = setup(200, { events_received: 2 })
+    await sendConversions(live.db, ADS, { now: QNOW, fetchImpl: live.fetchImpl, sleep: live.sleep })
+    run('C_MARK', [
+      ['refused batch: nothing marked', refused.updates.length, 0],
+      ['refused batch: code recorded', rr.detail.meta_error && rr.detail.meta_error.code, 100],
+      ['test code: sent with the code', tested.posts[0] && tested.posts[0].body.test_event_code, 'TEST123'],
+      ['test code: nothing marked', tested.updates.length, 0],
+      ['test result says test', rt.detail.test, true],
+      ['accepted: both rows marked', live.updates.length === 1 && JSON.stringify(live.updates[0].ids[1]), JSON.stringify(['E1', 'E2'])],
+      ['accepted: only sent_to_meta_at written', live.updates[0] && Object.keys(live.updates[0].set), ['sent_to_meta_at']],
+      ['token not in the URL', live.posts.every((p) => !p.url.includes('TESTTOKEN')), true],
     ])
   }
 

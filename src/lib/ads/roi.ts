@@ -58,6 +58,10 @@ export interface HubAds {
   program_prices: { phase1: number; series: number; [k: string]: unknown }
   complaint_alert_rate: number
   campaign_name_include: string[]
+  /** Conversions API switch (src/lib/ads/capi.ts). Off by default; turning it on needs Cameron's go. */
+  capi_enabled: boolean
+  /** When not empty, sends go to Meta's Test Events and never consume the queue. */
+  capi_test_event_code: string
   [k: string]: unknown
 }
 
@@ -72,6 +76,8 @@ export const HUB_ADS_DEFAULTS: HubAds = {
   program_prices: { phase1: 3297, series: 5747 },
   complaint_alert_rate: 0.001,
   campaign_name_include: [],
+  capi_enabled: false,
+  capi_test_event_code: '',
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -109,6 +115,9 @@ export function parseHubAds(value: unknown): HubAds {
     campaign_name_include: Array.isArray(v.campaign_name_include)
       ? v.campaign_name_include.filter((x): x is string => typeof x === 'string')
       : [...d.campaign_name_include],
+    // only a real true turns the Conversions API on
+    capi_enabled: v.capi_enabled === true,
+    capi_test_event_code: typeof v.capi_test_event_code === 'string' ? v.capi_test_event_code.trim() : d.capi_test_event_code,
   }
 }
 
