@@ -22,8 +22,12 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { toE164 } from '@/lib/phone'
 import {
   BOOKING_EVENT_KINDS, BOOKING_EVENT_SOURCE, BOOKING_KIND_STAGE, UNIVERSITY_CONTACT_SOURCE, SETTINGS_KEY, TAGS, UTM_KEYS,
-  hookFromUtm, hookTags, type UniversityBookingEvent, type PipelineStageName,
+  BOOKING_ID_PREFIX, BOOKING_SYNC_SOURCE, PLATFORM_SYNC_SOURCE, DISCOVERY_APPOINTMENT_TYPES, HELD_STATUSES, CONFIRMED_STATUSES,
+  CANCELLED_STATUSES, NO_SHOW_STATUSES, NOT_A_BOOKING_STATUSES, DEFAULT_CALL_MINUTES, ATTRIBUTION,
+  hookFromUtm, hookTags, storedExternalId, bookingExternalId, paymentExternalId, isPhase1Product, paidNetCents,
+  type UniversityBookingEvent, type PipelineStageName, type HubCyySettings,
 } from '@/lib/ads/contract'
+import { personKeys } from '@/lib/contacts/same-person'
 import { cyyPipeline, forwardMove, moveForward } from '@/lib/pipelines/live-show'
 import { loadPipelines } from '@/lib/pipelines/positions'
 import { buildIndex, matchRow, liveContacts, createContact, addMissingTags, listeningRoutes, type ContactSnap } from '@/lib/ads/klaviyo-import'
@@ -78,7 +82,9 @@ export function validateBookingEvent(body: unknown): { ok: true; event: Universi
       kind: b.kind as UniversityBookingEvent['kind'], cid: s(b.cid), email: String(b.email).trim(), phone: s(b.phone),
       utm_source: s(b.utm_source), utm_medium: s(b.utm_medium), utm_campaign: s(b.utm_campaign), utm_content: s(b.utm_content), utm_term: s(b.utm_term),
       booking_answers: (b.booking_answers as Record<string, unknown> | null | undefined) ?? null,
-      scheduled_for: s(b.scheduled_for), external_id: String(b.external_id), value: typeof b.value === 'number' ? b.value : null,
+      // stored in the one id scheme: booking:<id> for a booking kind, payment:<id> for enrolled
+      scheduled_for: s(b.scheduled_for), external_id: storedExternalId(b.kind as UniversityBookingEvent['kind'], String(b.external_id)),
+      value: typeof b.value === 'number' ? b.value : null,
     },
   }
 }
@@ -95,7 +101,7 @@ export interface ResolveFacts {
   /** hub_booking_syncs.contact_id for this booking id (the booking sync already linked one), or null */
   bookingSync: string | null
 }
-export type ResolvedBy = 'prior_event' | 'cid' | 'email_or_phone' | 'booking_sync' | 'new'
+export type ResolvedBy = 'prior_event' | 'cid' | 'email_or_phone' | 'booking_sync' | 'new' | 'derived'
 
 /**
  * Pure: the earlier event's contact (so one booking never lands on two people), else cid, else email then phone, else
@@ -122,6 +128,8 @@ export interface BookingFacts {
   booked: { id: string; metadata: Record<string, unknown> } | null
   /** whether this booking's held and enrolled rows exist on this contact */
   has: { held: boolean; enrolled: boolean }
+  /** this booking's held row, when it exists (to clear or remove an inferred one) */
+  heldRow?: { id: string; metadata: Record<string, unknown> } | null
   /** active campaign route keys of the org */
   routeKeys: string[]
   /** stage id by name */
@@ -142,6 +150,10 @@ export interface BookingPlan {
   move: PipelineStageName | null
   /** the route key that kept the card where it is, or null */
   moveSkipped: string | null
+  /** other existing rows' whole new metadata (a held row losing its inferred mark) */
+  rowPatches?: Array<{ id: string; metadata: Record<string, unknown> }>
+  /** inferred held rows to delete (a no-show mark arrived); a held row that is not inferred is never listed */
+  deleteInferredHeld?: string[]
   /** nothing to write: a repeat */
   duplicate: boolean
 }
@@ -170,13 +182,14 @@ export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: B
   const inserts: Array<Record<string, unknown>> = []
   let bookedPatch: BookingPlan['bookedPatch'] = null
 
-  if (!f.booked) {
-    // the booked row: the real one, or (held, no_show, rescheduled or enrolled arriving first) one inferred from what is known
+  if (!f.booked && ev.kind !== 'enrolled') {
+    // the booked row: the real one, or (held, no_show or rescheduled arriving first) one inferred from what is known.
+    // enrolled carries a payment id, not a booking id, so it never infers a booked row.
     const meta: Record<string, unknown> = { scheduled_for: ev.scheduled_for ?? null }
     if (ev.kind !== 'booked') { meta.inferred = true; meta.inferred_from = ev.kind }
     if (ev.kind === 'no_show') meta.no_show = true
     inserts.push(row('booked', meta))
-  } else {
+  } else if (f.booked) {
     const m = { ...f.booked.metadata }
     let changed = false
     if (ev.kind === 'rescheduled') {
@@ -191,23 +204,44 @@ export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: B
     if (changed) bookedPatch = { id: f.booked.id, metadata: m }
   }
   if (ev.kind === 'held' && !f.has.held) inserts.push(row('held', {}))
+  // a real held for an inferred held row clears the mark; a no-show for one removes it (inbox 008 section 4)
+  const rowPatches: Array<{ id: string; metadata: Record<string, unknown> }> = []
+  const deleteInferredHeld: string[] = []
+  if (f.heldRow && f.heldRow.metadata.inferred === true) {
+    if (ev.kind === 'held') rowPatches.push({ id: f.heldRow.id, metadata: clearInferred(f.heldRow.metadata) })
+    if (ev.kind === 'no_show') deleteInferredHeld.push(f.heldRow.id)
+  }
   if (ev.kind === 'enrolled' && !f.has.enrolled) inserts.push(row('enrolled', {}, ev.value ?? null))
 
   // the card: forward only (a Not Now card reopens for these three), and never while a route listens on the target
-  let move: PipelineStageName | null = null, moveSkipped: string | null = null
   const target = BOOKING_KIND_STAGE[ev.kind]
-  if (target && forwardMove(f.card, target)) {
-    const stageId = f.stageIds[target]
-    const hit = stageId ? listeningRoutes(f.routeKeys, [], [stageId])[0] ?? null : null
-    if (hit) {
-      moveSkipped = hit
-      const own = inserts.find((r) => r.event === BOOKING_KIND_STAGE_EVENT[ev.kind])
-      if (own) own.metadata = { ...(own.metadata as Record<string, unknown>), stage_move_skipped: hit }
-    } else move = target
+  const { move, moveSkipped } = target ? cardMove(f.card, target, f.routeKeys, f.stageIds) : { move: null, moveSkipped: null }
+  if (moveSkipped) {
+    const own = inserts.find((r) => r.event === BOOKING_KIND_STAGE_EVENT[ev.kind])
+    if (own) own.metadata = { ...(own.metadata as Record<string, unknown>), stage_move_skipped: moveSkipped }
   }
 
   const duplicate = !create && !attribution && !fillAnswers && !tagsToAdd.length && !inserts.length && !bookedPatch && !move
-  return { create, attribution, fillAnswers, tagsToAdd, inserts, bookedPatch, move, moveSkipped, duplicate }
+    && !rowPatches.length && !deleteInferredHeld.length
+  return { create, attribution, fillAnswers, tagsToAdd, inserts, bookedPatch, move, moveSkipped, duplicate, rowPatches, deleteInferredHeld }
+}
+
+/** A held row's metadata without the inferred mark. */
+export function clearInferred(m: Record<string, unknown>): Record<string, unknown> {
+  const { inferred: _i, basis: _b, ...rest } = m
+  return { ...rest, confirmed_by: 'status' }
+}
+
+/**
+ * Pure, THE card rule for every University and derived event: forward only (forwardMove; a Not Now card reopens for
+ * Discovery Booked, Discovery Held and Enrolled), and held back while an active route listens on the target stage.
+ */
+export function cardMove(card: string | null, target: PipelineStageName, routeKeys: string[], stageIds: Partial<Record<PipelineStageName, string>>):
+  { move: PipelineStageName | null; moveSkipped: string | null } {
+  if (!forwardMove(card, target)) return { move: null, moveSkipped: null }
+  const stageId = stageIds[target]
+  const hit = stageId ? listeningRoutes(routeKeys, [], [stageId])[0] ?? null : null
+  return hit ? { move: null, moveSkipped: hit } : { move: target, moveSkipped: null }
 }
 
 /** The event row that carries stage_move_skipped for each kind that moves the card. */
@@ -222,7 +256,7 @@ export type BookingProblem = 'settings_missing' | 'settings_ambiguous' | 'pipeli
 export interface BookingResult {
   outcome: 'written' | 'duplicate'
   contact: ResolvedBy
-  wrote: { contact: number; attribution: number; answers: number; tags: number; events: number; patched: number; card: number }
+  wrote: { contact: number; attribution: number; answers: number; tags: number; events: number; patched: number; deleted: number; card: number }
   stage_move_skipped: string | null
   errors: Array<{ step: string; code: string }>
 }
@@ -262,15 +296,16 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
 
   // every earlier row of this booking (any contact): the contact it went to, and which rows exist
   const { data: prior, error: pErr } = await db.from('ad_events').select('id, contact_id, event, metadata')
-    .eq('org_id', orgId).eq('source', BOOKING_EVENT_SOURCE).eq('external_id', ev.external_id)
+    .eq('org_id', orgId).eq('external_id', ev.external_id).in('event', ['booked', 'held', 'enrolled'])
   if (pErr) throw fail('ad_events', pErr)
   const priorRows = (prior ?? []) as Array<{ id: string; contact_id: string; event: string; metadata: Record<string, unknown> }>
 
   const contacts = await liveContacts(db, orgId)
   const m = matchRow(buildIndex(contacts), ev.email, ev.phone ?? null)
   let bookingSync: string | null = null
-  if (UUID.test(ev.external_id)) {
-    const { data, error } = await db.from('hub_booking_syncs').select('contact_id').eq('booking_id', ev.external_id).maybeSingle()
+  const bare = ev.external_id.startsWith(BOOKING_ID_PREFIX) ? ev.external_id.slice(BOOKING_ID_PREFIX.length) : ''
+  if (UUID.test(bare)) {
+    const { data, error } = await db.from('hub_booking_syncs').select('contact_id').eq('booking_id', bare).maybeSingle()
     if (error) throw fail('hub_booking_syncs', error)
     bookingSync = await liveContactId(db, orgId, ((data as any)?.contact_id as string | undefined) ?? null)
   }
@@ -312,6 +347,7 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
     contact, attribution, card,
     booked: bookedRow ? { id: bookedRow.id, metadata: bookedRow.metadata ?? {} } : null,
     has: { held: mine.some((r) => r.event === 'held'), enrolled: mine.some((r) => r.event === 'enrolled') },
+    heldRow: (() => { const h = mine.find((r) => r.event === 'held'); return h ? { id: h.id, metadata: h.metadata ?? {} } : null })(),
     routeKeys: ((routes ?? []) as any[]).map((r) => String(r.source_key)),
     stageIds: Object.fromEntries(Array.from(cyy.stages.entries()).map(([n, s]) => [n, s.id])),
   }, now.toISOString())
@@ -321,9 +357,9 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
 
 /** Writes one plan. A step that fails records its code; the rest still runs. */
 export async function writeBookingPlan(db: SupabaseClient, orgId: string, plan: BookingPlan, contactId: string | null, by: ResolvedBy,
-  pipelines?: Parameters<typeof cyyPipeline>[0]): Promise<BookingResult> {
+  pipelines?: Parameters<typeof cyyPipeline>[0], moveSource = 'university_event'): Promise<BookingResult> {
   const res: BookingResult = { outcome: plan.duplicate ? 'duplicate' : 'written', contact: by,
-    wrote: { contact: 0, attribution: 0, answers: 0, tags: 0, events: 0, patched: 0, card: 0 }, stage_move_skipped: plan.moveSkipped, errors: [] }
+    wrote: { contact: 0, attribution: 0, answers: 0, tags: 0, events: 0, patched: 0, deleted: 0, card: 0 }, stage_move_skipped: plan.moveSkipped, errors: [] }
   if (plan.duplicate) return res
   const err = (step: string, e: { code?: string } | null) => res.errors.push({ step, code: e?.code ?? 'unknown' })
   let id = contactId
@@ -353,11 +389,372 @@ export async function writeBookingPlan(db: SupabaseClient, orgId: string, plan: 
     const { error } = await db.from('ad_events').update({ metadata: plan.bookedPatch.metadata }).eq('id', plan.bookedPatch.id)
     if (error) err('booked_metadata', error); else res.wrote.patched++
   }
+  for (const p of plan.rowPatches ?? []) {
+    const { error } = await db.from('ad_events').update({ metadata: p.metadata }).eq('id', p.id)
+    if (error) err('row_metadata', error); else res.wrote.patched++
+  }
+  for (const rowId of plan.deleteInferredHeld ?? []) {
+    // the one delete: an inferred held row, re-checked in the statement itself
+    const { error } = await db.from('ad_events').delete().eq('id', rowId).eq('event', 'held').eq('metadata->>inferred', 'true')
+    if (error) err('held_delete', error); else res.wrote.deleted++
+  }
   if (plan.move) {
     try {
-      const r = await moveForward(db, orgId, id, plan.move, 'university_event', pipelines)
+      const r = await moveForward(db, orgId, id, plan.move, moveSource, pipelines)
       if (r.done !== 'unchanged') res.wrote.card++
     } catch (e) { err('pipeline', { code: (e as Error).message.replace(/^(place|positions read): /, '') }) }
   }
   return res
+}
+
+// ═══ DERIVED FROM THE HUB'S OWN DATA (inbox 007 and 008) ═════════════════════════════════════════════════════════
+//
+// booked and held from hub_booking_syncs (the University bookings the booking sync keeps, every 5 minutes), enrolled from
+// the platform's payments. Same plan shape, same writer (writeBookingPlan), same card rule (cardMove) as the events route.
+// Only for a contact that has a contact_attribution row; a booking or purchase under any email or phone of the same
+// person (the same-person rule), or the profile on mastermind_user_id, counts for that one contact. An event counts when
+// its own time is on or after first_touch_at and at most ATTRIBUTION.windowDays after it.
+// WRITES: ad_events (insert; metadata that only moves forward; the one delete of an inferred held row when a no-show mark
+// arrives), contacts.tags for no_show only, the card through hub_pipeline_place. Never a contact, an attribution row,
+// consent, a task, a send or an enrollment. A contact with no Choose Your Year card gets no card from here.
+
+export const DERIVE_WRITE_TABLES = ['ad_events', 'contacts'] as const
+export const DERIVE_WRITE_RPCS = ['hub_pipeline_place'] as const
+
+const norm = (x: unknown) => String(x ?? '').trim().toLowerCase()
+const DAY_MS = 86_400_000
+
+export interface DeriveSettings { discoveryTypes: string[]; heldStatuses: string[]; now: number }
+
+/** Pure: the defaults, or hub_cyy's discovery_appointment_types and held_statuses when set. */
+export function deriveSettings(s: Partial<HubCyySettings> | null | undefined, now: Date): DeriveSettings {
+  const types = Array.isArray(s?.discovery_appointment_types) && s!.discovery_appointment_types!.length ? s!.discovery_appointment_types! : DISCOVERY_APPOINTMENT_TYPES
+  const held = Array.isArray(s?.held_statuses) ? s!.held_statuses! : HELD_STATUSES
+  return { discoveryTypes: types.map(String), heldStatuses: held.map(String), now: now.getTime() }
+}
+
+/** Pure: a discovery call type, trimmed and case ignored. */
+export function isDiscoveryType(type: string | null | undefined, list: readonly string[]): boolean {
+  return list.some((t) => norm(t) === norm(type))
+}
+
+/** Pure: on or after first touch and within the attribution window. */
+export function inWindow(atIso: string | null | undefined, firstTouchIso: string): boolean {
+  const at = Date.parse(String(atIso ?? '')), ft = Date.parse(firstTouchIso)
+  if (!Number.isFinite(at) || !Number.isFinite(ft)) return false
+  return at >= ft && at <= ft + ATTRIBUTION.windowDays * DAY_MS
+}
+
+export interface SyncBooking { booking_id: string; contact_id: string | null; appointment_type: string | null; status: string; starts_at: string; ends_at: string | null; made_at: string }
+
+export type BookingClass =
+  | { counts: false; reason: 'not_discovery' | 'not_a_booking' | 'unknown_status' }
+  | { counts: true; cancelled: boolean; noShow: boolean; held: 'real' | 'inferred' | null }
+
+/** Pure: when a confirmed booking counts as held by time: its end, or its start plus DEFAULT_CALL_MINUTES. */
+export function heldAfter(b: Pick<SyncBooking, 'starts_at' | 'ends_at'>): number {
+  const end = b.ends_at ? Date.parse(b.ends_at) : NaN
+  return Number.isFinite(end) ? end : Date.parse(b.starts_at) + DEFAULT_CALL_MINUTES * 60_000
+}
+
+/**
+ * Pure: what a hub_booking_syncs row is. Held comes from a held status (held_statuses, empty by default) or, for a
+ * confirmed booking, from time (inferred); never for a cancelled booking and never with a no-show mark.
+ */
+export function classifyBooking(b: Pick<SyncBooking, 'appointment_type' | 'status' | 'starts_at' | 'ends_at'>, noShowMark: boolean, st: DeriveSettings): BookingClass {
+  if (!isDiscoveryType(b.appointment_type, st.discoveryTypes)) return { counts: false, reason: 'not_discovery' }
+  const status = norm(b.status)
+  if (NOT_A_BOOKING_STATUSES.includes(status)) return { counts: false, reason: 'not_a_booking' }
+  const real = st.heldStatuses.map(norm).includes(status)
+  const noShow = noShowMark || NO_SHOW_STATUSES.includes(status)
+  const cancelled = CANCELLED_STATUSES.includes(status)
+  const confirmed = CONFIRMED_STATUSES.includes(status)
+  if (!real && !noShow && !cancelled && !confirmed) return { counts: false, reason: 'unknown_status' }
+  let held: 'real' | 'inferred' | null = null
+  if (!cancelled && !noShow) {
+    if (real) held = 'real'
+    else if (confirmed && st.now >= heldAfter(b)) held = 'inferred'
+  }
+  return { counts: true, cancelled, noShow, held }
+}
+
+export interface AttributedContact {
+  id: string; firstTouchAt: string; tags: string[] | null; card: string | null; created_at: string
+  email: string | null; phone: string | null; custom_fields?: unknown; mastermind_user_id?: string | null
+}
+export interface Who { id?: string | null; merged_into_id?: string | null; email?: string | null; phone?: string | null; custom_fields?: unknown; user_id?: string | null }
+
+/** Pure: every key of every attributed contact (its id, its profile id, its emails and phone) to the OLDEST holder. */
+export function familyIndex(people: AttributedContact[]): Map<string, AttributedContact> {
+  const ix = new Map<string, AttributedContact>()
+  const sorted = people.slice().sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1))
+  for (const c of sorted) {
+    const keys = [`c:${c.id}`, ...(c.mastermind_user_id ? [`u:${c.mastermind_user_id}`] : []), ...personKeys(c as any)]
+    for (const k of keys) if (!ix.has(k)) ix.set(k, c)
+  }
+  return ix
+}
+
+/** Pure: the attributed contact this booking's contact or this buyer belongs to, by id, merge, profile, email or phone. */
+export function familyOf(ix: Map<string, AttributedContact>, w: Who): AttributedContact | null {
+  const keys = [w.id ? `c:${w.id}` : '', w.merged_into_id ? `c:${w.merged_into_id}` : '', w.user_id ? `u:${w.user_id}` : '', ...personKeys(w as any)]
+  for (const k of keys) if (k && ix.has(k)) return ix.get(k)!
+  return null
+}
+
+export interface ExistingRow { id: string; event: string; external_id: string | null; metadata: Record<string, unknown> }
+export interface DerivedPlan extends BookingPlan {
+  contactId: string
+  ref: string
+  heldKind: 'real' | 'inferred' | null
+  noShowMark: boolean
+  /** a no-show removed an inferred held row while the card already sits at Discovery Held (it stays: forward only) */
+  heldCardStays: boolean
+  noCard: boolean
+}
+interface Ctx { orgId: string; routeKeys: string[]; stageIds: Partial<Record<PipelineStageName, string>> }
+
+function finish(p: Omit<DerivedPlan, 'duplicate'>): DerivedPlan {
+  const duplicate = !p.inserts.length && !p.bookedPatch && !p.tagsToAdd.length && !p.move && !(p.rowPatches ?? []).length && !(p.deleteInferredHeld ?? []).length
+  return { ...p, duplicate }
+}
+
+/** Pure: what one counted discovery booking writes for its attributed contact, given the rows already there. */
+export function planDerivedBooking(b: SyncBooking, cls: Extract<BookingClass, { counts: true }>, person: AttributedContact, existing: ExistingRow[], c: Ctx): DerivedPlan | null {
+  if (!inWindow(b.made_at, person.firstTouchAt)) return null
+  const ext = bookingExternalId(b.booking_id)
+  const mine = existing.filter((r) => r.external_id === ext)
+  const bookedRow = mine.find((r) => r.event === 'booked'), heldRow = mine.find((r) => r.event === 'held')
+  const inserts: Array<Record<string, unknown>> = []
+  let bookedPatch: BookingPlan['bookedPatch'] = null
+  const rowPatches: Array<{ id: string; metadata: Record<string, unknown> }> = [], deleteInferredHeld: string[] = []
+  const row = (event: 'booked' | 'held', at: string, metadata: Record<string, unknown>) =>
+    ({ org_id: c.orgId, event, at, value: null, source: BOOKING_SYNC_SOURCE, external_id: ext, metadata })
+
+  if (!bookedRow) {
+    inserts.push(row('booked', b.made_at, { scheduled_for: b.starts_at, appointment_type: b.appointment_type,
+      ...(cls.cancelled ? { cancelled: true } : {}), ...(cls.noShow ? { no_show: true } : {}) }))
+  } else {
+    // metadata only moves forward: a mark once set is never removed
+    const m = { ...bookedRow.metadata }
+    let changed = false
+    if (cls.cancelled && m.cancelled !== true) { m.cancelled = true; changed = true }
+    if (cls.noShow && m.no_show !== true) { m.no_show = true; changed = true }
+    const cur = Date.parse(String(m.rescheduled_to ?? m.scheduled_for ?? ''))
+    if (Number.isFinite(cur) && Date.parse(b.starts_at) !== cur) { m.rescheduled_to = b.starts_at; m.reschedules = (Number(m.reschedules) || 0) + 1; changed = true }
+    if (changed) bookedPatch = { id: bookedRow.id, metadata: m }
+  }
+
+  const heldIn = !!cls.held && inWindow(b.starts_at, person.firstTouchAt)
+  if (heldIn && !heldRow) inserts.push(row('held', b.starts_at, cls.held === 'inferred' ? { inferred: true, basis: 'confirmed_and_past' } : {}))
+  if (heldRow && heldRow.metadata.inferred === true && cls.held === 'real') rowPatches.push({ id: heldRow.id, metadata: clearInferred(heldRow.metadata) })
+  let heldCardStays = false
+  if (cls.noShow && heldRow && heldRow.metadata.inferred === true) { deleteInferredHeld.push(heldRow.id); heldCardStays = person.card === 'Discovery Held' }
+
+  const tagsToAdd = cls.noShow && !(person.tags ?? []).includes(TAGS.noShow) ? [TAGS.noShow] : []
+  const target: PipelineStageName | null = heldIn ? 'Discovery Held' : cls.cancelled || cls.noShow ? null : 'Discovery Booked'
+  const noCard = person.card === null
+  const { move, moveSkipped } = target && !noCard ? cardMove(person.card, target, c.routeKeys, c.stageIds) : { move: null, moveSkipped: null }
+  if (moveSkipped) {
+    const own = inserts.find((r) => r.event === (target === 'Discovery Held' ? 'held' : 'booked'))
+    if (own) own.metadata = { ...(own.metadata as Record<string, unknown>), stage_move_skipped: moveSkipped }
+  }
+  return finish({ contactId: person.id, ref: ext, create: null, attribution: null, fillAnswers: null, tagsToAdd, inserts, bookedPatch,
+    move, moveSkipped, rowPatches, deleteInferredHeld, heldKind: heldIn && !heldRow ? cls.held : null, noShowMark: cls.noShow, heldCardStays, noCard })
+}
+
+export interface PlatformPayment { id: string; participant_id: string | null; amount_cents: number | null; amount_refunded_cents: number | null; status: string | null; description: string | null; paid_at: string | null; created_at: string }
+export type PurchaseSkip = 'not_phase1' | 'not_paid' | 'outside_window'
+
+/** Pure: a Phase 1 purchase that is paid (no comp, no full refund) and inside the window writes one enrolled row. */
+export function planDerivedPurchase(p: PlatformPayment, person: AttributedContact, existing: ExistingRow[], c: Ctx): DerivedPlan | PurchaseSkip {
+  if (!isPhase1Product(p.description)) return 'not_phase1'
+  const net = paidNetCents(p)
+  if (net <= 0) return 'not_paid'
+  const at = p.paid_at ?? p.created_at
+  if (!inWindow(at, person.firstTouchAt)) return 'outside_window'
+  const ext = paymentExternalId(p.id)
+  const has = existing.some((r) => r.event === 'enrolled' && r.external_id === ext)
+  const inserts = has ? [] : [{ org_id: c.orgId, event: 'enrolled', at, value: net / 100, source: PLATFORM_SYNC_SOURCE, external_id: ext,
+    metadata: { product: String(p.description ?? '').replace(/^Paywall:\s*/i, '').trim() } }]
+  const noCard = person.card === null
+  const { move, moveSkipped } = noCard ? { move: null, moveSkipped: null } : cardMove(person.card, 'Enrolled', c.routeKeys, c.stageIds)
+  if (moveSkipped && inserts[0]) inserts[0].metadata = { ...inserts[0].metadata, stage_move_skipped: moveSkipped } as any
+  return finish({ contactId: person.id, ref: ext, create: null, attribution: null, fillAnswers: null, tagsToAdd: [], inserts, bookedPatch: null,
+    move, moveSkipped, rowPatches: [], deleteInferredHeld: [], heldKind: null, noShowMark: false, heldCardStays: false, noCard })
+}
+
+// ─── Database: the derivation ────────────────────────────────────────────────────────────────────────────────────
+
+export interface DeriveSummary {
+  bookingsRead: number
+  types: Record<string, { count: number; counted: boolean }>
+  statuses: Record<string, { count: number; counted: boolean }>
+  notDiscovery: number; notABooking: number; unknownStatus: number
+  matched: number; unmatched: number; insideWindow: number; outsideWindow: number
+  booked: number; heldReal: number; heldInferred: number; noShowMarks: number; inferredHeldRemoved: number; heldCardsStay: number
+  enrolled: number; metadataUpdates: number
+  cardsToMove: number; movesSkipped: number; noCard: number; alreadyDone: number
+  purchasesRead: number; phase1Paid: number; compsOrRefunded: number; purchasesMatched: number; purchasesOutsideWindow: number
+}
+export interface Derivation { problem: BookingProblem | 'attribution_unreadable' | null; summary: DeriveSummary; plans: DerivedPlan[]; hash: string; settings: DeriveSettings }
+
+const emptySummary = (): DeriveSummary => ({ bookingsRead: 0, types: {}, statuses: {}, notDiscovery: 0, notABooking: 0, unknownStatus: 0, matched: 0, unmatched: 0,
+  insideWindow: 0, outsideWindow: 0, booked: 0, heldReal: 0, heldInferred: 0, noShowMarks: 0, inferredHeldRemoved: 0, heldCardsStay: 0, enrolled: 0,
+  metadataUpdates: 0, cardsToMove: 0, movesSkipped: 0, noCard: 0, alreadyDone: 0, purchasesRead: 0, phase1Paid: 0, compsOrRefunded: 0, purchasesMatched: 0, purchasesOutsideWindow: 0 })
+
+async function pagedRead<T>(q: (from: number, to: number) => PromiseLike<{ data: unknown; error: { code?: string } | null }>, what: string): Promise<T[]> {
+  const out: T[] = []
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await q(from, from + 999)
+    if (error) throw fail(what, error)
+    out.push(...((data ?? []) as T[]))
+    if (((data ?? []) as unknown[]).length < 1000) break
+  }
+  return out
+}
+const inChunks = async <T,>(ids: string[], q: (ch: string[]) => PromiseLike<{ data: unknown; error: { code?: string } | null }>, what: string): Promise<T[]> => {
+  const out: T[] = []
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await q(ids.slice(i, i + 200))
+    if (error) throw fail(what, error)
+    out.push(...((data ?? []) as T[]))
+  }
+  return out
+}
+
+/** Reads everything and plans every booking and purchase. Writes nothing. */
+export async function planDerivation(db: SupabaseClient, orgId: string, now = new Date()): Promise<Derivation> {
+  const summary = emptySummary()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  if (sErr) throw fail('org_settings', sErr)
+  const st = deriveSettings(((setRow as any)?.setting_value ?? null) as Partial<HubCyySettings> | null, now)
+  const empty = (problem: Derivation['problem']): Derivation => ({ problem, summary, plans: [], hash: '', settings: st })
+  const pipelines = await loadPipelines(db, orgId)
+  const cyy = cyyPipeline(pipelines)
+  if (!cyy) return empty('pipeline_missing')
+
+  // the attributed contacts, with their cards
+  const attr = await pagedRead<{ contact_id: string; first_touch_at: string }>((a, b) =>
+    db.from('contact_attribution').select('contact_id, first_touch_at').eq('org_id', orgId).order('contact_id').range(a, b), 'contact_attribution')
+  const ft = new Map(attr.map((r) => [r.contact_id, r.first_touch_at]))
+  const cs = await inChunks<any>(Array.from(ft.keys()), (ch) => db.from('contacts').select('id, email, phone, custom_fields, tags, mastermind_user_id, created_at, merged_into_id').in('id', ch), 'contacts')
+  const pos = await inChunks<any>(cs.map((c) => c.id), (ch) => db.from('contact_pipeline_positions').select('contact_id, stage_id').eq('pipeline_id', cyy.pipeline.id).in('contact_id', ch), 'positions')
+  const card = new Map(pos.map((r) => [r.contact_id, cyy.pipeline.stages.find((s) => s.id === r.stage_id)?.name ?? '?']))
+  const people: AttributedContact[] = cs.filter((c) => !c.merged_into_id).map((c) => ({ id: c.id, firstTouchAt: ft.get(c.id)!, tags: c.tags, card: card.get(c.id) ?? null,
+    created_at: c.created_at, email: c.email, phone: c.phone, custom_fields: c.custom_fields, mastermind_user_id: c.mastermind_user_id }))
+  const ix = familyIndex(people)
+
+  // the bookings (hub_booking_syncs.org_id is the booking's org, so they are matched by person, not by org)
+  const books = await pagedRead<any>((a, b) => db.from('hub_booking_syncs').select('booking_id, contact_id, appointment_type, status, starts_at, ends_at, first_synced_at')
+    .not('contact_id', 'is', null).order('booking_id').range(a, b), 'hub_booking_syncs')
+  summary.bookingsRead = books.length
+  const bookIds = books.map((b) => String(b.booking_id))
+  const made = new Map<string, string>()
+  try {
+    for (const r of await inChunks<any>(bookIds, (ch) => db.from('nr_bookings').select('id, created_at').in('id', ch), 'nr_bookings')) made.set(r.id, r.created_at)
+  } catch (e) { console.warn(`[ads-events] nr_bookings created_at unreadable, using first_synced_at: ${(e as Error).message}`) }
+  const marks = new Set((await inChunks<any>(bookIds, (ch) => db.from('hub_lifecycle_events').select('source_id').eq('org_id', orgId)
+    .eq('event_type', 'booking_no_show').in('source_id', ch), 'hub_lifecycle_events')).map((r) => String(r.source_id)))
+  const bookContacts = new Map((await inChunks<any>(Array.from(new Set(books.map((b) => String(b.contact_id)))), (ch) =>
+    db.from('contacts').select('id, email, phone, custom_fields, mastermind_user_id, merged_into_id').in('id', ch), 'contacts')).map((c) => [c.id, c]))
+
+  // the purchases
+  const pays = await pagedRead<PlatformPayment>((a, b) => db.from('payments').select('id, participant_id, amount_cents, amount_refunded_cents, status, description, paid_at, created_at')
+    .in('status', ['succeeded', 'partially_refunded', 'refunded']).order('id').range(a, b), 'payments')
+  const profs = new Map((await inChunks<any>(Array.from(new Set(pays.map((p) => p.participant_id).filter(Boolean) as string[])), (ch) =>
+    db.from('profiles').select('id, email').in('id', ch), 'profiles')).map((p) => [p.id, p]))
+
+  const { data: routes, error: rErr } = await db.from('campaign_routes').select('source_key').eq('org_id', orgId).eq('active', true)
+  if (rErr) throw fail('campaign_routes', rErr)
+  const c: Ctx = { orgId, routeKeys: ((routes ?? []) as any[]).map((r) => String(r.source_key)), stageIds: Object.fromEntries(Array.from(cyy.stages.entries()).map(([n, s]) => [n, s.id])) }
+
+  // plan the bookings
+  const want = new Set<string>()
+  const matchedBook: Array<{ b: SyncBooking; cls: Extract<BookingClass, { counts: true }>; person: AttributedContact }> = []
+  for (const r of books) {
+    const b: SyncBooking = { booking_id: String(r.booking_id), contact_id: r.contact_id, appointment_type: r.appointment_type, status: r.status,
+      starts_at: r.starts_at, ends_at: r.ends_at, made_at: made.get(String(r.booking_id)) ?? r.first_synced_at }
+    const cls = classifyBooking(b, marks.has(b.booking_id), st)
+    const tName = String(r.appointment_type ?? ''), sName = String(r.status ?? '')
+    summary.types[tName] = { count: (summary.types[tName]?.count ?? 0) + 1, counted: isDiscoveryType(tName, st.discoveryTypes) }
+    const statusCounted = !NOT_A_BOOKING_STATUSES.includes(norm(sName)) && [...CONFIRMED_STATUSES, ...CANCELLED_STATUSES, ...NO_SHOW_STATUSES, ...st.heldStatuses.map(norm)].includes(norm(sName))
+    summary.statuses[sName] = { count: (summary.statuses[sName]?.count ?? 0) + 1, counted: statusCounted }
+    if (!cls.counts) { if (cls.reason === 'not_discovery') summary.notDiscovery++; else if (cls.reason === 'not_a_booking') summary.notABooking++; else summary.unknownStatus++; continue }
+    const bc = bookContacts.get(String(r.contact_id))
+    const person = familyOf(ix, { id: r.contact_id, merged_into_id: bc?.merged_into_id, email: bc?.email, phone: bc?.phone, custom_fields: bc?.custom_fields, user_id: bc?.mastermind_user_id })
+    if (!person) { summary.unmatched++; continue }
+    summary.matched++
+    want.add(person.id)
+    matchedBook.push({ b, cls, person })
+  }
+  const purchases: Array<{ p: PlatformPayment; person: AttributedContact }> = []
+  for (const p of pays) {
+    summary.purchasesRead++
+    if (!isPhase1Product(p.description)) continue
+    if (paidNetCents(p) <= 0) { summary.compsOrRefunded++; continue }
+    summary.phase1Paid++
+    const prof = p.participant_id ? profs.get(p.participant_id) : null
+    const person = familyOf(ix, { user_id: p.participant_id, email: prof?.email ?? null })
+    if (!person) continue
+    summary.purchasesMatched++
+    want.add(person.id)
+    purchases.push({ p, person })
+  }
+
+  const existing = await inChunks<any>(Array.from(want), (ch) => db.from('ad_events').select('id, contact_id, event, external_id, metadata')
+    .in('contact_id', ch).in('event', ['booked', 'held', 'enrolled']), 'ad_events')
+  const rowsOf = new Map<string, ExistingRow[]>()
+  for (const r of existing) rowsOf.set(r.contact_id, [...(rowsOf.get(r.contact_id) ?? []), { id: r.id, event: r.event, external_id: r.external_id, metadata: r.metadata ?? {} }])
+
+  const plans: DerivedPlan[] = []
+  for (const m of matchedBook) {
+    const p = planDerivedBooking(m.b, m.cls, m.person, rowsOf.get(m.person.id) ?? [], c)
+    if (!p) { summary.outsideWindow++; continue }
+    summary.insideWindow++
+    plans.push(p)
+  }
+  for (const x of purchases) {
+    const p = planDerivedPurchase(x.p, x.person, rowsOf.get(x.person.id) ?? [], c)
+    if (p === 'outside_window') { summary.purchasesOutsideWindow++; continue }
+    if (typeof p === 'string') continue
+    plans.push(p)
+  }
+  const moving = new Set<string>(), noCard = new Set<string>()
+  for (const p of plans) {
+    if (p.duplicate) { summary.alreadyDone++; continue }
+    for (const r of p.inserts) {
+      if (r.event === 'booked') summary.booked++
+      else if (r.event === 'enrolled') summary.enrolled++
+      else if (r.event === 'held') { if ((r.metadata as any)?.inferred) summary.heldInferred++; else summary.heldReal++ }
+    }
+    if (p.noShowMark && (p.tagsToAdd.length || p.bookedPatch || p.inserts.some((r) => (r.metadata as any)?.no_show))) summary.noShowMarks++
+    summary.inferredHeldRemoved += (p.deleteInferredHeld ?? []).length
+    if (p.heldCardStays) summary.heldCardsStay++
+    summary.metadataUpdates += (p.bookedPatch ? 1 : 0) + (p.rowPatches ?? []).length
+    if (p.move) moving.add(p.contactId)
+    if (p.moveSkipped) summary.movesSkipped++
+    if (p.noCard) noCard.add(p.contactId)
+  }
+  summary.cardsToMove = moving.size
+  summary.noCard = noCard.size
+  const hash = createHash('sha256').update(JSON.stringify(plans.filter((p) => !p.duplicate).map((p) => [p.contactId, p.ref, p.inserts, p.bookedPatch,
+    p.rowPatches, p.deleteInferredHeld, p.tagsToAdd, p.move]))).digest('hex')
+  return { problem: null, summary, plans, hash, settings: st }
+}
+
+export interface DeriveWriteResult { events: number; patched: number; deleted: number; tags: number; cards: number; errors: Array<{ ref: string; step: string; code: string }> }
+
+/** Writes every plan that writes something, through the one writer the events route uses. */
+export async function writeDerivation(db: SupabaseClient, orgId: string, d: Derivation): Promise<DeriveWriteResult> {
+  if (d.problem) throw new Error('derivation is not allowed to write')
+  const out: DeriveWriteResult = { events: 0, patched: 0, deleted: 0, tags: 0, cards: 0, errors: [] }
+  const pipelines = await loadPipelines(db, orgId)
+  for (const p of d.plans) {
+    if (p.duplicate) continue
+    const r = await writeBookingPlan(db, orgId, p, p.contactId, 'derived', pipelines, 'ads_events_derive')
+    out.events += r.wrote.events; out.patched += r.wrote.patched; out.deleted += r.wrote.deleted; out.tags += r.wrote.tags; out.cards += r.wrote.card
+    for (const e of r.errors) out.errors.push({ ref: p.ref, ...e })
+  }
+  return out
 }
