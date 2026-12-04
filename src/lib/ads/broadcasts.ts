@@ -12,9 +12,9 @@
 //                  broadcast carries a stamp, and are never shown as 0 before that.
 //   consent_events a revoke carries basis: 'bounce' and 'complaint' come from the webhook, so they are told apart from
 //                  a person's own unsubscribe and left out of Unsubscribed (they have their own columns).
-//   the hook       hub_broadcasts stores no hook or UTM key. The Dec 9 Sensorium copy carries utm_content=sensorium_dec9
-//                  in its body; BROADCAST_HOOKS ties the broadcast to that key by name. A stored key would be better;
-//                  the table is Hub Campaigns'.
+//   the hook       hub_broadcasts stores no hook or UTM key. Each broadcast's sign-up link carries utm_content in its
+//                  body (the five Dec 9 hook-test groups carry email_dec9_h0, h1, h4, h5 and h6); BROADCAST_HOOKS ties a
+//                  broadcast to its key by name. A stored key would be better; the table is Hub Campaigns'.
 import { ratio, complaintAlert } from '@/lib/ads/roi'
 
 /** Unsubscribes and discovery calls are credited for this many days after a contact's send. */
@@ -26,16 +26,36 @@ export const BROADCAST_LIMIT = 50
 export const BOOKING_PREFIX = 'booking:'
 
 /**
- * The hook key (contact_attribution.utm_content) a broadcast's sign-up link carries, by broadcast name: the name is
- * matched at its start, without regard to case or outer spaces. A later broadcast is one more entry.
+ * The hook key (contact_attribution.utm_content) a broadcast's sign-up link carries, by broadcast name. A later
+ * broadcast is one more entry. Dec 9 is five broadcasts, one per hook, each to a random fifth of the list (Cameron,
+ * Dec 4 2:14 PM ET; hub-analytics inbox 008).
  */
 export const BROADCAST_HOOKS: readonly { name: string; hook: string }[] = [
+  { name: 'CYY Dec 9 H0', hook: 'email_dec9_h0' },
+  { name: 'CYY Dec 9 H1', hook: 'email_dec9_h1' },
+  { name: 'CYY Dec 9 H4', hook: 'email_dec9_h4' },
+  { name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' },
+  { name: 'CYY Dec 9 H6', hook: 'email_dec9_h6' },
+  // kept for nonprod, which still holds the "Sensorium, Dec 9 (nonprod test send)" broadcast; production has no
+  // broadcast of this name any more, so the entry changes nothing there
   { name: 'Sensorium, Dec 9', hook: 'sensorium_dec9' },
 ]
+
+/**
+ * A name matches an entry when, compared without regard to case and with outer spaces trimmed, it equals the entry or
+ * starts with the entry followed by a character that is not a letter or a digit. So "CYY Dec 9 H1 (nonprod)" is H1
+ * and "CYY Dec 9 H10" is nothing. When more than one entry matches, the longest wins.
+ */
 export function hookFor(name: string | null | undefined): string | null {
   const n = String(name ?? '').trim().toLowerCase()
-  const hit = BROADCAST_HOOKS.find((h) => n.startsWith(h.name.trim().toLowerCase()))
-  return hit ? hit.hook : null
+  let best: { len: number; hook: string } | null = null
+  for (const h of BROADCAST_HOOKS) {
+    const e = h.name.trim().toLowerCase()
+    if (!e) continue
+    const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))
+    if (hit && (!best || e.length > best.len)) best = { len: e.length, hook: h.hook }
+  }
+  return best ? best.hook : null
 }
 
 export interface BBroadcast {
@@ -184,6 +204,58 @@ export function broadcastRows(broadcasts: readonly BBroadcast[], sends: readonly
   return rows.sort((a, b) => b.order - a.order).map(({ order, ...r }) => r)
 }
 
+// ── Hook test summary (hub-analytics inbox 008) ───────────────────────────────────────────────────────────────────
+// A few broadcasts to random groups of one list, sent at the same time, compared on clicks and sign-ups. The summary
+// states facts only: fixed hook order, never sorted by result, no winner named, no row highlighted.
+
+export interface HookTest { label: string; hooks: readonly string[] }
+export const HOOK_TESTS: readonly HookTest[] = [
+  { label: 'CYY Dec 9 hook test', hooks: ['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6'] },
+]
+
+export interface HookTestRow {
+  /** H0 and so on, from the key */
+  hook_label: string
+  hook: string
+  /** the broadcast's name, or null when the test's broadcast for this hook has no real send */
+  broadcast: string | null
+  sent: number | null; delivered: number | null
+  clicked: Tracked | null
+  /** clicked over delivered */
+  click_rate: Tracked | null
+  signups: number | 'waiting on import' | null
+  /** sign-ups over sent */
+  signup_rate: number | 'waiting on import' | null
+  booked: number | null
+}
+
+/** The label of a key: the part after its last underscore, upper case (email_dec9_h0 is H0). */
+export const hookLabel = (key: string): string => (key.split('_').pop() ?? key).toUpperCase()
+
+/**
+ * One row per hook of the test, in the test's order. Each takes the newest broadcast row with that hook and a real
+ * send; a hook with none is a row of dashes. null (no summary) until at least one of the test's broadcasts has a real
+ * send.
+ */
+export function hookTestRows(rows: readonly BroadcastRow[], test: HookTest): HookTestRow[] | null {
+  const real = rows.filter((r) => !r.dry_run && r.sent != null && r.hook !== null)
+  const out: HookTestRow[] = test.hooks.map((hook) => {
+    const r = real.find((x) => x.hook === hook)
+    if (!r) return { hook_label: hookLabel(hook), hook, broadcast: null, sent: null, delivered: null, clicked: null, click_rate: null, signups: null, signup_rate: null, booked: null }
+    const clicked = r.clicked
+    const signups = r.signups
+    return {
+      hook_label: hookLabel(hook), hook, broadcast: r.name, sent: r.sent, delivered: r.delivered,
+      clicked,
+      click_rate: clicked === null ? null : clicked === 'not tracked' ? 'not tracked' : ratio(clicked, r.delivered ?? 0),
+      signups,
+      signup_rate: signups === null ? null : signups === 'waiting on import' ? 'waiting on import' : ratio(signups, r.sent ?? 0),
+      booked: r.booked,
+    }
+  })
+  return out.some((x) => x.broadcast !== null) ? out : null
+}
+
 // ── CSV (Export broadcasts) ───────────────────────────────────────────────────────────────────────────────────────
 // Percent columns as percent numbers (12.34 means 12.34%). A cell that reads in words on the page ("not tracked",
 // "waiting on import") is exported as those words, never as an empty cell or 0. A dry run row exports its would-send
@@ -215,7 +287,9 @@ export const BROADCAST_CSV_HEAD = [
 export function broadcastCsvLines(rows: readonly BroadcastRow[]): CsvCell[][] {
   return rows.map((r) => {
     if (r.dry_run) {
-      return [r.name, r.kind, 'dry run', r.would_send, ...Array(BROADCAST_CSV_HEAD.length - 4).fill('-')]
+      const cells: CsvCell[] = [r.name, r.kind, 'dry run', r.would_send, ...Array(BROADCAST_CSV_HEAD.length - 4).fill('-')]
+      cells[BROADCAST_CSV_HEAD.indexOf('Hook key')] = r.hook ?? '-'
+      return cells
     }
     return [
       r.name, r.kind, r.sending ? 'sending' : r.status, null, nyTime(r.first_sent_at), nyTime(r.last_sent_at), r.sent, r.audience,
