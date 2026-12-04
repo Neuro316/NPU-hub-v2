@@ -4,7 +4,6 @@
 // MailError with a fixed message; no token, header value or body text is ever logged
 // or put in an error. The plain-text body returned by getMessage exists only in memory,
 // for the classifier, and is never stored.
-import { MAX_HTML_CHARS } from './email-html'
 import { MailError } from '@/lib/mail/google'
 
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me'
@@ -238,16 +237,13 @@ export async function getMessageMeta(accessToken: string, id: string): Promise<M
 
 export const THREAD_BODY_CHARS = 20000
 
-/** Every message in one thread, with its plain-text body (in memory only, at most THREAD_BODY_CHARS each) and its raw
- *  HTML part when it has one (in memory only, at most MAX_HTML_CHARS; the review card shows it only after
- *  email-html.sanitizeEmailHtml, in thread-view.ts). */
-export async function getThreadFull(accessToken: string, threadId: string): Promise<Array<MessageMeta & { body: string; html: string | null }>> {
+/** Every message in one thread, with its plain-text body (in memory only, at most THREAD_BODY_CHARS each). */
+export async function getThreadFull(accessToken: string, threadId: string): Promise<Array<MessageMeta & { body: string }>> {
   const { status, data } = await gmailGet(accessToken, `/threads/${encodeURIComponent(threadId)}?format=full`)
   if (status === 404) throw new MailError('The thread is no longer in Gmail.', 'message_gone')
   if (status !== 200) throw new MailError(`Gmail refused the thread request (HTTP ${status}).`, 'gmail_error')
   return ((data.messages ?? []) as any[]).map(m => {
-    const html = findBody(m.payload, 'text/html')
-    const plain = findBody(m.payload, 'text/plain') || htmlToText(html)
-    return { ...metaFrom(m), body: plain.replace(/[ \t\f\v\r]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim().slice(0, THREAD_BODY_CHARS), html: html ? html.slice(0, MAX_HTML_CHARS) : null }
+    const plain = findBody(m.payload, 'text/plain') || htmlToText(findBody(m.payload, 'text/html'))
+    return { ...metaFrom(m), body: plain.replace(/[ \t\f\v\r]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim().slice(0, THREAD_BODY_CHARS) }
   })
 }

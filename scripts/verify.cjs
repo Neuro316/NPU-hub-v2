@@ -75,7 +75,6 @@ const HARNESSES = [
   { file: 'scripts/ads/analytics-tamper.cjs', selectors: ['rowparse', 'w1first', 'baseline', 'include', 'divzero', 'leadaction', 'upsertkey', 'nygate', 'complaint', 'settings', 'tokenleak', 'window', 'once', 'rowsource', 'qualified', 'closerate', 'webspend', 'hooksum', 'marks', 'freq', 'csv', 'speed', 'speedwho', 'margin', 'capioff', 'capihash', 'capiclean', 'capimark', 'attstate', 'prestate', 'revdup', 'winner', 'stayed', 'walkin', 'qualagree', 'bdry', 'bdeliv', 'bbounce', 'bcomplaint', 'bopen', 'bunsub', 'bbooked', 'bsignup', 'bcsv', '1'] },
   { file: 'scripts/mail/review-tamper.cjs', selectors: ['keepopen', 'draftonly', 'anyreply', 'noreopen', 'nograce', 'nrngmail', 'nrnany', 'notimeline', 'storebody', 'sharedbody', 'nolearn', 'nofallback', '1'] },
   { file: 'scripts/touchpoints/followup-tamper.cjs', selectors: ['inboundfirst', 'replylast', 'nolink', 'noinbound', 'nonesms', 'countengine', 'autosent', 'noclaim', 'skipkeeps', 'noconsent', 'nodnc', 'showprivate', 'nolesson', 'norevert', 'listfollowup', 'clientreach', '1'] },
-  { file: 'scripts/mail/email-render-tamper.cjs', selectors: ['letscript', 'letremote', 'framescripts', 'keepquotes', 'sametab', 'plainsplit', 'unfolded', 'rawhtml', '1'] },
 ]
 let fail = 0
 const report = (ok, label) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`); if (!ok) fail++ }
