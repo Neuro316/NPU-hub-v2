@@ -5,6 +5,10 @@
 // PATCH /api/mail/messages {id, status}                            mark new / seen / done (Handled); nothing else.
 //         Handled also closes the earlier open emails of the same thread in the same mailbox; returns closed ids and
 //         the new Needs review count
+// PATCH /api/mail/messages {id, no_reply_needed: reason}           q49: No reply needed (handled_elsewhere, not_needed, spam,
+//         fyi). Status done with the outcome, who and when, and one timeline entry. Never sends, never calls Gmail, never
+//         touches a Gmail draft (a draft held in the Hub is closed quietly, as Handled does). src/lib/mail/outcome.ts
+// Reopen (status new or seen) also clears a q49 outcome and records reopened_at (clearOutcome).
 // PATCH /api/mail/messages {id, priority?, category?, reason?}     the priority control (inbox learning build 1): a
 //         change records one hub_priority_feedback row (sender, agent vs person values, a reason key; no email text)
 // Superadmin only. Messages follow their mailbox's visibility (phase 1 rules): private
@@ -16,6 +20,7 @@ import { listVisible, loadVisible } from '@/lib/mail/google'
 import { CATEGORIES } from '@/lib/mail/triage'
 import { parseCorrection, senderParts } from '@/lib/mail/priority'
 import { closeHeldDrafts, draftBadges, prioritySetters, reviewQueue } from '@/lib/drafts/inbox'
+import { OUTCOME_COLUMNS, clearOutcome, outcomePill, parseNoReplyReason, recordNoReplyNeeded } from '@/lib/mail/outcome'
 
 export const dynamic = 'force-dynamic'
 
@@ -61,7 +66,9 @@ export const GET = withStaff(async (req, ctx) => {
     if (before) query = query.lt('created_at', before)
     return query.order('created_at', { ascending: false }).limit(PAGE)
   }
-  let { data, error } = await list(COLUMNS + AGENT_COLUMNS)
+  // hub_257's outcome columns, then hub_251's, each read only when present
+  let { data, error } = await list(COLUMNS + AGENT_COLUMNS + OUTCOME_COLUMNS)
+  if (notReady(error)) ({ data, error } = await list(COLUMNS + AGENT_COLUMNS))
   if (notReady(error)) ({ data, error } = await list(COLUMNS))
   if (error) return NextResponse.json({ error: 'The inbox could not be loaded.' }, { status: 500 })
 
@@ -88,6 +95,10 @@ export const GET = withStaff(async (req, ctx) => {
       summary: m.summary,
       suggested_action: m.suggested_action,
       status: m.status,
+      outcome: m.outcome ?? null,
+      outcome_pill: outcomePill(m),
+      outcome_at: m.outcome_at ?? null,
+      replied_from: m.replied_from ?? null,
       triage: m.triaged_at ? 'done' : m.triage_attempts >= 3 ? 'failed' : 'waiting',
       triage_error: m.triaged_at ? null : m.triage_error,
       gmail_url: `https://mail.google.com/mail/?authuser=${encodeURIComponent(email)}#all/${m.gmail_thread_id}`,
@@ -101,6 +112,7 @@ export const PATCH = withStaff(async (req, ctx) => {
   if (!ctx.isSuperadmin) return forbidden('The inbox is for superadmins.')
   const body = await req.json().catch(() => ({}))
   if (typeof body.id !== 'string' || !UUID.test(body.id)) return notFound()
+  if (body.no_reply_needed !== undefined) return noReplyNeeded(ctx, body)
   if (['priority', 'category', 'reason'].some((k) => body[k] !== undefined)) return setPriority(ctx, body)
   // status only: new, seen or done (Handled). It writes hub_mail_messages.status: no feedback row, no lesson, nothing in
   // Gmail, and draft rows are left as they are (rulings 10 and 11), except that a draft still held in the Hub on an email
@@ -108,6 +120,9 @@ export const PATCH = withStaff(async (req, ctx) => {
   if (!STATUSES.includes(body.status)) return bad('Status must be new, seen or done.')
   const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, received_at, created_at').eq('id', body.id).maybeSingle()
   if (!msg || !(await loadVisible(ctx, msg.connection_id))) return notFound()
+  // Reopen: a q49 outcome goes first (an outcome is always done), and reopened_at keeps the 5-minute check from
+  // closing it again with a reply sent before now
+  if (body.status !== 'done') await clearOutcome(ctx.db, msg.id, new Date())
   const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)
   if (error) return NextResponse.json({ error: 'The status could not be saved.' }, { status: 500 })
   const closed = [msg.id as string]
@@ -119,6 +134,22 @@ export const PATCH = withStaff(async (req, ctx) => {
   try { needs_review = (await reviewQueue(ctx)).count } catch { needs_review = null }
   return NextResponse.json({ id: msg.id, status: body.status, closed, needs_review })
 })
+
+/** No reply needed (q49). The mailbox rule first (404 otherwise), then the reason; nothing is written for a bad one. */
+async function noReplyNeeded(ctx: StaffContext, body: any) {
+  const reason = parseNoReplyReason(body.no_reply_needed)
+  const { data: msg } = await ctx.db.from('hub_mail_messages').select('id, connection_id, from_address').eq('id', body.id).maybeSingle()
+  const box = msg ? await loadVisible(ctx, msg.connection_id) : null
+  if (!msg || !box) return notFound()
+  if (!reason) return bad('Choose a reason: handled elsewhere, not needed, spam or FYI.')
+  const now = new Date()
+  const r = await recordNoReplyNeeded(ctx.db, msg as any, box, reason, ctx.userId, now)
+  if (r.status !== 200) return NextResponse.json(r.body, { status: r.status })
+  await closeHeldDrafts(ctx.db, [msg.id], ctx.userId, now)
+  let needs_review: number | null = null
+  try { needs_review = (await reviewQueue(ctx)).count } catch { needs_review = null }
+  return NextResponse.json({ ...r.body, closed: [msg.id], needs_review })
+}
 
 /** Handled on one email also closes the OTHER open emails of the same Gmail thread in the SAME mailbox that were
  *  received at or before it (duplicates of what was just answered). Later ones stay open; another mailbox's emails are

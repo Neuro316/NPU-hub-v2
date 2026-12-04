@@ -10,6 +10,9 @@
 // mailbox visibility rules.
 // Every row has Handled (the done status; inbox learning ruling 10): one tap, in every view, nothing in Gmail. A handled
 // row leaves Needs review; Reopen returns it to new. The priority pill opens the priority control (ruling 1).
+// q49: Needs review lists only emails with a decision pending (a draft ready, or one that needs a person). Replied,
+// Dismissed and No reply needed are done, so they show under All with their pill. Every open row also has No reply
+// needed (four reasons; nothing sent, nothing changed in Gmail).
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Inbox, ExternalLink, Check, Eye, RotateCcw, AlertTriangle, Loader2 } from 'lucide-react'
@@ -17,6 +20,9 @@ import { ReviewPane, BADGE_STYLE } from '@/components/mail/review-pane'
 import { LearningTab } from '@/components/mail/learning-tab'
 import { PriorityPill, CATEGORIES, type PrioritySaved } from '@/components/mail/priority-pill'
 import { markStatus, type StatusResult } from '@/lib/mail/handled-client'
+import { NoReplyNeeded, OUTCOME_STYLE } from '@/components/mail/no-reply-needed'
+import { outcomePill } from '@/lib/mail/outcome'
+import type { NoReplyResult } from '@/lib/mail/outcome-client'
 
 interface Mailbox { id: string; email_address: string; visibility: 'private' | 'shared'; status: string }
 interface Message {
@@ -33,6 +39,11 @@ interface Message {
   summary: string | null
   suggested_action: string | null
   status: 'new' | 'seen' | 'done'
+  /** q49: replied | dismissed | no_reply_needed, and its pill text */
+  outcome?: string | null
+  outcome_pill?: string | null
+  replied_from?: string | null
+  outcome_at?: string | null
   triage: 'done' | 'waiting' | 'failed'
   triage_error: string | null
   gmail_url: string
@@ -100,12 +111,18 @@ export default function MailInboxPage() {
   const applyStatus = (r: StatusResult) => {
     const ids = new Set(r.closed)
     const leaves = (filters.status && filters.status !== r.status) || (tab === 'review' && r.status === 'done')
-    setMessages(prev => (leaves ? prev.filter(x => !ids.has(x.id)) : prev.map(x => (ids.has(x.id) ? { ...x, status: r.status } : x))))
+    setMessages(prev => (leaves ? prev.filter(x => !ids.has(x.id)) : prev.map(x => (ids.has(x.id) ? { ...x, status: r.status, ...(r.status !== 'done' ? { outcome: null, outcome_pill: null } : {}) } : x))))
     if (leaves) setSelected(s => (s && ids.has(s) ? null : s))
     if (r.needs_review !== null && r.needs_review !== needsReview) {
       setNeedsReview(r.needs_review)
       window.dispatchEvent(new Event('hub:mail-review-changed'))
     }
+  }
+
+  // No reply needed: the same as Handled for the list, and the row carries its pill under All
+  const noReply = (r: NoReplyResult) => {
+    applyStatus(r)
+    setMessages(prev => prev.map(x => (r.closed.includes(x.id) ? { ...x, outcome: r.outcome, outcome_pill: outcomePill(r) } : x)))
   }
 
   const setStatus = async (m: Message, status: Message['status']) => {
@@ -232,6 +249,8 @@ export default function MailInboxPage() {
                   <p className="text-[10px] text-red-500 mt-1">Not classified: {m.triage_error || 'triage failed'}</p>
                 )}
                 <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                  {m.outcome && m.outcome_pill && <span title={m.outcome === 'replied' && m.replied_from ? `Replied by ${m.replied_from}${m.outcome_at ? ` on ${new Date(m.outcome_at).toLocaleString()}` : ''}` : undefined}
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${OUTCOME_STYLE[m.outcome] ?? ''}`}>{m.outcome_pill}</span>}
                   {m.draft_badge && <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${BADGE_STYLE[m.draft_badge] ?? ''}`}>{m.draft_badge}</span>}
                   {m.category && <span className="px-1.5 py-0.5 rounded border border-gray-100 bg-gray-50 text-[10px] text-gray-600">{label(m.category)}</span>}
                   {m.triage === 'done' && <PriorityPill messageId={m.id} priority={m.priority} category={m.category} agentPriority={m.agent_priority}
@@ -248,11 +267,12 @@ export default function MailInboxPage() {
                     <Eye size={10} /> Seen
                   </button>
                 )}
-                {m.status !== 'done' ? (
+                {m.status !== 'done' ? (<>
                   <button onClick={() => setStatus(m, 'done')} disabled={busy === m.id} title="Handled: nothing is sent or changed in Gmail" className={small}>
                     <Check size={10} /> Handled
                   </button>
-                ) : (
+                  <NoReplyNeeded compact messageId={m.id} onDone={noReply} onError={setError} />
+                </>) : (
                   <button onClick={() => setStatus(m, 'new')} disabled={busy === m.id} title="Mark new again" className={small}>
                     <RotateCcw size={10} /> Reopen
                   </button>

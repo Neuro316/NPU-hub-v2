@@ -8,7 +8,7 @@ import { AlertTriangle, Archive, Loader2, Pin, PinOff, RotateCcw } from 'lucide-
 import { PRIORITY_STYLE } from './priority-pill'
 
 interface Learning {
-  mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number }>
+  mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number; no_reply_needed?: number }>
   lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean }>
   corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; agent_priority: string | null; user_priority: string
     agent_category: string | null; user_category: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
@@ -57,7 +57,7 @@ export function LearningTab() {
 
   const btn = 'flex items-center gap-1 px-2 py-1 text-[10px] font-medium border border-gray-100 rounded-lg hover:bg-gray-50 disabled:opacity-40'
   const heading = 'text-[10px] font-semibold uppercase tracking-wider text-gray-400'
-  const stats: Array<[keyof Learning['mailboxes'][number], string]> = [['drafted', 'Drafted'], ['approved', 'Approved as written'], ['edited', 'Edited'], ['rejected', 'Rejected'], ['needs_person', 'Needs a person']]
+  const stats: Array<[keyof Learning['mailboxes'][number], string]> = [['drafted', 'Drafted'], ['approved', 'Approved as written'], ['edited', 'Edited'], ['rejected', 'Rejected'], ['needs_person', 'Needs a person'], ['no_reply_needed', 'No reply needed']]
 
   return (
     <div className="space-y-4" data-help-section="mail-drafts">
@@ -69,10 +69,10 @@ export function LearningTab() {
         {data.mailboxes.map(b => (
           <div key={b.id} className="rounded-xl border border-gray-100 bg-white p-4">
             <p className="text-xs font-semibold text-np-dark mb-2">{b.email_address}</p>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
               {stats.map(([k, l]) => (
                 <div key={k} className="rounded-lg bg-np-light px-3 py-2">
-                  <p className="text-lg font-bold text-np-dark leading-tight">{b[k] as number}</p>
+                  <p className="text-lg font-bold text-np-dark leading-tight">{(b[k] as number | undefined) ?? 0}</p>
                   <p className="text-[10px] text-gray-500">{l}</p>
                 </div>
               ))}

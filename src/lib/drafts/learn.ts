@@ -16,6 +16,7 @@ import { DRAFT_MODEL } from './compose'
 import { getDraftText } from './gmail-drafts'
 import type { Mailbox } from './support'
 import { LESSON_MAX, fence, validateLesson } from './rules'
+import { markDismissed } from '@/lib/mail/outcome'
 
 export const GONE_AFTER_MS = 30 * 60_000
 
@@ -29,7 +30,7 @@ export interface LearnOut { sent: number; lessons: number; rejected: number; wai
 export async function runLearn(d: LearnDeps): Promise<LearnOut> {
   const { db, now } = d
   const out: LearnOut = { sent: 0, lessons: 0, rejected: 0, waiting: 0, failed: 0 }
-  const { data, error } = await db.from('hub_drafts').select('id, connection_id, gmail_thread_id, gmail_draft_id, reviewed_at, draft_shape')
+  const { data, error } = await db.from('hub_drafts').select('id, connection_id, gmail_thread_id, gmail_draft_id, reviewed_at, draft_shape, source_table, source_id, contact_id')
     .in('status', ['approved', 'edited']).not('gmail_draft_id', 'is', null).limit(50)
   if (error) throw new Error(`hub_drafts read: ${error.code ?? 'unknown'}`)
   for (const r of (data ?? []) as any[]) {
@@ -42,6 +43,8 @@ export async function runLearn(d: LearnDeps): Promise<LearnOut> {
         const still = await getDraftText(box.gmail, r.gmail_draft_id)
         if (still === null && now - Date.parse(r.reviewed_at) > GONE_AFTER_MS) {
           await db.from('hub_drafts').update({ status: 'rejected', updated_at: new Date(now).toISOString() }).eq('id', r.id)
+          // q49: the message is Dismissed (no reply, the draft deleted), unless it already has an outcome
+          if (r.source_table === 'hub_mail_messages' && r.source_id) await markDismissed(db, r.source_id, r.contact_id ?? null, new Date(now)).catch(() => false)
           out.rejected++
         } else out.waiting++
         continue

@@ -6,16 +6,21 @@
 // Gmail until Approve saves it there as a draft. The Hub never sends: an approved draft waits in Gmail.
 // Every pane ends with Handled (inbox learning rulings 10 and 11): the same status change as the row button, never a
 // rejection and never a lesson. It closes the pane; on an email already done the pane shows Reopen instead.
+// q49: beside Handled, No reply needed (four reasons; nothing sent, nothing changed in Gmail). The email itself is shown in
+// full, with an expand to the whole thread, read from Gmail when the pane opens (never stored), for the mailbox owner and
+// the people the owner listed under Also visible to; anyone else sees a line saying so. A closed email shows its outcome.
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowLeft, Check, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, RotateCcw, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronUp, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, RotateCcw, X } from 'lucide-react'
 import { handledFromPane, markStatus, type StatusResult } from '@/lib/mail/handled-client'
 import { PriorityPill, type Priority, type PrioritySaved } from './priority-pill'
+import { NoReplyNeeded, OUTCOME_STYLE } from './no-reply-needed'
 
 interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
     priority: Priority | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
-    agent_priority: string | null; agent_category: string | null; status: 'new' | 'seen' | 'done' }
+    agent_priority: string | null; agent_category: string | null; status: 'new' | 'seen' | 'done'
+    outcome?: string | null; outcome_pill?: string | null; outcome_at?: string | null; outcome_note?: string | null; replied_from?: string | null }
   looked_at: { contact: { id: string; name: string } | null; pipelines: Array<{ pipeline: string; stage: string }>; university: string | null; calendar: string | null; recent_threads: number }
   draft: null | { id: string; status: string; badge: string | null; reason: string | null; url: string | null
     live: { from: string; to: string; cc: string; subject: string; text: string } | null
@@ -53,6 +58,10 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   const [chip, setChip] = useState<string | null>(null)
   const [line, setLine] = useState('')
   const [learned, setLearned] = useState(false)
+  // q49: the email and its thread, from Gmail, in memory only
+  const [thread, setThread] = useState<ThreadMessage[] | null>(null)
+  const [threadNote, setThreadNote] = useState<string | null>(null)
+  const [wholeThread, setWholeThread] = useState(false)
 
   const load = useCallback(async () => {
     setError(null)
@@ -62,6 +71,18 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
     setPane(data)
   }, [messageId])
   useEffect(() => { setPane(null); setMode('view'); setLearned(false); setNote(''); setChip(null); setLine(''); load() }, [load])
+  useEffect(() => {
+    let live = true
+    setThread(null); setThreadNote(null); setWholeThread(false)
+    ;(async () => {
+      const res = await fetch(`/api/mail/messages/${messageId}?view=thread`, { cache: 'no-store' }).catch(() => null)
+      const data = res ? await res.json().catch(() => ({})) : {}
+      if (!live) return
+      if (res?.ok && Array.isArray(data.messages)) setThread(data.messages)
+      else setThreadNote(data.error || 'The email text could not be loaded. Open it in Gmail.')
+    })()
+    return () => { live = false }
+  }, [messageId])
 
   const act = async (action: string, extra: Record<string, unknown> = {}) => {
     if (!pane?.draft) return
@@ -156,9 +177,50 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
               <PriorityPill messageId={pane.email.id} priority={pane.email.priority} category={pane.email.category} agentPriority={pane.email.agent_priority}
                 agentCategory={pane.email.agent_category} setBy={pane.email.priority_set_by} onSaved={u => { onChanged(u); load() }} />
             </div>
+            {pane.email.outcome && pane.email.outcome_pill && (
+              <div className={`mt-2 px-3 py-2 rounded-lg border text-xs ${OUTCOME_STYLE[pane.email.outcome] ?? ''}`}>
+                <p className="font-semibold">{pane.email.outcome_pill}</p>
+                <p className="text-[11px] mt-0.5">
+                  {pane.email.outcome === 'replied' ? `Replied${pane.email.replied_from ? ` by ${pane.email.replied_from}` : ''}${pane.email.outcome_at ? ` on ${new Date(pane.email.outcome_at).toLocaleString()}` : ''}, from the thread.`
+                    : pane.email.outcome === 'dismissed' ? `${pane.email.outcome_note ?? 'Dismissed'}${pane.email.outcome_at ? `, ${new Date(pane.email.outcome_at).toLocaleString()}` : ''}.`
+                    : `Closed without a reply${pane.email.outcome_at ? ` on ${new Date(pane.email.outcome_at).toLocaleString()}` : ''}.`}
+                </p>
+              </div>
+            )}
             {pane.email.summary && <p className="text-xs text-np-dark mt-2">{pane.email.summary}</p>}
             {pane.email.suggested_action && <p className="text-[11px] text-gray-400 mt-1">Suggested: {pane.email.suggested_action}</p>}
             <p className="text-[11px] text-gray-500 mt-2"><span className="font-medium text-gray-600">Why this priority:</span> {pane.email.why_priority}</p>
+          </div>
+
+          {/* q49: the email in full, and the whole thread on request, read from Gmail now (never stored) */}
+          <div className={section}>
+            <div className="flex items-center justify-between mb-2">
+              <p className={heading + ' mb-0'}>The email</p>
+              {thread && thread.length > 1 && (
+                <button onClick={() => setWholeThread(w => !w)} className="flex items-center gap-1 text-[11px] text-np-blue hover:underline">
+                  {wholeThread ? <><ChevronUp size={11} /> This email only</> : <><ChevronDown size={11} /> Show the whole thread ({thread.length})</>}
+                </button>
+              )}
+            </div>
+            {!thread && !threadNote && <p className="flex items-center gap-1.5 text-xs text-gray-400"><Loader2 size={11} className="animate-spin" /> Reading it from Gmail...</p>}
+            {threadNote && <p className="text-xs text-gray-500">{threadNote}</p>}
+            {thread && (() => {
+              const shown = wholeThread ? thread : thread.filter(x => x.is_this).slice(0, 1)
+              const list = shown.length ? shown : thread.slice(-1)
+              return (
+                <div className="space-y-3">
+                  {list.map(x => (
+                    <div key={x.id} className={`rounded-lg border ${x.is_this ? 'border-np-blue/20' : 'border-gray-100'} bg-np-light`}>
+                      <div className="px-3 py-2 border-b border-gray-100 text-[10px] text-gray-500">
+                        <p><span className="text-gray-400">From</span> {x.from_name ? `${x.from_name} (${x.from_address ?? ''})` : x.from_address ?? 'Unknown'}</p>
+                        {x.date && <p><span className="text-gray-400">Date</span> {new Date(x.date).toLocaleString()}</p>}
+                      </div>
+                      <p className="px-3 py-3 text-xs text-np-dark whitespace-pre-wrap break-words">{x.body || '(no text)'}</p>
+                    </div>
+                  ))}
+                </div>
+              )
+            })()}
           </div>
 
           {/* what I looked at: metadata only */}
@@ -284,13 +346,14 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
             )}
           </div>
 
-          {/* Handled: on every pane, with or without a draft */}
+          {/* Handled and No reply needed: on every pane, with or without a draft */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {pane.email.status !== 'done' ? (
+            {pane.email.status !== 'done' ? (<>
               <button onClick={handled} disabled={!!busy} className={btn} title="Nothing is sent or changed in Gmail">
                 {busy === 'handled' ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />} Handled
               </button>
-            ) : (
+              <NoReplyNeeded messageId={pane.email.id} onError={setError} onDone={r => { onStatus(r); onClose() }} />
+            </>) : (
               <button onClick={reopen} disabled={!!busy} className={btn} title="Mark it new again">
                 {busy === 'reopen' ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />} Reopen
               </button>
@@ -301,6 +364,8 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
     </div>
   )
 }
+
+interface ThreadMessage { id: string; from_name: string | null; from_address: string | null; to: string | null; date: string | null; subject: string | null; body: string; is_this: boolean }
 
 export const BADGE_STYLE: Record<string, string> = {
   'Draft ready': 'bg-np-blue/5 text-np-blue border-np-blue/10',

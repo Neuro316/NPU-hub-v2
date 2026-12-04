@@ -10,10 +10,14 @@
 //                 nothing quoted from mail), the draft (a held draft from hub_drafts, ruling 15; a Gmail draft read live
 //                 from Gmail, in memory only), its To and Cc, why it was written that way (from its shape), the lesson
 //   closeHeldDrafts  Handled: a held draft on the emails it closes becomes 'rejected', with no lesson and no Gmail call
-//   learning      the Learning tab: a 30-day scorecard per mailbox, the lessons, the priority corrections
+//   learning      the Learning tab: a 30-day scorecard per mailbox (with q49's No reply needed decisions), the lessons,
+//                 the priority corrections
+// q49: a message with an outcome (Replied, Dismissed, No reply needed) is always status done, so the "not done" filter
+// below is what keeps it out of Needs review.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { listVisible, loadVisible, type MailConnectionRow } from '@/lib/mail/google'
 import { priorityWhy } from '@/lib/mail/priority'
+import { OUTCOME_COLUMNS, noReplyCounts, outcomePill } from '@/lib/mail/outcome'
 import { getDraft } from './gmail-drafts'
 import { draftsMode, type Mailbox } from './support'
 import { REVIEW_STATUSES, STOP_TEXT, badgeOf, draftUrl, whyLine, type Badge, type StopClass } from './rules'
@@ -78,7 +82,9 @@ export async function prioritySetters(db: SupabaseClient, viewerId: string, mess
 export interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
     priority: string | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
-    agent_priority: string | null; agent_category: string | null; status: string }
+    agent_priority: string | null; agent_category: string | null; status: string
+    /** q49 (hub_257): what became of it, and its pill; null before hub_257 or with no outcome */
+    outcome: string | null; outcome_pill: string | null; outcome_at: string | null; outcome_note: string | null; replied_from: string | null }
   looked_at: {
     contact: { id: string; name: string } | null
     pipelines: Array<{ pipeline: string; stage: string }>
@@ -109,7 +115,8 @@ const fmtDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { mont
 export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (connectionId: string) => Promise<Mailbox>, now: number): Promise<Pane | null> {
   const { db } = v
   const PANE_COLS = 'id, connection_id, gmail_thread_id, from_address, from_name, subject, received_at, created_at, category, priority, summary, suggested_action, status'
-  let { data: m, error: mErr } = await db.from('hub_mail_messages').select(`${PANE_COLS}, agent_priority, agent_category`).eq('id', messageId).maybeSingle()
+  let { data: m, error: mErr } = await db.from('hub_mail_messages').select(`${PANE_COLS}, agent_priority, agent_category${OUTCOME_COLUMNS}`).eq('id', messageId).maybeSingle()
+  if (missing(mErr)) ({ data: m, error: mErr } = await db.from('hub_mail_messages').select(`${PANE_COLS}, agent_priority, agent_category`).eq('id', messageId).maybeSingle())
   if (missing(mErr)) ({ data: m } = await db.from('hub_mail_messages').select(PANE_COLS).eq('id', messageId).maybeSingle())
   const msg = m as any
   if (!msg) return null
@@ -124,6 +131,8 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
     suggested_action: msg.suggested_action ?? null, why_priority: priorityWhy(msg.priority ?? null, msg.category ?? null, set ? { reason: set.reason, byViewer: set.by === 'you' } : null),
     priority_set_by: set?.by ?? null,
     agent_priority: msg.agent_priority ?? null, agent_category: msg.agent_category ?? null, status: msg.status ?? 'new',
+    outcome: msg.outcome ?? null, outcome_pill: outcomePill(msg), outcome_at: msg.outcome_at ?? null, outcome_note: msg.outcome_note ?? null,
+    replied_from: msg.replied_from ?? null,
     gmail_url: `https://mail.google.com/mail/?authuser=${encodeURIComponent(box.email_address)}#all/${msg.gmail_thread_id}`,
   }
 
@@ -207,7 +216,9 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
 }
 
 export interface Learning {
-  mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number }>
+  mailboxes: Array<{ id: string; email_address: string; drafted: number; approved: number; edited: number; rejected: number; needs_person: number
+    /** q49: No reply needed decisions in the same 30 days (hub_mail_messages.outcome); 0 before hub_257 */
+    no_reply_needed: number }>
   lessons: Array<{ id: string; mailbox: string; lesson: string; status: string; at: string | null; is_pinned: boolean; retired: boolean }>
   corrections: Array<{ id: string; mailbox: string; from_address: string | null; subject: string | null; agent_priority: string | null; user_priority: string
     agent_category: string | null; user_category: string; reason: string | null; by: 'you' | 'teammate'; at: string }>
@@ -225,6 +236,7 @@ export async function learning(v: InboxViewer, now: number): Promise<Learning> {
   const since = new Date(now - 30 * DAY).toISOString()
 
   const { data: recent } = await db.from('hub_drafts').select('connection_id, status, draft_shape').in('connection_id', ids).gte('created_at', since).limit(2000)
+  const noReply = await noReplyCounts(db, ids, since)
   for (const b of boxes) {
     const rows = ((recent ?? []) as any[]).filter((r) => r.connection_id === b.id && r.status !== 'skipped')
     const edited = (r: any) => r.status === 'edited' || (r.status === 'sent' && r.draft_shape?.edited === true)
@@ -235,6 +247,7 @@ export async function learning(v: InboxViewer, now: number): Promise<Learning> {
       edited: rows.filter(edited).length,
       rejected: rows.filter((r) => r.status === 'rejected').length,
       needs_person: rows.filter((r) => r.status === 'needs_person').length,
+      no_reply_needed: noReply.get(b.id) ?? 0,
     })
   }
 
