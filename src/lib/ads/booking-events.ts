@@ -24,7 +24,7 @@ import {
   BOOKING_EVENT_KINDS, BOOKING_EVENT_SOURCE, BOOKING_KIND_STAGE, UNIVERSITY_CONTACT_SOURCE, SETTINGS_KEY, TAGS, UTM_KEYS,
   BOOKING_ID_PREFIX, BOOKING_SYNC_SOURCE, PLATFORM_SYNC_SOURCE, DISCOVERY_APPOINTMENT_TYPES, HELD_STATUSES, CONFIRMED_STATUSES,
   CANCELLED_STATUSES, NO_SHOW_STATUSES, NOT_A_BOOKING_STATUSES, DEFAULT_CALL_MINUTES, ATTRIBUTION,
-  hookFromUtm, hookTags, storedExternalId, bookingExternalId, paymentExternalId, isPhase1Product, paidNetCents,
+  hookFromUtm, hookTags, hookCodes, storedExternalId, bookingExternalId, paymentExternalId, isPhase1Product, paidNetCents,
   type UniversityBookingEvent, type PipelineStageName, type HubCyySettings,
 } from '@/lib/ads/contract'
 import { personKeys } from '@/lib/contacts/same-person'
@@ -134,6 +134,8 @@ export interface BookingFacts {
   routeKeys: string[]
   /** stage id by name */
   stageIds: Partial<Record<PipelineStageName, string>>
+  /** hub_cyy.extra_hook_codes (hookFromUtm reads them with HOOK_CODES); absent is none */
+  extraHookCodes?: readonly string[]
 }
 
 export interface BookingPlan {
@@ -160,7 +162,7 @@ export interface BookingPlan {
 
 /** Pure: everything one University event writes, given what is already there. `nowIso` is the time the Hub received it. */
 export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: BookingFacts, nowIso: string): BookingPlan {
-  const hook = hookFromUtm(ev.utm_content)
+  const hook = hookFromUtm(ev.utm_content, f.extraHookCodes ?? [])
   const want = Array.from(new Set([TAGS.campaign, ...(f.attribution ? [] : hookTags(hook)), ...(ev.kind === 'no_show' ? [TAGS.noShow] : [])]))
   const have = f.contact?.tags ?? []
   const tagsToAdd = f.contact ? want.filter((t) => !have.includes(t)) : []
@@ -342,8 +344,14 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
   const bookedRow = mine.find((r) => r.event === 'booked')
   const { data: routes, error: rErr } = await db.from('campaign_routes').select('source_key').eq('org_id', orgId).eq('active', true)
   if (rErr) throw fail('campaign_routes', rErr)
+  // the same hook codes as the Klaviyo import (one function, hookFromUtm); an invalid extra code is left out here, so an
+  // event is never refused for it
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  if (sErr) throw fail('org_settings', sErr)
+  const extraHookCodes = hookCodes((setRow as any)?.setting_value?.extra_hook_codes)
 
   const plan = planBookingEvent(ev, orgId, {
+    extraHookCodes,
     contact, attribution, card,
     booked: bookedRow ? { id: bookedRow.id, metadata: bookedRow.metadata ?? {} } : null,
     has: { held: mine.some((r) => r.event === 'held'), enrolled: mine.some((r) => r.event === 'enrolled') },

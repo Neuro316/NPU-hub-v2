@@ -646,3 +646,35 @@ export async function writeParticipantImport(db: SupabaseClient, orgId: string, 
   }
   return res
 }
+
+/** One row of the giveaway eligible list (the attendance tab's "Download eligible list"). */
+export interface EligibleRow { name: string; email: string | null; minutes: number | null; stayed_to_end: boolean }
+
+/**
+ * Reads only: the contacts tagged giveaway_eligible that have this meeting's attended row, with name, email, minutes
+ * and stayed to end, sorted by name. A list only: it picks nothing (the winner is not drawn by the Hub, Cameron,
+ * Dec 4 2026). Staff only, through the attendance write's answer; never logged.
+ */
+export async function eligibleList(db: SupabaseClient, orgId: string, meetingId: string): Promise<EligibleRow[]> {
+  const att = new Map<string, Record<string, unknown>>()
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await (db.from('ad_events').select('contact_id, metadata').eq('org_id', orgId).eq('event', 'attended')
+      .eq('external_id', `zoom:${meetingId}`) as any).order('contact_id').range(from, from + 999)
+    if (error) throw fail('ad_events', error)
+    ;((data ?? []) as any[]).forEach((r) => att.set(r.contact_id, r.metadata ?? {}))
+    if ((data ?? []).length < 1000) break
+  }
+  const out: EligibleRow[] = []
+  for (const ch of chunks(Array.from(att.keys()), 200)) {
+    const { data, error } = await db.from('contacts').select('id, first_name, last_name, email, tags').in('id', ch)
+    if (error) throw fail('contacts', error)
+    for (const c of (data ?? []) as any[]) {
+      if (!((c.tags ?? []) as string[]).includes(TAGS.giveawayEligible)) continue
+      const m = att.get(c.id) ?? {}
+      const minutes = Number(m.minutes)
+      out.push({ name: [c.first_name, c.last_name].map((s: unknown) => String(s ?? '').trim()).filter((s: string) => s && s !== 'Unknown').join(' '),
+        email: c.email ?? null, minutes: Number.isFinite(minutes) ? minutes : null, stayed_to_end: m.stayed_to_end === true })
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name))
+}

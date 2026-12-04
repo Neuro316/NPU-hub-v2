@@ -2,16 +2,17 @@
 
 // Ads dashboard (superadmin only), URL /analytics/ads. Choose Your Year, Dec 15 2026. Reads /api/analytics/ads: the
 // Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H6, W1) with Meta-reported leads,
-// the earlier and other campaigns, the import status and email health per send. Speed to first call comes next.
+// the earlier and other campaigns, the import status, the Broadcasts section and email health per send.
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
-import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, type HubAds, type AdLine } from '@/lib/ads/roi'
-import { byHookCsv, byAdCsv, download } from './export'
+import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, type HubAds, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
+import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
+import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
 
-interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null }
+interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null; clicks: number; link_over_clicks: number }
 interface Send {
   name: string; kind: string; source_id: string | null; step_id: string | null; first_sent_at: string; last_sent_at: string
   sent: number; delivered: number; open_rate: number | null; click_rate: number | null; complaints: number; complaint_rate: number | null
@@ -21,9 +22,10 @@ interface Run { started_at: string; finished_at: string | null; ok: boolean | nu
 interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
-  ads: AdLine[]; campaigns: CampaignSpend[]
+  ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }; no_leads: NoLeadFlag[]
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
+  broadcasts?: BroadcastsBlock; email_in_broadcasts?: number
 }
 
 const ERROR = '#dc2626'
@@ -58,6 +60,12 @@ function SpeedTile({ entry }: { entry: ScorecardEntry | undefined }) {
   )
 }
 
+/** "No leads recorded since <date>" beside a flagged campaign's line (fix 4); nothing for any other campaign. */
+function NoLeadMark({ flags, campaign }: { flags: NoLeadFlag[]; campaign: string | null }) {
+  const f = flags.find((x) => (x.campaign_name ?? '') === (campaign ?? ''))
+  return f ? <span className="block text-[10px] font-semibold" style={{ color: ERROR }}>No leads recorded since {day(f.since)}</span> : null
+}
+
 function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
     <div className="bg-white border border-gray-100 rounded-xl p-4">
@@ -69,6 +77,12 @@ function Tile({ label, value, sub }: { label: string; value: string; sub?: strin
 }
 
 const TH = 'text-[10px] text-gray-500 font-medium uppercase tracking-wider text-right px-2 py-2 whitespace-nowrap'
+// Meta's own words for the two fields (marketing-api/reference/ad-account/insights, read Dec 4 2026)
+const LINK_OVER_CLICKS_HELP = 'Link clicks above clicks: Meta reported more link clicks than clicks on that many ad-days. Meta defines clicks as "The number of clicks on your ads." and inline link clicks (the link clicks here) as "The number of clicks on links to select destinations or experiences, on or off Facebook-owned properties. Inline link clicks use a fixed 1-day-click attribution window." The two are counted separately by Meta, so link CTR (link clicks over impressions) and the totals are shown as Meta reported them.'
+/** Link CTR, with a mark when Meta reported more link clicks than clicks on any ad-day of the line. */
+function LinkCtr({ l }: { l: Pick<Line, 'link_ctr' | 'link_over_clicks'> }) {
+  return <>{pct(l.link_ctr)}{l.link_over_clicks > 0 && <span className="text-[9px] text-gray-500 align-super" title={LINK_OVER_CLICKS_HELP}> link clicks above clicks, {l.link_over_clicks} {l.link_over_clicks === 1 ? 'day' : 'days'}</span>}</>
+}
 const TD = 'text-xs text-np-dark text-right px-2 py-1.5 whitespace-nowrap'
 
 function SpendCells({ l }: { l: Line }) {
@@ -76,7 +90,7 @@ function SpendCells({ l }: { l: Line }) {
     <>
       <td className={TD}>{usd(l.spend)}</td>
       <td className={TD}>{int(l.impressions)}</td>
-      <td className={TD}>{pct(l.link_ctr)}</td>
+      <td className={TD}><LinkCtr l={l} /></td>
       <td className={TD}>{usd(l.cpm)}</td>
       <td className={TD}>{pct(l.hold_rate)}</td>
       <td className={TD}>{freq(l.frequency)}</td>
@@ -124,9 +138,9 @@ export default function AdsDashboardPage() {
   const [running, setRunning] = useState(false)
   const [runMsg, setRunMsg] = useState<string | null>(null)
   const [lastFile, setLastFile] = useState<string | null>(null)
-  const exportCsv = (which: 'hook' | 'ad') => {
+  const exportCsv = (which: 'hook' | 'ad' | 'broadcasts') => {
     if (!data) return
-    const f = which === 'hook' ? byHookCsv(data) : byAdCsv(data)
+    const f = which === 'hook' ? byHookCsv(data) : which === 'ad' ? byAdCsv(data) : byBroadcastCsv(data)
     download(f.name, f.csv); setLastFile(f.name)
   }
 
@@ -162,7 +176,11 @@ export default function AdsDashboardPage() {
 
   if (allowed === false) return <div className="p-6 text-sm text-gray-500">The Ads dashboard is for superadmins.</div>
 
-  const alerts = data?.email.filter((s) => s.alert) ?? []
+  const noLeadBanner = (data?.no_leads ?? []).filter((f) => f.banner)
+  const alerts = [
+    ...(data?.email.filter((s) => s.alert).map((s) => `${s.name} (above ${pct(data!.settings.complaint_alert_rate, 1)})`) ?? []),
+    ...(data?.broadcasts?.state === 'ready' ? data.broadcasts.rows.filter((r) => r.complaint_alert).map((r) => `broadcast ${r.name} (above ${pct(r.complaint_threshold, 2)})`) : []),
+  ]
   return (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -188,10 +206,13 @@ export default function AdsDashboardPage() {
       </div>
       {runMsg && <p className="text-[11px] text-gray-600">{runMsg}</p>}
 
-      {alerts.length > 0 && (
+      {(alerts.length > 0 || noLeadBanner.length > 0) && (
         <div className="rounded-xl p-3 text-xs flex items-start gap-2 border" style={{ color: ERROR, borderColor: ERROR }}>
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-          <span>Complaint rate above {pct(data!.settings.complaint_alert_rate, 1)} on: {alerts.map((a) => a.name).join(', ')}.</span>
+          <div className="space-y-0.5">
+            {alerts.length > 0 && <p>Complaint rate alert on: {alerts.join(', ')}.</p>}
+            {noLeadBanner.map((f) => <p key={f.campaign_name ?? ''}>{f.campaign_name ?? '(no campaign name)'}: landing page views but no leads recorded since {day(f.since)}. Check the pixel&apos;s Lead event.</p>)}
+          </div>
         </div>
       )}
       {err && <p className="text-xs" style={{ color: ERROR }}>{err}</p>}
@@ -200,6 +221,8 @@ export default function AdsDashboardPage() {
       {data && (
         <>
           <WebinarScorecard entries={data.scorecard ?? []} windowDays={data.settings.attribution_window_days} />
+
+          <BroadcastsSection block={data.broadcasts} onExport={() => exportCsv('broadcasts')} lastFile={lastFile} />
 
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             <SpeedTile entry={data.scorecard?.[0]} />
@@ -220,7 +243,9 @@ export default function AdsDashboardPage() {
                 <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><SpendCells l={data.totals} /></tr>
               </tbody>
             </table>
-            <p className="text-[10px] text-gray-400 mt-2">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
+            <p className="text-[11px] text-gray-500 mt-2">Left out: {usd(data.left_out.amount)} in {int(data.left_out.campaigns)} {data.left_out.campaigns === 1 ? 'campaign' : 'campaigns'} matching the exclude list ({data.settings.campaign_name_exclude.length ? data.settings.campaign_name_exclude.join(', ') : 'empty'}), {day(data.since)} to {day(data.until)}. They are in no table, total or export on this page.</p>
+            <p className="text-[10px] text-gray-400 mt-1">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
+            <p className="text-[10px] text-gray-400 mt-1">{LINK_OVER_CLICKS_HELP}</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
@@ -247,23 +272,23 @@ export default function AdsDashboardPage() {
                       <td className={`${TD} text-left`}>{a.ad_name ?? a.ad_id}</td>
                       <td className={`${TD} text-left`}>{a.row}</td>
                       <td className={`${TD} text-left`}>{a.adset_name ?? DASH}</td>
-                      <td className={`${TD} text-left`}>{a.campaign_name ?? DASH}</td>
+                      <td className={`${TD} text-left`}>{a.campaign_name ?? DASH}<NoLeadMark flags={data.no_leads} campaign={a.campaign_name} /></td>
                       <td className={TD}>{usd(a.spend)}</td>
                       <td className={TD}>{int(a.impressions)}</td>
-                      <td className={TD}>{pct(a.link_ctr)}</td>
+                      <td className={TD}><LinkCtr l={a} /></td>
                       <td className={TD}>{pct(a.hold_rate)}</td>
                       <td className={TD}>{freq(a.frequency)}</td>
                       <td className={TD}>{int(a.leads_reported)}</td>
                       <td className={TD}>{usd(a.cost_per_lead)}</td>
                       <td className={TD}>{day(a.first_day)} to {day(a.last_day)}</td>
-                      <td className={TD}>{a.live ? 'live' : 'not live'}</td>
+                      <td className={TD}>{a.live === 'no recent import' ? <span className="text-gray-400 italic">no recent import</span> : a.live}</td>
                       <td className={`${TD} text-left`}>{a.marks.length ? a.marks.join(', ') : DASH}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
-            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend on either of the last two days in the table.</p>
+            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend today or yesterday, New York time; when the newest import is more than {STALE_IMPORT_HOURS} hours old the column reads no recent import instead.</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
@@ -273,12 +298,13 @@ export default function AdsDashboardPage() {
                 <thead><SpendHead first="Campaign" /></thead>
                 <tbody>
                   {data.baseline.map((b) => (
-                    <tr key={b.campaign_name} className="border-b border-gray-50"><td className={`${TD} text-left`}>{b.campaign_name}</td><SpendCells l={b} /></tr>
+                    <tr key={b.campaign_name} className="border-b border-gray-50"><td className={`${TD} text-left`}>{b.campaign_name}<NoLeadMark flags={data.no_leads} campaign={b.campaign_name === '(no campaign name)' ? null : b.campaign_name} /></td><SpendCells l={b} /></tr>
                   ))}
                   <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total (not in the hook total)</td><SpendCells l={data.baselineTotal} /></tr>
                 </tbody>
               </table>
             )}
+            <p className="text-[10px] text-gray-400 mt-2">No leads recorded since: a campaign whose last {NOLEAD_DAYS} days with spend hold {NOLEAD_VIEWS} or more landing page views and no Meta-reported lead, read over the last 90 days. The date is the day after its last day with a lead, or its first day with spend if it never had one. The banner names only those that spent in the last {NOLEAD_RECENT_DAYS} days.</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
@@ -310,7 +336,7 @@ export default function AdsDashboardPage() {
                 </tbody>
               </table>
             )}
-            <p className="text-[10px] text-gray-400 mt-2">Unsubscribes are not stamped on a send, so a contact counts against the last send before they unsubscribed. Choose Your Year emails go from Klaviyo and are not here.</p>
+            <p className="text-[10px] text-gray-400 mt-2">Unsubscribes are not stamped on a send, so a contact counts against the last send before they unsubscribed. Choose Your Year emails go from Klaviyo and are not here. Messages of the broadcasts listed under Broadcasts are counted there, not here{data.email_in_broadcasts ? ` (${int(data.email_in_broadcasts)} in this range)` : ''}.</p>
           </div>
           {data.truncated && <p className="text-[10px] text-gray-400">Some rows were left out of this view because the range is very large.</p>}
 

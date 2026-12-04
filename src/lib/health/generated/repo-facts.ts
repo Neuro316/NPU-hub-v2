@@ -79,6 +79,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_258_mail_reopened_at',
     'hub_259_broadcast_preview_text',
     'hub_260_campaign_cap_exempt',
+    'hub_261_followup_drafts',
     'shipit_projects'
   ],
   guards: [
@@ -177,6 +178,7 @@ export const REPO_FACTS: RepoFacts = {
     '257',
     '258',
     '259',
-    '260'
+    '260',
+    '261'
   ]
 }

@@ -4,6 +4,7 @@
 // 'hub_lifecycle'), find the people left waiting on us, raise each once as a card in "Follow-ups to review", move
 // cards to Done when the situation clears on its own, and once a day after 8 AM ET DM the fix suggestions
 // (src/lib/touchpoints). From 8 AM ET it also posts the unanswered text alert to #np-follow-ups (text-alerts.ts).
+// q35 Part 2: each open card without one gets its follow-up drafted (followup.ts); nothing is sent by this cron.
 // Does nothing until hub_245 is applied. Fails closed on CRON_SECRET.
 //
 // Two by-hand modes, same CRON_SECRET, run nothing else:
@@ -21,6 +22,7 @@ import { getOrgTwilioConfig } from '@/lib/twilio-org'
 import { runTouchpoints, runTextAlerts } from '@/lib/touchpoints/run'
 import { FOLLOW_UPS_CHANNEL } from '@/lib/touchpoints/text-alerts'
 import { checkChannel, postToChannel } from '@/lib/touchpoints/slack-channel'
+import { followupDeps } from '@/lib/touchpoints/followup-live'
 
 export const dynamic = 'force-dynamic'
 export const fetchCache = 'force-no-store'
@@ -46,6 +48,8 @@ export async function GET(req: NextRequest) {
       return {
         db, orgId: o.org_id, now: Date.now(), enrolledPipeline: cfg.enrolledPipeline, owner: cfg.assignee ?? DEFAULT_OWNER, hubUrl: HUB_URL,
         isTest: (c: any) => filter.isTestContact(c), slack: realSenders.slack, slackChannel: postToChannel, lines,
+        // q35 Part 2: each card's follow-up is drafted (never sent) right after it is raised
+        followups: followupDeps(db),
       }
     }
     if (sp.get('text_alerts') === 'dry') {

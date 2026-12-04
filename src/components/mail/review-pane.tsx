@@ -11,10 +11,12 @@
 // the people the owner listed under Also visible to; anyone else sees a line saying so. A closed email shows its outcome.
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronUp, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, RotateCcw, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Lightbulb, Loader2, Pencil, PenLine, RefreshCw, RotateCcw, X } from 'lucide-react'
 import { handledFromPane, markStatus, type StatusResult } from '@/lib/mail/handled-client'
 import { PriorityPill, type Priority, type PrioritySaved } from './priority-pill'
 import { NoReplyNeeded, OUTCOME_STYLE } from './no-reply-needed'
+import { EmailBody } from './email-body'
+import { EMAIL_FOLDED_BY_DEFAULT } from '@/lib/mail/email-html'
 
 interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
@@ -62,6 +64,8 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   const [thread, setThread] = useState<ThreadMessage[] | null>(null)
   const [threadNote, setThreadNote] = useState<string | null>(null)
   const [wholeThread, setWholeThread] = useState(false)
+  // hub-ops inbox 002: the email section starts folded, so the card opens on the draft (per card, in the browser only)
+  const [emailFolded, setEmailFolded] = useState(EMAIL_FOLDED_BY_DEFAULT)
 
   const load = useCallback(async () => {
     setError(null)
@@ -73,7 +77,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   useEffect(() => { setPane(null); setMode('view'); setLearned(false); setNote(''); setChip(null); setLine(''); load() }, [load])
   useEffect(() => {
     let live = true
-    setThread(null); setThreadNote(null); setWholeThread(false)
+    setThread(null); setThreadNote(null); setWholeThread(false); setEmailFolded(EMAIL_FOLDED_BY_DEFAULT)
     ;(async () => {
       const res = await fetch(`/api/mail/messages/${messageId}?view=thread`, { cache: 'no-store' }).catch(() => null)
       const data = res ? await res.json().catch(() => ({})) : {}
@@ -192,19 +196,28 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
             <p className="text-[11px] text-gray-500 mt-2"><span className="font-medium text-gray-600">Why this priority:</span> {pane.email.why_priority}</p>
           </div>
 
-          {/* q49: the email in full, and the whole thread on request, read from Gmail now (never stored) */}
+          {/* q49: the email in full, and the whole thread on request, read from Gmail now (never stored). Folded by
+              default behind its header line (sender, subject, time); one click opens it (hub-ops inbox 002) */}
           <div className={section}>
-            <div className="flex items-center justify-between mb-2">
-              <p className={heading + ' mb-0'}>The email</p>
-              {thread && thread.length > 1 && (
+            <div className={`flex items-center justify-between gap-2 ${emailFolded ? '' : 'mb-2'}`}>
+              <button onClick={() => setEmailFolded(f => !f)} aria-expanded={!emailFolded} className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                title={emailFolded ? 'Show the email' : 'Fold the email'}>
+                {emailFolded ? <ChevronRight size={12} className="shrink-0 text-gray-400" /> : <ChevronDown size={12} className="shrink-0 text-gray-400" />}
+                <span className={heading + ' mb-0 shrink-0'}>The email</span>
+                <span className="min-w-0 truncate text-[11px] text-gray-500">
+                  <span className="font-medium text-np-dark">{pane.email.from_name || pane.email.from_address || 'Unknown'}</span>
+                  {' · '}{pane.email.subject || '(no subject)'}{' · '}{new Date(pane.email.received_at).toLocaleString()}
+                </span>
+              </button>
+              {!emailFolded && thread && thread.length > 1 && (
                 <button onClick={() => setWholeThread(w => !w)} className="flex items-center gap-1 text-[11px] text-np-blue hover:underline">
                   {wholeThread ? <><ChevronUp size={11} /> This email only</> : <><ChevronDown size={11} /> Show the whole thread ({thread.length})</>}
                 </button>
               )}
             </div>
-            {!thread && !threadNote && <p className="flex items-center gap-1.5 text-xs text-gray-400"><Loader2 size={11} className="animate-spin" /> Reading it from Gmail...</p>}
-            {threadNote && <p className="text-xs text-gray-500">{threadNote}</p>}
-            {thread && (() => {
+            {!emailFolded && !thread && !threadNote && <p className="flex items-center gap-1.5 text-xs text-gray-400"><Loader2 size={11} className="animate-spin" /> Reading it from Gmail...</p>}
+            {!emailFolded && threadNote && <p className="text-xs text-gray-500">{threadNote}</p>}
+            {!emailFolded && thread && (() => {
               const shown = wholeThread ? thread : thread.filter(x => x.is_this).slice(0, 1)
               const list = shown.length ? shown : thread.slice(-1)
               return (
@@ -215,7 +228,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
                         <p><span className="text-gray-400">From</span> {x.from_name ? `${x.from_name} (${x.from_address ?? ''})` : x.from_address ?? 'Unknown'}</p>
                         {x.date && <p><span className="text-gray-400">Date</span> {new Date(x.date).toLocaleString()}</p>}
                       </div>
-                      <p className="px-3 py-3 text-xs text-np-dark whitespace-pre-wrap break-words">{x.body || '(no text)'}</p>
+                      <EmailBody html={x.html ?? null} htmlFull={x.html_full ?? null} hasQuote={!!x.has_quote} text={x.body} />
                     </div>
                   ))}
                 </div>
@@ -365,7 +378,8 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
   )
 }
 
-interface ThreadMessage { id: string; from_name: string | null; from_address: string | null; to: string | null; date: string | null; subject: string | null; body: string; is_this: boolean }
+interface ThreadMessage { id: string; from_name: string | null; from_address: string | null; to: string | null; date: string | null; subject: string | null; body: string; is_this: boolean
+  html?: string | null; html_full?: string | null; has_quote?: boolean }
 
 export const BADGE_STYLE: Record<string, string> = {
   'Draft ready': 'bg-np-blue/5 text-np-blue border-np-blue/10',

@@ -8,7 +8,9 @@
 //   registrants_preview    pulls the meeting's approved registrants and plans; writes nothing
 //   registrants_write      pulls again, refuses when the list differs from the preview (preview_hash), then writes
 //   participants_preview   source 'zoom' (the participant report) or 'csv' (an uploaded participant CSV); writes nothing
-//   participants_write     the same input again (preview_hash must match), then writes
+//   participants_write     the same input again (preview_hash must match), then writes, then the call-task step (only a
+//                          qualified lead gets a task: attended and Q2 ready now or in the next few months), and answers
+//                          the giveaway eligible list for the screen's "Download eligible list" (a list only; it picks nothing)
 // The meeting id is always hub_cyy.meeting_id, read at run time.
 // ENVIRONMENT: every write re-derives the project on the server (serverProject) and asks writeGate: nonprod writes;
 // production only with confirm === 'PRODUCTION' typed on the screen; an unknown project never.
@@ -21,7 +23,7 @@ import { serverProject } from '@/lib/ads/klaviyo-import'
 import { listRegistrants, participantReport, connectionTest, configured, ZoomError } from '@/lib/ads/zoom'
 import {
   loadCyySettings, planRegistrantSync, writeRegistrantSync, planParticipantImport, writeParticipantImport, readParticipantCsv,
-  fromApi, offsetOf, type PRow,
+  fromApi, offsetOf, eligibleList, type PRow,
 } from '@/lib/ads/zoom-import'
 import { planCallTasks, writeCallTasks } from '@/lib/ads/call-tasks'
 
@@ -83,7 +85,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       if (action === 'registrants_preview') {
         // a new Zoom registrant has no phone, so only matched contacts can get a call task here
         const ct = plan.problem ? null : await planCallTasks(ctx.db, orgId, settings, matched)
-        return NextResponse.json({ ok: true, ...view, call_tasks: ct ? { off: ct.off, would_create: ct.rows.length, blocked: ct.blocked } : null })
+        return NextResponse.json({ ok: true, ...view, call_tasks: ct ? { off: ct.off, would_create: ct.rows.length, blocked: ct.blocked, would_close: ct.close.length } : null })
       }
       if (body?.preview_hash !== hash) return bad('The Zoom registrant list changed since the preview. Preview it again, then write.', view)
       if (plan.problem) return NextResponse.json({ error: view.problem_text, ...view }, { status: 409 })
@@ -92,8 +94,8 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       console.info(`[zoom-intake] registrants wrote org=${orgId} created=${result.contactsCreated} filled=${result.idsFilled} leads=${result.leadEvents} cards=${result.cardsPlaced} errors=${result.errors.length}`)
       const ct = await planCallTasks(ctx.db, orgId, settings, [...matched, ...result.createdIds])
       const tasks = await writeCallTasks(ctx.db, ct)
-      console.info(`[zoom-intake] call tasks org=${orgId} created=${tasks.created} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
-      return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, errors: tasks.errors } })
+      console.info(`[zoom-intake] call tasks org=${orgId} created=${tasks.created} closed=${tasks.closed} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
+      return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, closed: tasks.closed, errors: tasks.errors } })
     }
 
     // participants
@@ -120,13 +122,22 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null, blocked_by: plan.blockedBy, summary: plan.summary,
       warnings: plan.warnings, report_end: plan.end, drawing_time: settings.drawing_time, unmatched: plan.unmatched }
     console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} attended=${plan.summary.attended} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
-    if (action === 'participants_preview') return NextResponse.json({ ok: true, ...view })
+    // the people this write marks attended: the call-task step treats them as attended in the preview
+    const attendedNow = plan.plans.filter((p) => p.attended && p.contactId).map((p) => p.contactId as string)
+    if (action === 'participants_preview') {
+      const ct = plan.problem ? null : await planCallTasks(ctx.db, orgId, settings, attendedNow, { attendedNow })
+      return NextResponse.json({ ok: true, ...view, call_tasks: ct ? { off: ct.off, would_create: ct.rows.length, blocked: ct.blocked, would_close: ct.close.length } : null })
+    }
     if (body?.preview_hash !== hash) return bad('This is not the report you previewed. Preview it again, then write.', view)
     if (plan.problem) return NextResponse.json({ error: view.problem_text, ...view }, { status: 409 })
     if (plan.blockedBy.length) return NextResponse.json({ error: 'A campaign route listens on giveaway_eligible or an attendance stage, so writing would enroll people. Turn those routes off first.', ...view }, { status: 409 })
     const result = await writeParticipantImport(ctx.db, orgId, plan)
     console.info(`[zoom-intake] participants wrote org=${orgId} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} errors=${result.errors.length}`)
-    return NextResponse.json({ ok: true, ...view, result })
+    const ct = await planCallTasks(ctx.db, orgId, settings, attendedNow)
+    const tasks = await writeCallTasks(ctx.db, ct)
+    console.info(`[zoom-intake] call tasks org=${orgId} created=${tasks.created} closed=${tasks.closed} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
+    const eligible = await eligibleList(ctx.db, orgId, meeting)
+    return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, closed: tasks.closed, errors: tasks.errors }, eligible })
   } catch (e) {
     const code = e instanceof ZoomError ? e.code : 'ERROR'
     console.error(`[zoom-intake] ${action} org=${orgId} failed: ${e instanceof ZoomError ? e.code : (e as Error).message}`)
