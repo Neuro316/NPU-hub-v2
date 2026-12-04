@@ -10,6 +10,13 @@ import type { SendPolicy } from '@/lib/marketing/policy'
 /** One invocation processes at most this many rows: the engine's own per-run limit (processCampaignSteps limit 25). */
 export const CHUNK_SIZE = 25
 
+/**
+ * One invocation stops starting new rows once this much time has passed, and returns what remains. A route has 60 s;
+ * a gate check measured about 1 s per contact on nonprod (report 008), so 25 rows may not fit. Rows it does not reach
+ * stay released and unclaimed for the next invocation.
+ */
+export const TIME_BUDGET_MS = 40_000
+
 export type BroadcastStatus = 'draft' | 'dry_run' | 'scheduled' | 'sending' | 'paused' | 'sent'
 export type BroadcastKind = 'one_off' | 'newsletter'
 export type RowStatus = 'pending' | 'denied' | 'deferred' | 'dry_run' | 'sending' | 'sent' | 'skipped' | 'failed' | 'suppressed' | 'bounced'
@@ -140,6 +147,8 @@ export interface BroadcastStore {
   /** Conditional update: applies only while the status is one of fromStatus. True when one row changed. */
   patchBroadcast(id: string, patch: Partial<Broadcast>, fromStatus: BroadcastStatus[]): Promise<boolean>
   getStep(b: Broadcast): Promise<StepCopy | null>
+  /** the org's discovery booking link, through the function engine.ts uses (checkout-link.ts discoveryBookingUrl) */
+  bookingUrl(orgId: string): Promise<string | null>
 
   /** One pending row per contact; an existing (broadcast_id, contact_id) is left alone. Returns rows added. */
   insertPending(broadcastId: string, orgId: string, contactIds: string[]): Promise<number>

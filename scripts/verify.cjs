@@ -69,7 +69,7 @@ const HARNESSES = [
   { file: 'scripts/comms/comms-tamper.cjs', selectors: ['privateopen', 'body', 'browserread', 'lifecycleall', 'nomerged', 'noalt', '1'] },
   { file: 'scripts/metrics/touch-tamper.cjs', selectors: ['sharedonly', 'readbody', 'countdry', 'nodelivered', 'tilebefore', 'stlimport', 'tilelength', 'tileimport', 'alertimport', '1'] },
   { file: 'scripts/lifecycle/lifecycle-tamper.cjs', selectors: ['liveany', 'leadnostage', 'tagover', 'phasemix', 'backward', 'coachbuys', 'closeall', 'early', 'idle4', 'dryapply', 'scanimport', '1'] },
-  { file: 'scripts/campaigns/broadcast-tamper.cjs', selectors: ['bc_gate', 'bc_dry', 'bc_dupe', 'bc_batch', 'bc_pause', 'bc_paused', 'bc_deny', 'bc_exclude', 'bc_counts', '1'] },
+  { file: 'scripts/campaigns/broadcast-tamper.cjs', selectors: ['bc_gate', 'bc_dry', 'bc_dupe', 'bc_batch', 'bc_pause', 'bc_paused', 'bc_deny', 'bc_exclude', 'bc_counts', 'bc_cron', '1'] },
   { file: 'scripts/ads/ingest-tamper.cjs', selectors: ['dedupe', 'first-touch', 'consent-never-downgraded', 'hook-from-ad-name', 'attended-threshold', 'stayed-to-end', 'klaviyo-row-mapping', 'hook-from-utm', 'import-never-enrolls', 'giveaway-eligible', 'test-profile-skipped', 'consent-shown-text', 'env-guard', 'zoom-direct-plan', 'one-lead-per-contact', 'participant-match', 'report-end-not-now', 'attended-upgrade-only-forward', 'events-auth', 'booking-contact-resolve', 'booking-event-map', 'stage-move-skipped-on-route', 'call-task-eligibility', 'call-queue-order', 'call-outcome-effects', '1'] },
   { file: 'scripts/ads/analytics-tamper.cjs', selectors: ['rowparse', 'w1first', 'baseline', 'include', 'divzero', 'leadaction', 'upsertkey', 'nygate', 'complaint', 'settings', 'tokenleak', 'window', 'once', 'rowsource', 'qualified', 'closerate', 'webspend', 'hooksum', '1'] },
 ]
@@ -94,7 +94,7 @@ report(mc.code === 0, `metrics-check${mc.code ? `\n${mc.out.split('\n').filter((
 
 const g = run(process.execPath, ['scripts/guards/run-guards.cjs'])
 report(g.code === 0, `guards${g.code ? `\n${g.out.split('\n').filter((l) => /FAIL|NEW|RED/.test(l)).join('\n')}` : ''}`)
-for (const t of ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7']) {
+for (const t of ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7', 'G8']) {
   const r = run(process.execPath, ['scripts/guards/run-guards.cjs'], { TAMPER: t })
   report(r.code === 3, `guards TAMPER=${t} must exit 3 (got ${r.code})`)
 }

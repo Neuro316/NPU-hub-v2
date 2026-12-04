@@ -4,7 +4,22 @@
 import type { Broadcast, Counters, DryRunCounts, LinkedSend, Phase, RowStatus, TallyRow } from './types'
 
 /** The merge tags the renderer (src/lib/crm-server.ts resolveMergeTags) fills for a broadcast. No others. */
-export const BROADCAST_MERGE_TAGS = ['first_name', 'last_name', 'email', 'phone', 'org_name'] as const
+export const BROADCAST_MERGE_TAGS = ['first_name', 'last_name', 'email', 'phone', 'org_name', 'discovery_booking_url'] as const
+
+/** {{discovery_booking_url}} in any spacing. Only the exact token is filled (links.ts applyLinks), so any other
+ *  spelling would go out blank: the draft check refuses it and the send path skips a message that still has one. */
+export const BOOKING_TAG_ANY = /\{\{\s*discovery_booking_url\s*\}\}/g
+
+/** True when the copy writes the booking tag with spaces inside the braces. */
+export function bookingTagSpaced(subject: string | null, body: string | null): boolean {
+  const text = `${subject ?? ''}\n${body ?? ''}`
+  return (text.match(BOOKING_TAG_ANY) ?? []).some((t) => t !== '{{discovery_booking_url}}')
+}
+
+/** Rule, Dec 2 2026: every booking link comes from the University; no LeadConnector links in anything. */
+export function hasLeadConnectorLink(subject: string | null, body: string | null): boolean {
+  return /leadconnectorhq\.com/i.test(`${subject ?? ''}\n${body ?? ''}`)
+}
 
 /** Tags in the copy that a broadcast cannot fill. The renderer would blank them, so they are refused instead. */
 export function unsupportedTags(subject: string | null, body: string | null): string[] {
