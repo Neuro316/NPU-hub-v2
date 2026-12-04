@@ -8,7 +8,7 @@ import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
-import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, type HubAds, type AdLine } from '@/lib/ads/roi'
+import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, type HubAds, type AdLine } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
 
@@ -263,14 +263,14 @@ export default function AdsDashboardPage() {
                       <td className={TD}>{int(a.leads_reported)}</td>
                       <td className={TD}>{usd(a.cost_per_lead)}</td>
                       <td className={TD}>{day(a.first_day)} to {day(a.last_day)}</td>
-                      <td className={TD}>{a.live ? 'live' : 'not live'}</td>
+                      <td className={TD}>{a.live === 'no recent import' ? <span className="text-gray-400 italic">no recent import</span> : a.live}</td>
                       <td className={`${TD} text-left`}>{a.marks.length ? a.marks.join(', ') : DASH}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
-            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend on either of the last two days in the table.</p>
+            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend today or yesterday, New York time; when the newest import is more than {STALE_IMPORT_HOURS} hours old the column reads no recent import instead.</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">

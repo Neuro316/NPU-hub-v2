@@ -77,7 +77,7 @@ export function byAdCsv(d: ExportData, at = new Date()): { name: string; csv: st
   const lines: Cell[][] = [
     ...meta(d, now.stamp),
     ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness'],
-    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live ? 'live' : 'not live', a.marks.join('; ')]),
+    ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live, a.marks.join('; ')]),
   ]
   return { name: `ads-by-ad-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }

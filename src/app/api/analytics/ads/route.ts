@@ -247,8 +247,14 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
       .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported, reach, video_3s_plays')
       .eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since).order('date').order('id').range(a, b))
+    const one = async (col: string, asc: boolean) => {
+      const { data } = await db.from('ad_spend_daily').select(col).eq('org_id', NP_ORG).order(col, { ascending: asc }).limit(1).maybeSingle()
+      return ((data as any)?.[col] ?? null) as string | null
+    }
+    const [lastImportedAt, oldestDate, newestDate] = await Promise.all([one('imported_at', false), one('date', true), one('date', false)])
     const tables = spendTables(spend.rows, settings.campaign_name_include)
-    const ads = adTable(spend.rows, settings.campaign_name_include)
+    // live is measured against today in New York and the newest import, never against the newest date in the rows
+    const ads = adTable(spend.rows, settings.campaign_name_include, { today, lastImportedAt, now: new Date() })
 
     const all90 = await readAll<{ campaign_name: string | null; spend: number | string }>((a, b) => db.from('ad_spend_daily')
       .select('campaign_name, spend').eq('org_id', NP_ORG).eq('platform', 'meta').gte('date', since90).order('id').range(a, b))
@@ -258,11 +264,6 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
       .map(([name, sp]) => ({ campaign_name: name || null, spend: Math.round(sp * 100) / 100, kept: includeCampaign(name || null, settings.campaign_name_include) }))
       .sort((a, b) => b.spend - a.spend)
 
-    const one = async (col: string, asc: boolean) => {
-      const { data } = await db.from('ad_spend_daily').select(col).eq('org_id', NP_ORG).order(col, { ascending: asc }).limit(1).maybeSingle()
-      return ((data as any)?.[col] ?? null) as string | null
-    }
-    const [lastImportedAt, oldestDate, newestDate] = await Promise.all([one('imported_at', false), one('date', true), one('date', false)])
     const { data: runs } = await db.from('job_runs').select('started_at, finished_at, ok, rows_touched, error, detail')
       .eq('job', JOB).order('started_at', { ascending: false }).limit(50)
     const lastRun = (runs ?? [])[0] ?? null

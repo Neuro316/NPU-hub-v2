@@ -391,7 +391,7 @@ const run = (id, cases) => check(id, all(cases), bad(cases))
       ['frequency 3.01 is fatigue watch', mk(0, 0, 0, 3.01), ['Fatigue watch']],
     ])
     const day = (date, reach) => ({ date, ad_id: 'AD1', campaign_name: 'C', adset_name: 'S', ad_name: 'NP_Live_W1_video', spend: 10, impressions: 600, link_clicks: 0, leads_reported: 0, reach, video_3s_plays: null })
-    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], ['c'])
+    const ads = adTable([day('2026-12-04', 300), day('2026-12-05', 100)], ['c'], { today: '2026-12-05', lastImportedAt: '2026-12-05T11:05:00.000Z', now: new Date('2026-12-05T15:00:00.000Z') })
     run('R_FREQ', [
       ['two days, 1200 over 300 plus 100', frequencyAtLeast(1200, [300, 100]), 3],
       ['by ad table', ads[0] && ads[0].frequency, 3],

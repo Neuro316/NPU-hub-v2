@@ -171,6 +171,7 @@ export interface Line {
   frequency: number | null
 }
 
+const DAY_MS = 86_400_000
 const n0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
 const empty = () => ({ spend: 0, impressions: 0, link_clicks: 0, leads_reported: 0 })
 type Sums = ReturnType<typeof empty> & { plays?: number | null; playImpressions?: number; reach?: number[] }
@@ -265,27 +266,54 @@ export function readiness(l: Pick<Line, 'impressions' | 'leads_reported' | 'spen
 
 export interface AdLine extends Line {
   ad_id: string; ad_name: string | null; row: HookRow | 'baseline'; adset_name: string | null; campaign_name: string | null
-  first_day: string; last_day: string; live: boolean; marks: string[]
+  first_day: string; last_day: string; live: LiveState; marks: string[]
+}
+
+// ── live (hub-analytics inbox 007, fix 1) ─────────────────────────────────────────────────────────────────────────
+// Ruled: "live means spend on today or yesterday in New York time. If the newest imported_at is older than 36 hours,
+// show "no recent import" instead of live or not live." today comes from the caller (the route passes the New York
+// date at request time, the harness a fixed one), never from the rows.
+
+export const STALE_IMPORT_HOURS = 36
+export type LiveState = 'live' | 'not live' | 'no recent import'
+export interface LiveClock {
+  /** the New York date at request time, YYYY-MM-DD */
+  today: string
+  /** the newest imported_at in ad_spend_daily, or null when nothing was ever imported */
+  lastImportedAt: string | null
+  now: Date
+}
+
+/** The newest import is recent when it is at most 36 hours before now; exactly 36 hours is still recent. */
+export function importRecent(lastImportedAt: string | null, now: Date): boolean {
+  const at = lastImportedAt ? Date.parse(lastImportedAt) : NaN
+  if (!Number.isFinite(at)) return false
+  return now.getTime() - at <= STALE_IMPORT_HOURS * 3_600_000
+}
+
+/** live: the ad's last day with spend is today or yesterday (New York); no recent import overrides both. */
+export function liveState(lastSpendDay: string, clock: LiveClock): LiveState {
+  if (!importRecent(clock.lastImportedAt, clock.now)) return 'no recent import'
+  const ref = clock.today
+  const yesterday = new Date(Date.parse(`${ref}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10)
+  return !!lastSpendDay && lastSpendDay >= yesterday ? 'live' : 'not live'
 }
 
 /**
  * One line per ad with spend in the rows (already limited to the range), passing the include list, sorted by spend.
- * live: spend on either of the last two days in the table (the newest date any row has, and the day before).
+ * live: see liveState.
  */
-export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], include: readonly string[]): AdLine[] {
+export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], include: readonly string[], clock: LiveClock): AdLine[] {
   const kept = rows.filter((r) => includeCampaign(r.campaign_name, include))
-  const newest = kept.reduce((m, r) => (r.date > m ? r.date : m), '')
-  const prev = newest ? new Date(Date.parse(`${newest}T00:00:00Z`) - DAY_MS).toISOString().slice(0, 10) : ''
-  const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string; live: boolean }>()
+  const by = new Map<string, { last: DatedSpend & { ad_id: string }; sums: Sums; first: string; lastDay: string }>()
   for (const r of kept) {
     let a = by.get(r.ad_id)
-    if (!a) { a = { last: r, sums: empty(), first: '', lastDay: '', live: false }; by.set(r.ad_id, a) }
+    if (!a) { a = { last: r, sums: empty(), first: '', lastDay: '' }; by.set(r.ad_id, a) }
     add(a.sums, r)
     if (r.date >= a.last.date) a.last = r
     if (n0(r.spend) > 0) {
       if (!a.first || r.date < a.first) a.first = r.date
       if (r.date > a.lastDay) a.lastDay = r.date
-      if (r.date === newest || r.date === prev) a.live = true
     }
   }
   return Array.from(by.entries()).filter(([, a]) => a.sums.spend > 0).map(([ad_id, a]) => {
@@ -293,7 +321,7 @@ export function adTable(rows: readonly (DatedSpend & { ad_id: string })[], inclu
     const row = rowOf(a.last.ad_name, a.last.adset_name, 'spend')
     return {
       ...l, ad_id, ad_name: a.last.ad_name, row: row === 'organic' ? 'baseline' : row, adset_name: a.last.adset_name,
-      campaign_name: a.last.campaign_name, first_day: a.first, last_day: a.lastDay, live: a.live, marks: readiness(l),
+      campaign_name: a.last.campaign_name, first_day: a.first, last_day: a.lastDay, live: liveState(a.lastDay, clock), marks: readiness(l),
     }
   }).sort((x, y) => y.spend - x.spend)
 }
@@ -333,7 +361,6 @@ export const SCORE_EVENTS = ['attended', 'booked', 'held', 'enrolled'] as const
 export const GIVEAWAY_TAG = 'giveaway_winner:phase1'
 /** external_id prefix of an enrolled row the Hub derived from a platform payment (Ingest contract v5 section 13). */
 export const PAYMENT_PREFIX = 'payment:'
-const DAY_MS = 86_400_000
 
 export interface ScoreContact { id: string; email?: string | null; phone?: string | null; custom_fields?: unknown; tags?: string[] | null }
 export interface ScoreAttribution {
