@@ -20,7 +20,7 @@ const run = (cmd, args, env = {}) => {
 /** Why a child failed, always non-empty: exit code, signal (a kill, e.g. out of memory, sets status to null), and spawn error. */
 const why = (r) => `exit code ${r.code === null ? 'none' : r.code}, signal ${r.signal || 'none'}${r.error ? `, spawn error ${r.error}` : ''}`
 const HARNESSES = [
-  { file: 'scripts/marketing/pure-tamper.cjs', selectors: ['flagson', 'placeholder', 'svixopen', 'redirect', 'nostop', 'onefail', 'unsubreq', 'noescape', 'stopmerged', 'connected', 'optout', 'nocap', 'footwhy', 'footaddr', '1'] },
+  { file: 'scripts/marketing/pure-tamper.cjs', selectors: ['flagson', 'placeholder', 'svixopen', 'redirect', 'nostop', 'onefail', 'unsubreq', 'noescape', 'stopmerged', 'connected', 'optout', 'nocap', 'footwhy', 'footaddr', 'nopreview', 'nolink', 'relink', 'mergelink', '1'] },
   { file: 'scripts/marketing/entry-wiring-tamper.cjs', selectors: ['nocall', 'mergeorder', 'importoptin', 'nosummary', 'hardcoded', 'consent', 'cached', '1'] },
   { file: 'scripts/marketing/smart-list-tamper.cjs', selectors: ['emptyall', 'missingyes', 'unknownyes', 'anyall', 'nonepass', 'activity', 'consent', 'nocheck', 'tagsany', 'phoneany', 'emailany', 'stageanywhere', 'boardany', '1'] },
   { file: 'scripts/import/import-tamper.cjs', selectors: ['emailcase', 'phonefirst', 'overwrite', 'dupposition', 'nowcreated', '1'] },
@@ -59,6 +59,7 @@ const HARNESSES = [
   { file: 'scripts/mail/mail-token-tamper.cjs', selectors: ['vaultblip', 'transientbroken', 'grantignored', 'skiperror', 'wrongreason', 'emptytoken', 'recheck_once_per_day', '1'] },
   { file: 'scripts/marketing/test-drive-tamper.cjs', selectors: ['exitfortest', 'delayfortest', 'realskip', 'skipgate', 'norecord', 'hideended', '1'] },
   { file: 'scripts/marketing/gate-cap-tamper.cjs', selectors: ['capall', 'livetoo', 'anyone', 'otherchange', 'badrollback', '1'] },
+  { file: 'scripts/marketing/gate-exempt-tamper.cjs', selectors: ['noexempt', 'exemptall', 'otherorg', 'defaulttrue', 'broadcastexempt', 'otherchange', 'badrollback', '1'] },
   { file: 'scripts/crm/contact-fixes-tamper.cjs', selectors: ['olderwins', 'rawquery', 'oldcounts', 'countprivate', 'noswitch', 'ignoreid', '1'] },
   { file: 'scripts/texts/text-status-tamper.cjs', selectors: ['backwards', 'failedback', 'deliveredback', 'race', '1'] },
   { file: 'scripts/drafts/drafts-tamper.cjs', selectors: ['wrongthread', 'sends', 'storetext', 'nothanks', 'keepquote', 'showprivate', 'ignoremode', 'needsall', 'editsends', 'redraftblind', 'rejectat', 'panesees', 'retiredback', 'listedignored', 'listedanyone', 'listededits', 'inlinerule', 'supportonly', 'ondemandoff', 'fourtimes', 'cameronalways', 'linkhidden', 'autoignored', 'topicstop', 'nocare', 'lowdrafted', 'noreplyall', 'selfcc', 'editdropcc', 'onegreet', 'holdoff', 'editcreates', 'rejectgmail', '1'] },

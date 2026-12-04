@@ -28,10 +28,14 @@ export interface DraftInput {
   subject?: unknown
   body?: unknown
   batch_size?: unknown
+  preview_text?: unknown
 }
 
+/** The longest preview line kept: inboxes show roughly the first 90 to 140 characters. */
+export const PREVIEW_MAX = 150
+
 /** Checks a draft's fields. Every message is for a person on the screen. */
-export function checkDraft(i: DraftInput): { ok: true; v: { name: string; kind: BroadcastKind; subject: string; body: string; batch_size: number } } | Problem {
+export function checkDraft(i: DraftInput): { ok: true; v: { name: string; kind: BroadcastKind; subject: string; body: string; batch_size: number; preview_text: string | null } } | Problem {
   const name = typeof i.name === 'string' ? i.name.trim() : ''
   if (!name) return { ok: false, message: 'Give the broadcast a name.' }
   const kind: BroadcastKind = i.kind === 'newsletter' ? 'newsletter' : 'one_off'
@@ -46,7 +50,11 @@ export function checkDraft(i: DraftInput): { ok: true; v: { name: string; kind: 
   if (`${name}${subject}${body}`.includes(EM_DASH)) return { ok: false, message: 'Replace the long dash with a comma, a colon or a full stop.' }
   const n = Number(i.batch_size ?? 300)
   if (!Number.isInteger(n) || n < 1 || n > 500) return { ok: false, message: 'A batch is between 1 and 500 people.' }
-  return { ok: true, v: { name, kind, subject, body, batch_size: n } }
+  const preview = typeof i.preview_text === 'string' ? i.preview_text.trim() : ''
+  if (preview.length > PREVIEW_MAX) return { ok: false, message: `Keep the preview text to ${PREVIEW_MAX} characters or fewer.` }
+  if (/\{\{/.test(preview)) return { ok: false, message: 'The preview text cannot use merge tags. Write it as plain words.' }
+  if (preview.includes(EM_DASH)) return { ok: false, message: 'Replace the long dash with a comma, a colon or a full stop.' }
+  return { ok: true, v: { name, kind, subject, body, batch_size: n, preview_text: preview || null } }
 }
 
 async function listOk(db: SupabaseClient, orgId: string, id: unknown, what: string): Promise<string | null | Problem> {
@@ -55,6 +63,13 @@ async function listOk(db: SupabaseClient, orgId: string, id: unknown, what: stri
   if (!data || (data as any).archived_at) return { ok: false, message: `The ${what} was not found in this organization, or it is archived.` }
   return (data as any).id
 }
+
+/** True once hub_259 is applied: hub_broadcasts has its preview_text column. Until then preview text is refused. */
+async function previewReady(db: SupabaseClient): Promise<boolean> {
+  const { error } = await db.from('hub_broadcasts').select('preview_text').limit(1)
+  return !error
+}
+const PREVIEW_NOT_READY: Problem = { ok: false, message: 'Preview text is not switched on yet (migration hub_259). Leave it empty for now.' }
 
 /** Creates the backing campaign, its sequence and step, then the hub_broadcasts row pointing at them. */
 export async function createBroadcast(db: SupabaseClient, orgId: string, userId: string, input: DraftInput): Promise<{ ok: true; id: string } | Problem> {
@@ -66,6 +81,7 @@ export async function createBroadcast(db: SupabaseClient, orgId: string, userId:
   if (ex && typeof ex === 'object') return ex
   if (!list) return { ok: false, message: 'Choose the smart list to send to.' }
   if (ex && ex === list) return { ok: false, message: 'The exclude list must be a different list.' }
+  if (c.v.preview_text && !(await previewReady(db))) return PREVIEW_NOT_READY
 
   const fail: Problem = { ok: false, message: 'The broadcast could not be saved. Try again in a moment.', status: 500 }
   const { data: camp, error: cErr } = await db.from('funnel_campaigns').insert({
@@ -84,6 +100,7 @@ export async function createBroadcast(db: SupabaseClient, orgId: string, userId:
   const { data: b, error: bErr } = await db.from('hub_broadcasts').insert({
     org_id: orgId, name: c.v.name, kind: c.v.kind, smart_list_id: list, exclude_smart_list_id: ex ?? null,
     subject: c.v.subject, body_ref: stepRef(st.id), batch_size: c.v.batch_size, campaign_id: camp.id, created_by: userId,
+    ...(c.v.preview_text ? { preview_text: c.v.preview_text } : {}),
   }).select('id').single()
   if (bErr || !b) return fail
   return { ok: true, id: b.id }
@@ -103,12 +120,16 @@ export async function updateDraft(db: SupabaseClient, b: Broadcast, input: Draft
   if (ex && typeof ex === 'object') return ex
   if (!list) return { ok: false, message: 'Choose the smart list to send to.' }
   if (ex && ex === list) return { ok: false, message: 'The exclude list must be a different list.' }
+  // after hub_259 the field is always written, so it can be cleared; before it, only an empty preview is accepted
+  const previewCol = await previewReady(db)
+  if (c.v.preview_text && !previewCol) return PREVIEW_NOT_READY
   const stepId = stepIdFromRef(b.body_ref)
   if (!stepId) return { ok: false, message: 'This broadcast has lost its message. Make a new one.', status: 500 }
   const { error: stErr } = await db.from('sequence_steps').update({ subject: c.v.subject, body: c.v.body }).eq('id', stepId)
   if (stErr) return { ok: false, message: 'The message could not be saved. Try again in a moment.', status: 500 }
   const { data, error } = await db.from('hub_broadcasts').update({
     name: c.v.name, kind: c.v.kind, smart_list_id: list, exclude_smart_list_id: ex ?? null, subject: c.v.subject, batch_size: c.v.batch_size,
+    ...(previewCol ? { preview_text: c.v.preview_text } : {}),
     status: 'draft', dry_run_result: b.dry_run_result ? { ...b.dry_run_result, completed_at: null } : null, updated_at: new Date().toISOString(),
   }).eq('id', b.id).in('status', ['draft', 'dry_run']).select('id')
   if (error || data?.length !== 1) return { ok: false, message: 'The broadcast changed meanwhile. Reload the page.', status: 409 }

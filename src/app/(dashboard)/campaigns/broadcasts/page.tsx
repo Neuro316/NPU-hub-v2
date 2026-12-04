@@ -14,8 +14,8 @@ const STATUS_LABEL: Record<string, string> = { draft: 'draft', dry_run: 'dry run
 const pct = (n: number, d: number) => (d > 0 ? `${((n / d) * 100).toFixed(2)}%` : '0%')
 const TAGS = '{{first_name}}, {{last_name}}, {{email}}, {{phone}}, {{org_name}}, {{discovery_booking_url}}'
 
-type Draft = { name: string; kind: string; smart_list_id: string; exclude_smart_list_id: string; subject: string; body: string; batch_size: number }
-const EMPTY: Draft = { name: '', kind: 'one_off', smart_list_id: '', exclude_smart_list_id: '', subject: '', body: '', batch_size: 300 }
+type Draft = { name: string; kind: string; smart_list_id: string; exclude_smart_list_id: string; subject: string; preview_text: string; body: string; batch_size: number }
+const EMPTY: Draft = { name: '', kind: 'one_off', smart_list_id: '', exclude_smart_list_id: '', subject: '', preview_text: '', body: '', batch_size: 300 }
 
 export default function BroadcastsPage() {
   const { currentOrg } = useWorkspace()
@@ -86,7 +86,7 @@ function Editor({ orgId, id, lists, initial, onSaved, disabled }: { orgId: strin
   const save = async () => {
     setBusy(true); setMsg(null)
     try {
-      const payload = { org_id: orgId, ...d, exclude_smart_list_id: d.exclude_smart_list_id || null }
+      const payload = { org_id: orgId, ...d, exclude_smart_list_id: d.exclude_smart_list_id || null, preview_text: d.preview_text.trim() || null }
       if (id) { await api(`/api/marketing/broadcasts/${id}`, { ...payload, action: 'update' }); onSaved(id) }
       else { const r = await api<{ id: string }>('/api/marketing/broadcasts', payload); onSaved(r.id) }
       setMsg('Saved.')
@@ -103,6 +103,7 @@ function Editor({ orgId, id, lists, initial, onSaved, disabled }: { orgId: strin
         <label className="text-xs text-gray-500">Batch size (people per release)<input type="number" min={1} max={500} className={field} value={d.batch_size} onChange={set('batch_size')} disabled={disabled} /></label>
       </div>
       <label className="block text-xs text-gray-500">Subject<input className={field} value={d.subject} onChange={set('subject')} disabled={disabled} /></label>
+      <label className="block text-xs text-gray-500">Preview text (optional: the line inboxes show after the subject)<input className={field} maxLength={150} value={d.preview_text} onChange={set('preview_text')} disabled={disabled} /></label>
       <label className="block text-xs text-gray-500">Message<textarea rows={10} className={`${field} font-mono`} value={d.body} onChange={set('body')} disabled={disabled} /></label>
       <p className="text-[11px] text-gray-500">Merge tags you can use: {TAGS}. The unsubscribe link is added for you.</p>
       {!disabled && <button type="button" onClick={save} disabled={busy} className="rounded-lg bg-np-blue px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">{busy ? 'Saving' : id ? 'Save changes' : 'Create draft'}</button>}
@@ -165,7 +166,7 @@ function Detail({ orgId, id, onChange }: { orgId: string; id: string; onChange: 
 
       <Editor key={b.updated_at} orgId={orgId} id={b.id} lists={data.lists} disabled={!editable}
         initial={{ name: b.name, kind: b.kind, smart_list_id: b.smart_list_id ?? '', exclude_smart_list_id: b.exclude_smart_list_id ?? '',
-          subject: data.message?.subject ?? '', body: data.message?.body ?? '', batch_size: b.batch_size }}
+          subject: data.message?.subject ?? '', preview_text: b.preview_text ?? '', body: data.message?.body ?? '', batch_size: b.batch_size }}
         onSaved={() => { load(); onChange() }} />
 
       {data.can_edit && <div className="flex flex-wrap items-center gap-2">

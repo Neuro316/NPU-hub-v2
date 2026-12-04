@@ -66,6 +66,8 @@ export interface Broadcast {
   resume_log: ResumeEntry[]
   dry_run_result: DryRunResult | null
   campaign_id: string | null
+  /** the inbox preview line (hub_259); absent until that migration is applied */
+  preview_text?: string | null
   created_by: string | null
   created_at: string
   updated_at: string
