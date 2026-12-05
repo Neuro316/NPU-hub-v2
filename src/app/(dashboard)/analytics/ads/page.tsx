@@ -8,7 +8,7 @@ import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
-import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, type HubAds, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
+import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, HOOK_ROWS, type HubAds, type AdLine, type NoLeadFlag, type WorkbookDownloads } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
 
@@ -23,6 +23,7 @@ interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
   ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }; no_leads: NoLeadFlag[]
+  workbook?: ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
   broadcasts?: BroadcastsBlock; email_in_broadcasts?: number
@@ -64,6 +65,23 @@ function SpeedTile({ entry }: { entry: ScorecardEntry | undefined }) {
 function NoLeadMark({ flags, campaign }: { flags: NoLeadFlag[]; campaign: string | null }) {
   const f = flags.find((x) => (x.campaign_name ?? '') === (campaign ?? ''))
   return f ? <span className="block text-[10px] font-semibold" style={{ color: ERROR }}>No leads recorded since {day(f.since)}</span> : null
+}
+
+/**
+ * Workbook downloads (Shane, Dec 5 2026): people who requested the Choose Your Year workbook in the range, in total and
+ * per hook. Beside Spend by hook, never added to registrants, the scorecard, Meta-reported leads or cost per lead.
+ */
+function WorkbookLine({ w }: { w: Data['workbook'] }) {
+  if (!w) return null
+  if (w.state === 'unavailable') return <p className="text-[11px] mt-2" style={{ color: ERROR }}>Workbook downloads unavailable: {w.reason}</p>
+  const parts = [...HOOK_ROWS, 'organic', 'other'] as const
+  return (
+    <div className="mt-2 text-[11px] text-np-dark">
+      <p><span className="font-semibold">Workbook downloads: {int(w.total)} {w.total === 1 ? 'person' : 'people'}</span>
+        <span className="text-gray-500"> ({parts.map((h) => `${h} ${int(w.byHook[h])}`).join(', ')})</span></p>
+      <p className="text-[10px] text-gray-400">People who requested the Choose Your Year workbook in this range, each counted once, whether or not they had registered or come from an ad before; repeat requests count once. Hook: the person&apos;s first touch (other: a first touch with an ad name or utm_content that is not a hook; organic: neither). Not webinar registrants, not in the scorecard, not Meta-reported leads and not in cost per lead. No cost per download, since the spend is shared.</p>
+    </div>
+  )
 }
 
 function Tile({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -243,6 +261,7 @@ export default function AdsDashboardPage() {
                 <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><SpendCells l={data.totals} /></tr>
               </tbody>
             </table>
+            <WorkbookLine w={data.workbook} />
             <p className="text-[11px] text-gray-500 mt-2">Left out: {usd(data.left_out.amount)} in {int(data.left_out.campaigns)} {data.left_out.campaigns === 1 ? 'campaign' : 'campaigns'} matching the exclude list ({data.settings.campaign_name_exclude.length ? data.settings.campaign_name_exclude.join(', ') : 'empty'}), {day(data.since)} to {day(data.until)}. They are in no table, total or export on this page.</p>
             <p className="text-[10px] text-gray-400 mt-1">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
             <p className="text-[10px] text-gray-400 mt-1">{LINK_OVER_CLICKS_HELP}</p>
