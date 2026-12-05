@@ -13,7 +13,7 @@
 //   consent_events a revoke carries basis: 'bounce' and 'complaint' come from the webhook, so they are told apart from
 //                  a person's own unsubscribe and left out of Unsubscribed (they have their own columns).
 //   the hook       hub_broadcasts stores no hook or UTM key. Each broadcast's sign-up link carries utm_content in its
-//                  body (the five Dec 9 hook-test groups carry email_dec9_h0, h1, h5, h6 and h7); BROADCAST_HOOKS ties a
+//                  body (the five Dec 9 hook-test groups carry email_dec9_h0, h1, h4, h5 and h6); BROADCAST_HOOKS ties a
 //                  broadcast to its key by name. A stored key would be better; the table is Hub Campaigns'.
 import { ratio, complaintAlert } from '@/lib/ads/roi'
 
@@ -36,8 +36,6 @@ export const BROADCAST_HOOKS: readonly { name: string; hook: string }[] = [
   { name: 'CYY Dec 9 H4', hook: 'email_dec9_h4' },
   { name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' },
   { name: 'CYY Dec 9 H6', hook: 'email_dec9_h6' },
-  // H7 replaced H4 in the Dec 9 email (Dec 5 2026); the H4 entry stays while nonprod still has an H4 broadcast
-  { name: 'CYY Dec 9 H7', hook: 'email_dec9_h7' },
   // kept for nonprod, which still holds the "Sensorium, Dec 9 (nonprod test send)" broadcast; production has no
   // broadcast of this name any more, so the entry changes nothing there
   { name: 'Sensorium, Dec 9', hook: 'sensorium_dec9' },
@@ -212,7 +210,7 @@ export function broadcastRows(broadcasts: readonly BBroadcast[], sends: readonly
 
 export interface HookTest { label: string; hooks: readonly string[] }
 export const HOOK_TESTS: readonly HookTest[] = [
-  { label: 'CYY Dec 9 hook test', hooks: ['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h5', 'email_dec9_h6', 'email_dec9_h7'] },
+  { label: 'CYY Dec 9 hook test', hooks: ['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6'] },
 ]
 
 export interface HookTestRow {

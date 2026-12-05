@@ -200,7 +200,7 @@ export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEn
       <div className="text-[10px] text-gray-500 space-y-0.5">
         {entries.map((w) => w.state === 'unavailable' ? null : (
           <p key={w.key}>
-            {w.label}: webinar spend {usd(w.webinar_spend.total)} (hook ads H0 to H7 and W1, through {startDay(w.start_at)}); cost per booked call is that spend over calls booked.
+            {w.label}: webinar spend {usd(w.webinar_spend.total)} (hook ads H0 to H6 and W1, through {startDay(w.start_at)}); cost per booked call is that spend over calls booked.
             {w.state !== 'waiting' && <Outside o={w.row.outside} />}
             {w.state !== 'waiting' && w.row.winners_left_out > 0 && <> Buyers leave out {w.row.winners_left_out} giveaway {w.row.winners_left_out === 1 ? 'winner' : 'winners'} with no amount (not in close rate either; see Giveaway delivery).</>}
           </p>
