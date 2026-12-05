@@ -3,7 +3,6 @@ import { createServerSupabase, createAdminSupabase } from '@/lib/supabase';
 import { getOrgTwilioConfig, sendOrgSms, findOrgNumber, CLIENT_STAGES } from '@/lib/twilio-org';
 import { loadPositions } from '@/lib/pipelines/positions';
 import { toE164 } from '@/lib/phone';
-import { replyToTheirText, textSent } from '@/lib/touchpoints/text-state';
 import {
   isDNC, logActivity, emitWebhookEvent,
   updateLastContacted, getOrCreateConversation, recordResponseTime
@@ -39,9 +38,7 @@ export async function POST(request: NextRequest) {
       }
     } catch (e: any) { console.warn('DNC check skipped:', e.message); }
 
-    // A reply to someone who texted us needs no SMS consent (hub-ops inbox 003 and 004): their text is waiting on us
-    // and its drafted reply is pending. Do not contact (above) still blocks.
-    if (!contact.sms_consent && !(await replyToTheirText(admin, contact.org_id, contact.id).catch(() => false))) {
+    if (!contact.sms_consent) {
       return NextResponse.json({ error: 'Contact has not given SMS consent' }, { status: 403 });
     }
     if (!contact.phone) {
@@ -126,10 +123,6 @@ export async function POST(request: NextRequest) {
         message_id: messageId, contact_id, channel: 'sms', direction: 'outbound',
       });
     } catch (e: any) { console.warn('SMS logging failed:', e.message); }
-
-    // hub-ops inbox 004: a pending text follow-up for this person is closed as sent (as drafted, edited, or replaced by
-    // what was typed), for the learning, and their #np-follow-ups waiting row clears. Never fails the send.
-    await textSent(admin, contact.org_id, contact_id, Date.now(), { messageId: messageId ?? null, text: msgBody });
 
     // contacts.total_texts, total_outbound_texts and last_text_at are written by the crm_messages insert trigger
     // (trg_increment_text_counter), the one writer. This route used to add them again (Running List q34).

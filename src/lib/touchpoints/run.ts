@@ -4,20 +4,15 @@
 //      a "test" tag, campaign_test_contacts, the exclusion list), and not staff under any known address or phone
 //      (staffAddresses). Contacts sharing an email or a phone are one person: at most one card per person per kind,
 //      on the contact with the most recent activity (collapseDuplicates)
-//   2. detect (detect.ts), then raise new situations: one row in hub_touchpoint_situations (hub_245). NO board card
-//      (hub-ops inbox 004, Shane 2026-12-04: "We don't need a board card for any of those."): each one is posted in
-//      #np-follow-ups with a link to the conversation and its drafted reply (step 5)
-//   3. clear open situations that cleared on their own: the row gets cleared_at and the reason (a card left from before
-//      moves to Done with "Cleared on its own: <what happened>")
+//   2. detect (detect.ts), then raise new situations: one row in hub_touchpoint_situations (hub_245) and ONE card in
+//      the board column "Follow-ups to review" (made here on first use, placed before Action Steps)
+//   3. clear open situations that cleared on their own: the row gets cleared_at and the reason, the card moves to Done
+//      with "Cleared on its own: <what happened>"
 //   4. once a day, the first run at or after 8 AM ET: the 7-day counts and one automation-first suggestion per
 //      situation with 3 or more, as ONE Slack DM to each recipient (the lead-alert Slack path), claimed first so it
 //      is never sent twice in a day
-//   5. ONE post per run to #np-follow-ups (text-alerts.ts), from 8 AM ET: every thread waiting an hour or more on a
-//      reply (its rows are kind text_waiting_1h, left alone by steps 2 and 3), each with its drafted text in the
-//      conversation's reply box, and every newly waiting situation (followupItems), each with its link. Drafts are
-//      made before the post (followup.ts); nothing is ever sent by the run. A situation a funnel campaign covers
-//      (rules.COVERED_BY, hub-ops inbox 005) is neither drafted nor posted. org_settings 'hub_followup_modes' is read
-//      and only 'review' is honoured (rules.followupModes).
+//   5. unanswered text alerts (text-alerts.ts): every thread waiting an hour or more on a reply, in ONE post to
+//      #np-follow-ups, from 8 AM ET. Its rows are kind text_waiting_1h and are left alone by steps 2 and 3.
 // Until hub_245 is applied the table is missing and the run does nothing (it reports table_missing).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { detect, courseworkCleared, type Contact, type Found } from './detect'
@@ -26,13 +21,11 @@ import { textAlerts, type Line, type TextAlertOut } from './text-alerts'
 // code into any bundle that reaches this file (q35 Part 2, the PR #106 preview build)
 import type { FollowupRunOut, DraftCtx } from './followup'
 import { REVIEW_COLUMN, TABLE, columnId } from './board'
-import { conversationHref } from '@/lib/comms/conversation-link'
 import { isResolvedClear, liveResolutions, resolvedClearText } from '@/lib/resolve/check'
 import { altEmails, groupPeople, last10 } from '@/lib/contacts/same-person'
 import {
-  CLEARED, COVERED_BY, LOOKBACK_DAYS, NO_LONGER, SITUATIONS, campaignKey, digestDue, digestText, followupModes, severity, toRaise, waited, whyLine, type SituationKind,
+  CLEARED, LOOKBACK_DAYS, NO_LONGER, PLAIN, SITUATIONS, digestDue, digestText, nyDayHour, severity, toRaise, whyLine, type SituationKind,
 } from './rules'
-import type { PostItem } from './text-alerts'
 
 export { REVIEW_COLUMN, TABLE, columnId }
 /** Cameron and Shane (Hub profiles): the daily suggestion goes to both. */
@@ -47,9 +40,7 @@ export const STAFF_OR_DUPLICATE = 'staff_or_duplicate'
 /** cleared_reason when a person sent the drafted follow-up, or skipped it, from the card (q35 Part 2) */
 export const FOLLOWUP_SENT = 'followup_sent'
 export const FOLLOWUP_SKIPPED = 'followup_skipped'
-/** text-state.textAnswered: a text went to them from the Hub (Conversations, or another card's Approve and send) */
-export const TEXT_ANSWERED = 'text_answered'
-const BY_A_PERSON: Record<string, string> = { [FOLLOWUP_SENT]: 'the follow-up was sent from this card', [FOLLOWUP_SKIPPED]: 'the follow-up was skipped', [TEXT_ANSWERED]: 'we texted back from the Hub' }
+const BY_A_PERSON: Record<string, string> = { [FOLLOWUP_SENT]: 'the follow-up was sent from this card', [FOLLOWUP_SKIPPED]: 'the follow-up was skipped' }
 /** team_profiles roles that make a person staff (the same list as api-guard's STAFF_TEAM_ROLES). */
 const STAFF_TEAM_ROLES = ['super_admin', 'admin', 'team_member']
 /** org_members roles that make a platform admin staff of the Hub org the run is for. */
@@ -72,13 +63,7 @@ export interface RunDeps {
    *  ever sent here. */
   followups?: { draft: (ctx: DraftCtx) => Promise<FollowupRunOut> }
 }
-export interface RunOut {
-  skipped?: string; raised: number; cleared: number; digest: string | null; counts: Record<string, number>; textAlert?: TextAlertOut; followups?: FollowupRunOut
-  /** hub-ops inbox 004 step 7: mode values read but not honoured (every type runs as 'review') */
-  modes_ignored?: string[]
-  /** hub-ops inbox 005: open situations a funnel campaign covers (not drafted, not posted) */
-  covered?: number
-}
+export interface RunOut { skipped?: string; raised: number; cleared: number; digest: string | null; counts: Record<string, number>; textAlert?: TextAlertOut; followups?: FollowupRunOut }
 
 export type Excluded = 'staff' | 'duplicate'
 export interface Eligible {
@@ -201,11 +186,30 @@ export function collapseDuplicates(found: Found[], e: Pick<Eligible, 'primaryOf'
   return Array.from(out.values())
 }
 
+/** The review column, made on first use and placed directly before Action Steps. */
+export async function ensureReviewColumn(db: SupabaseClient, orgId: string): Promise<string> {
+  const { data: cols, error } = await db.from('kanban_columns').select('id, title, sort_order').eq('org_id', orgId)
+  if (error) throw fail('kanban_columns', error)
+  const list = (cols ?? []) as any[]
+  const have = list.find((c) => c.title === REVIEW_COLUMN)
+  if (have) return have.id
+  const action = list.find((c) => c.title === 'Action Steps')
+  const at = action ? Number(action.sort_order ?? 0) : list.reduce((m, c) => Math.max(m, Number(c.sort_order ?? 0) + 1), 0)
+  for (const c of list.filter((x) => Number(x.sort_order ?? 0) >= at).sort((a, b) => b.sort_order - a.sort_order)) {
+    const { error: uErr } = await db.from('kanban_columns').update({ sort_order: Number(c.sort_order) + 1 }).eq('id', c.id)
+    if (uErr) throw fail('kanban_columns move', uErr)
+  }
+  const { data: made, error: iErr } = await db.from('kanban_columns').insert({ org_id: orgId, title: REVIEW_COLUMN, sort_order: at }).select('id').single()
+  if (iErr || !made) throw fail('kanban_columns insert', iErr)
+  return (made as any).id
+}
+
+
 /**
  * Raises one situation: a new row, or (reopenId) the same row again when it was cleared only because its contact was
  * taken for staff or a duplicate. The key is unique per org, so a reopen updates that row rather than inserting.
  */
-async function raise(d: RunDeps, s: Found, reopenId: string | null = null): Promise<boolean> {
+async function raise(d: RunDeps, s: Found, name: string, colId: string, ownerName: string | null, reopenId: string | null = null): Promise<boolean> {
   const { db, orgId, now } = d
   const sev = severity(s.kind, now - Date.parse(s.since))
   const fields = { contact_id: s.contactId, kind: s.kind, waiting_since: s.since, opened_at: iso(now), severity: sev, detail: s.detail }
@@ -215,7 +219,15 @@ async function raise(d: RunDeps, s: Found, reopenId: string | null = null): Prom
     : await db.from(TABLE).insert({ org_id: orgId, situation_key: s.key, ...fields }).select('id').single()
   if (error?.code === '23505' || (reopenId && error?.code === 'PGRST116')) return false // one is already open, or nothing to reopen
   if (error || !row) throw fail('situation write', error)
-  // no board card (hub-ops inbox 004): the situation is posted in #np-follow-ups with its link instead
+  const why = whyLine(s.kind, now - Date.parse(s.since))
+  const { data: card, error: kErr } = await db.from('kanban_tasks').insert({
+    org_id: orgId, column_id: colId, title: `${name}: ${PLAIN[s.kind]}`.slice(0, 200),
+    description: `${why}\n\nOpen the contact: ${d.hubUrl}/crm/contacts?id=${s.contactId}\n\nRaised by the touchpoint monitor. This card moves to Done on its own when the situation clears.`,
+    priority: sev === 'high' ? 'high' : 'medium', due_date: nyDayHour(now).day, assignee: ownerName, owner_id: d.owner, source: 'touchpoint',
+    visibility: 'everyone', sort_order: 0, ai_generated: false, custom_fields: { contact_id: s.contactId, situation_id: (row as any).id, kind: s.kind },
+  }).select('id').single()
+  if (kErr || !card) { console.error(`[touchpoints] card failed: ${kErr?.code ?? 'unknown'}`); return true }
+  await db.from(TABLE).update({ task_id: (card as any).id, updated_at: iso(now) }).eq('id', (row as any).id)
   return true
 }
 
@@ -228,7 +240,6 @@ async function clear(d: RunDeps, row: any, reason: string, doneCol: string | nul
 export async function clearSituation(db: SupabaseClient, now: number, row: any, reason: string, doneCol: string | null, trashCol: string | null) {
   const { error } = await db.from(TABLE).update({ cleared_at: iso(now), cleared_reason: reason.slice(0, 200), updated_at: iso(now) }).eq('id', row.id).is('cleared_at', null)
   if (error) throw fail('situation clear', error)
-  await rejectClearedDrafts(db, now, [row.id])
   if (!row.task_id) return
   const { data: card } = await db.from('kanban_tasks').select('id, column_id, description').eq('id', row.task_id).maybeSingle()
   if (!card || (trashCol && (card as any).column_id === trashCol)) return
@@ -239,27 +250,6 @@ export async function clearSituation(db: SupabaseClient, now: number, row: any, 
   if (doneCol) patch.column_id = doneCol
   const { error: kErr } = await db.from('kanban_tasks').update(patch).eq('id', row.task_id)
   if (kErr) console.error(`[touchpoints] card move failed: ${kErr.code ?? 'unknown'}`)
-}
-
-/** hub-ops inbox 003: a follow-up draft still waiting on a person when its card clears is rejected (hub_261's meaning:
- *  the card cleared before anyone acted). Sent and skipped drafts are never touched. */
-export const OPEN_DRAFT = ['pending', 'needs_person']
-export async function rejectClearedDrafts(db: SupabaseClient, now: number, situationIds: string[]) {
-  if (!situationIds.length) return
-  const { error } = await db.from('hub_drafts').update({ status: 'rejected', updated_at: iso(now) })
-    .eq('source_table', TABLE).eq('kind', 'followup').in('source_id', situationIds).in('status', OPEN_DRAFT)
-  if (error) console.error(`[touchpoints] draft reject failed: ${error.code ?? 'unknown'}`)
-}
-
-/** Situations that cleared earlier while their draft stayed open (before this fix): rejected on the next run. */
-export async function sweepClearedDrafts(db: SupabaseClient, orgId: string, now: number) {
-  const { data: open } = await db.from('hub_drafts').select('source_id').eq('org_id', orgId).eq('source_table', TABLE).eq('kind', 'followup').in('status', OPEN_DRAFT)
-  const ids = Array.from(new Set(((open ?? []) as any[]).map((x) => x.source_id).filter(Boolean)))
-  if (!ids.length) return 0
-  const { data: cleared } = await db.from(TABLE).select('id').in('id', ids).not('cleared_at', 'is', null)
-  const gone = ((cleared ?? []) as any[]).map((x) => x.id)
-  await rejectClearedDrafts(db, now, gone)
-  return gone.length
 }
 
 /** The reason an open situation cleared, or null while it still holds. */
@@ -314,77 +304,12 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   const candidates = found.filter((f) => Date.parse(f.since) >= now - LOOKBACK_DAYS * DAY && contacts.has(f.contactId) && !elig.excluded.has(f.contactId))
   out.raised += await raiseCandidates(d, candidates, stillOpen, names)
 
-  // hub-ops inbox 004 and 005: modes (only 'review' honoured), campaign coverage, then the drafts. Drafts only.
-  const { modes, ignored } = followupModes(await readSetting(db, orgId, 'hub_followup_modes'))
-  if (ignored.length) out.modes_ignored = ignored
-  void modes
-  const covered = await coveredSituations(db, orgId)
-  out.covered = covered.size
-  await sweepClearedDrafts(db, orgId, now).catch(() => 0)
-  // the drafting step, once now (new situations) and again inside the alert right before its post (new text threads)
-  const draftNow = async () => { if (d.followups) out.followups = await d.followups.draft({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl, skip: covered }) }
-  await draftNow()
+  // q35 Part 2: the new cards (and any open card still without one) get their follow-up drafted now. Drafts only.
+  if (d.followups) out.followups = await d.followups.draft({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl })
 
   out.digest = await dailyDigest(d, out)
-  if (d.slackChannel && d.lines) out.textAlert = await textAlerts({ db, orgId, now, hubUrl: d.hubUrl, slackChannel: d.slackChannel, lines: d.lines,
-    beforePost: draftNow, items: () => followupItems(db, orgId, now, d.hubUrl, names, covered) }, elig)
+  if (d.slackChannel && d.lines) out.textAlert = await textAlerts({ db, orgId, now, hubUrl: d.hubUrl, slackChannel: d.slackChannel, lines: d.lines }, elig)
   return out
-}
-
-async function readSetting(db: SupabaseClient, orgId: string, key: string): Promise<unknown> {
-  const { data, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', key).maybeSingle()
-  return error ? null : (data as any)?.setting_value ?? null
-}
-
-/** hub-ops inbox 005: the open situations a funnel campaign covers (rules.COVERED_BY): the person has an ACTIVE,
- *  unfinished campaign_enrollments row in one of the named funnel campaigns. Today none is live, so this is empty in
- *  practice; when a campaign goes live it takes over its situations. A read failure covers nothing (the follow-up runs). */
-export async function coveredSituations(db: SupabaseClient, orgId: string): Promise<Set<string>> {
-  const out = new Set<string>()
-  const kinds = Object.keys(COVERED_BY) as SituationKind[]
-  const { data: open } = await db.from(TABLE).select('id, contact_id, kind').eq('org_id', orgId).in('kind', kinds).is('cleared_at', null)
-  const rows = (open ?? []) as any[]
-  if (!rows.length) return out
-  const { data: camps, error } = await db.from('funnel_campaigns').select('id, name').eq('org_id', orgId)
-  if (error) return out
-  const byKey = new Map(((camps ?? []) as any[]).map((c) => [campaignKey(c.name), c.id as string]))
-  const { data: enr } = await db.from('campaign_enrollments').select('contact_id, campaign_id, status, ended_at').eq('org_id', orgId)
-    .in('contact_id', Array.from(new Set(rows.map((r) => r.contact_id)))).eq('status', 'active')
-  const active = ((enr ?? []) as any[]).filter((e) => !e.ended_at)
-  for (const r of rows) {
-    const ids = (COVERED_BY[r.kind as SituationKind] ?? []).map((n) => byKey.get(campaignKey(n))).filter(Boolean)
-    if (active.some((e) => e.contact_id === r.contact_id && ids.includes(e.campaign_id))) out.add(r.id)
-  }
-  return out
-}
-
-/** hub-ops inbox 004 step 5 and 6: the newly waiting situations for the one post, each with its link: the Inbox message
- *  holding its draft, or the text conversation whose reply box holds it. Listed once (New); one with no draft yet waits
- *  for the next run. Ids, names and the plain why line only: no message text. */
-export async function followupItems(db: SupabaseClient, orgId: string, now: number, hubUrl: string, names: Map<string, string>, covered: Set<string>): Promise<PostItem[]> {
-  const kinds = SITUATIONS.filter((k) => k !== 'text_no_reply')
-  const { data: open } = await db.from(TABLE).select('id, contact_id, kind, waiting_since, detail').eq('org_id', orgId).in('kind', kinds as unknown as string[]).is('cleared_at', null)
-  const rows = ((open ?? []) as any[]).filter((r) => !covered.has(r.id) && !r.detail?.alerted_at)
-  if (!rows.length) return []
-  const { data: drafts } = await db.from('hub_drafts').select('source_id, channel, status').eq('source_table', TABLE).eq('kind', 'followup').in('source_id', rows.map((r) => r.id))
-  const draftOf = new Map(((drafts ?? []) as any[]).map((x) => [x.source_id as string, x]))
-  const items: PostItem[] = []
-  for (const r of rows) {
-    const who = names.get(r.contact_id) ?? 'Contact'
-    const why = whyLine(r.kind, now - Date.parse(r.waiting_since))
-    const base = { situationId: r.id, who, why, waited: waited(now - Date.parse(r.waiting_since)), since: r.waiting_since }
-    if (r.detail?.inbox_message_id) { items.push({ ...base, href: `${hubUrl}/mail?message=${encodeURIComponent(r.detail.inbox_message_id)}`, label: 'Open it in the Inbox with the draft' }); continue }
-    const dr = draftOf.get(r.id)
-    if (!dr || (dr.status !== 'pending' && dr.status !== 'needs_person')) continue
-    if (dr.channel === 'sms') {
-      const { data: conv } = await db.from('conversations').select('id').eq('contact_id', r.contact_id).order('last_message_at', { ascending: false }).limit(1)
-      const cid = ((conv ?? []) as any[])[0]?.id
-      if (cid) { items.push({ ...base, href: `${hubUrl}${conversationHref(cid)}`, label: 'Open the conversation with the draft' }); continue }
-    }
-    // an email with no thread in that mailbox to hold the draft: the contact, where the draft is listed (013 names this)
-    items.push({ ...base, href: `${hubUrl}/crm/contacts?id=${encodeURIComponent(r.contact_id)}`, label: 'Open the contact (no email thread to hold the draft)' })
-  }
-  return items
 }
 
 /** The unanswered text alert on its own, for the cron's dry run (dry: the message only, no post and no writes). */
@@ -402,7 +327,7 @@ async function resolvedForTouchpoints(d: RunDeps, contactIds: string[]): Promise
  * Raises the candidates: never a key raised before (open or cleared), except one cleared only as staff_or_duplicate,
  * which reopens; one open per contact and situation; never for a contact marked No reply needed.
  */
-export async function raiseCandidates(d: RunDeps, candidates: Found[], stillOpen: Set<string>, _names?: Map<string, string>): Promise<number> {
+export async function raiseCandidates(d: RunDeps, candidates: Found[], stillOpen: Set<string>, names: Map<string, string>): Promise<number> {
   const { db, orgId } = d
   const resolved = await resolvedForTouchpoints(d, candidates.map((c) => c.contactId))
   candidates = candidates.filter((c) => !resolved.has(c.contactId))
@@ -416,7 +341,11 @@ export async function raiseCandidates(d: RunDeps, candidates: Found[], stillOpen
   const reopenable = new Map(((seen ?? []) as any[]).filter((r) => r.cleared_reason === STAFF_OR_DUPLICATE || isResolvedClear(r.cleared_reason)).map((r) => [r.situation_key as string, r.id as string]))
   const known = new Set(((seen ?? []) as any[]).map((r) => r.situation_key as string).filter((k) => !reopenable.has(k)))
   const list = toRaise(candidates, known, stillOpen)
-  for (const s of list) if (await raise(d, s, reopenable.get(s.key) ?? null)) raised++
+  if (list.length) {
+    const col = await ensureReviewColumn(db, orgId)
+    const { data: who } = await db.from('team_profiles').select('display_name').eq('org_id', orgId).eq('user_id', d.owner).maybeSingle()
+    for (const s of list) if (await raise(d, s, names.get(s.contactId) ?? 'Contact', col, (who as any)?.display_name ?? null, reopenable.get(s.key) ?? null)) raised++
+  }
   return raised
 }
 

@@ -9,35 +9,23 @@
 // Checks, from intent (Shane's channel rule of 2026-12-04 and his answers to decisions 1 to 5, and the no-auto-send rule):
 //   F_LAST_OUTBOUND   a card's draft goes on the channel of the latest one-to-one outbound touch: last a Hub text -> a text,
 //                     last a mailbox email -> an email, even when their own latest message came the other way
-//   F_REPLY_SAME      a waiting text (the alert's text_waiting_1h row) is answered by text, whatever we sent them last
-//                     (decision 2); an inbound_no_reply makes no follow-up row: it goes the Inbox way, the situation naming
-//                     the message the Slack link opens (detail.inbox_message_id, hub-ops inbox 004 step 4)
+//   F_REPLY_SAME      text_no_reply is answered by text and inbound_no_reply by email, whatever we sent them last (decision 2)
 //   F_BOOK_LINK       a booking link sent by text gets a text, sent by email an email, even when a later touch used the other
 //   F_INBOUND_ONLY    with no outbound touch, the channel of their latest inbound message (a text -> a text, an email -> an email)
 //   F_NONE            with no history at all, an email
 //   F_ENGINE_IGNORED  a campaign or engine text (no person sent it) does not count as the last channel used (decision 1)
-//   F_RUN_DRAFTS_ONLY the touchpoint run raises a situation, with NO board card (004), and drafts it in the same run: one hub_drafts row, status pending,
+//   F_RUN_DRAFTS_ONLY the touchpoint run raises a card and drafts it in the same run: one hub_drafts row, status pending,
 //                     with the text held in the Hub; nothing is sent (no text logged as sent, no network call)
 //   F_ONE_SEND        Approve and send sends once: two presses at the same moment send one text, the draft is sent and the
 //                     card moves to Done with "Cleared: the follow-up was sent from this card."
 //   F_SKIP            Skip sends nothing, marks the draft skipped, and clears the card to Done ("Cleared: the follow-up was skipped.")
 //   F_CONSENT         a text to a contact without SMS consent is refused with the reason; nothing is sent, the draft stays pending
-//   F_DNC             a contact on do not contact is refused, a reply card's included (inbox 003); nothing is sent
+//   F_DNC             a contact on do not contact is refused; nothing is sent
 //   F_PRIVATE         an email from a mailbox the viewer may not use: no text in the view, Approve and send is a 404, nothing sent
 //   F_LESSON          an edited follow-up, once sent, leaves one lesson on its row (the shared learning); an unedited one none
 //   F_FAIL_REVERT     a send that fails puts the draft back to pending with its text, and the card stays open
 //   F_MAIL_TAB        the Mail section's Drafts tab (review.listDrafts) lists inbox reply drafts only: a follow-up draft on
 //                     the same mailbox is never listed
-//   F_REPLY_NO_CONSENT  hub-ops inbox 003, Shane 2026-12-04: a reply to someone who wrote to us, on the channel they
-//                     wrote on, needs no marketing consent. A text_no_reply text to a contact without SMS consent and an
-//                     inbound_no_reply email to a contact without email consent are sent (do not contact still blocks a reply:
-//                     that is F_DNC)
-//   F_OTHER_CONSENT   every other card keeps the consent gate (decision 3): a booking_link_not_booked email without email
-//                     consent is refused, and a reply card's draft on the OTHER channel (text_no_reply by email) without
-//                     email consent is refused; nothing is sent
-//   F_CLEARED_REJECTS a card that clears while its follow-up draft still waits on a person sets that draft to rejected
-//                     (hub_261's meaning); a sent or skipped draft is never touched; and a situation that cleared earlier
-//                     with its draft left pending is rejected by the next touchpoint run
 //   F_CLIENT_SAFE     no 'use client' file in src reaches, through src/lib/touchpoints/, any src/lib/mail/ module or a node
 //                     built-in (node:crypto and the like): the browser bundle must never pull in Gmail or server code. The
 //                     import graph is walked statically: client files as written, lib files as compiled here (type-only
@@ -58,29 +46,11 @@
 //   nolesson     an edit is not marked as an edit                                  {F_LESSON}
 //   norevert     a failed send stays marked sent                                   {F_FAIL_REVERT}
 //   listfollowup the Drafts tab lists every kind                                   {F_MAIL_TAB}
-//   replyconsent reply cards still need consent                                  {F_REPLY_NO_CONSENT}
-//   anyreply     the exemption ignores the channel and covers booking links       {F_OTHER_CONSENT}
-//   keepopen     a cleared card's open draft is left as it was                    {F_CLEARED_REJECTS}
 //   clientreach  check.ts imports the run again, and the run imports followup.ts   {F_CLIENT_SAFE}
-//
-// hub-ops inbox 004 and 005:
-//   F_COVERED_SKIP    a situation a funnel campaign covers (ctx.skip) is never drafted; the others are
-//   F_CONV_SEND       a text sent from Conversations closes the pending text follow-up as sent, with the sent message's id
-//                     and edited when the text differs (unedited when the same); the waiting row clears "answered from
-//                     Conversations"; the run's learning leaves one lesson on the edited one only
-//   F_CONV_CONSENT    the Conversations send skips SMS consent only for a reply to their waiting text (an open
-//                     text_waiting_1h with its pending draft): not for a text follow-up on another situation, nor with no draft
-//   F_NOT_NEEDED      No reply needed on a waiting text skips its pending drafted reply with the one not-needed lesson
-//                     (the reason named); a draft on another situation, and one already sent, are untouched
-//
-//   draftcovered  covered situations are drafted too                               {F_COVERED_SKIP}
-//   convkeeps     the draft stays pending after the Conversations send             {F_CONV_SEND}
-//   convanyreply  any pending text draft lifts the consent check                   {F_CONV_CONSENT}
-//   notneededkeeps No reply needed leaves the draft pending                       {F_NOT_NEEDED}
-// TAMPER=1 reddens the sum (23).
+// TAMPER=1 reddens the sum (16).
 const H = require('../agent/lib/harness.cjs')
 
-const RUN = 'lib/touchpoints/run.ts', CK = 'lib/resolve/check.ts', RV = 'lib/drafts/review.ts', CH = 'lib/touchpoints/channel.ts', FU = 'lib/touchpoints/followup.ts', FS = 'lib/touchpoints/followup-send.ts', TS = 'lib/touchpoints/text-state.ts'
+const RUN = 'lib/touchpoints/run.ts', CK = 'lib/resolve/check.ts', RV = 'lib/drafts/review.ts', CH = 'lib/touchpoints/channel.ts', FU = 'lib/touchpoints/followup.ts', FS = 'lib/touchpoints/followup-send.ts'
 const TAMPERS = {
   inboundfirst: [[CH, "  const out = latest('outbound')\n", "  const out = latest('inbound') ?? latest('outbound')\n"]],
   replylast: [[CH, "  if (kind === 'text_no_reply') return { channel: 'sms', why: 'they texted us' }\n  if (kind === 'inbound_no_reply') return { channel: 'email', why: 'they emailed us' }\n", '']],
@@ -91,30 +61,19 @@ const TAMPERS = {
   autosent: [[FU, "{ ...base, status: 'pending', subject:", "{ ...base, status: 'sent', sent_at: iso(now), subject:"]],
   noclaim: [[FS, ".update({ status: 'sent', sent_at: at, ...reviewed }).eq('id', r.id).eq('status', 'pending')", ".update({ status: 'sent', sent_at: at, ...reviewed }).eq('id', r.id)"]],
   skipkeeps: [[FS, '    await clear(FOLLOWUP_SKIPPED)\n', '']],
-  noconsent: [[FS, "    if (!reply && !contact.sms_consent) return 'This contact has not given SMS consent, so the text cannot be sent.'\n", '']],
+  noconsent: [[FS, "    if (!contact.sms_consent) return 'This contact has not given SMS consent, so the text cannot be sent.'\n", '']],
   nodnc: [[FS, "  if (await d.isDnc(row.org_id, contact)) return 'This contact is on the do not contact list. Nothing can be sent.'\n", '']],
   showprivate: [[FS, "const hidden = !!row && (row as any).channel === 'email' && !!(row as any).connection_id && !box", 'const hidden = false']],
   nolesson: [[FS, '{ ...(r.draft_shape ?? {}), edited: true }', '{ ...(r.draft_shape ?? {}) }']],
   clientreach: [[CK, "from '@/lib/touchpoints/board'", "from '@/lib/touchpoints/run'"],
     [RUN, "import type { FollowupRunOut, DraftCtx } from './followup'", "import { draftFollowups as staticDraft, type FollowupRunOut, type DraftCtx } from './followup'\nexport const STATIC_DRAFT = staticDraft"]],
   listfollowup: [[RV, ".eq('kind', 'support').neq('status', 'skipped')", ".neq('status', 'skipped')"]],
-  replyconsent: [[FS, '  const reply = isReplyToThem(kind, row.channel)', '  const reply = false && isReplyToThem(kind, row.channel)']],
-  anyreply: [[FS, "export const REPLY_CHANNEL: Record<string, 'sms' | 'email'> = { text_no_reply: 'sms', inbound_no_reply: 'email' }",
-    "export const REPLY_CHANNEL: Record<string, 'sms' | 'email'> = { text_no_reply: 'sms', inbound_no_reply: 'email', booking_link_not_booked: 'email' }"],
-    [FS, '!!kind && REPLY_CHANNEL[kind] === channel', '!!kind && !!REPLY_CHANNEL[kind] && !!channel']],
-  keepopen: [[RUN, '  if (!situationIds.length) return\n', '  return\n']],
-  draftcovered: [[FU, '.filter((r) => !ctx.skip?.has(r.id))', '.filter(() => true)']],
-  convkeeps: [[TS, ".update({ status: 'sent', sent_at: at, reviewed_at: at, draft_shape: shape, updated_at: at })", ".update({ status: 'pending', draft_shape: shape, updated_at: at })"]],
-  convanyreply: [[TS, '  return d?.kind === TEXT_WAIT_KIND', '  return !!d']],
-  notneededkeeps: [[TS, ".update({ status: 'skipped', reviewed_at: at, lesson: notNeededLesson(reason), updated_at: at })", ".update({ updated_at: at })"]],
   norevert: [[FS, "    await db.from('hub_drafts').update({ status: 'pending', sent_at: null, reviewed_at: null, reviewed_by: null, updated_at: at }).eq('id', r.id).eq('status', 'sent')\n", '']],
 }
 const RED_OF = {
   inboundfirst: ['F_LAST_OUTBOUND'], replylast: ['F_REPLY_SAME'], nolink: ['F_BOOK_LINK'], noinbound: ['F_INBOUND_ONLY'], nonesms: ['F_NONE'],
   countengine: ['F_ENGINE_IGNORED'], autosent: ['F_RUN_DRAFTS_ONLY'], noclaim: ['F_ONE_SEND'], skipkeeps: ['F_SKIP'], noconsent: ['F_CONSENT'],
   nodnc: ['F_DNC'], showprivate: ['F_PRIVATE'], nolesson: ['F_LESSON'], norevert: ['F_FAIL_REVERT'], listfollowup: ['F_MAIL_TAB'], clientreach: ['F_CLIENT_SAFE'],
-  replyconsent: ['F_REPLY_NO_CONSENT'], anyreply: ['F_OTHER_CONSENT'], keepopen: ['F_CLEARED_REJECTS'],
-  draftcovered: ['F_COVERED_SKIP'], convkeeps: ['F_CONV_SEND'], convanyreply: ['F_CONV_CONSENT'], notneededkeeps: ['F_NOT_NEEDED'],
 }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-followups')
@@ -124,7 +83,6 @@ const fu = load(FU)
 const fs = load(FS)
 const chan = load(CH)
 const review = load(RV)
-const ts = load(TS)
 
 const ORG = 'org-1', OWNER = 'owner-1', USER = 'user-1'
 const NOW = Date.parse('2026-12-04T15:00:00Z') // 10:00 AM ET
@@ -200,8 +158,6 @@ const contact = (id, extra = {}) => ({ id, org_id: ORG, first_name: id, last_nam
   do_not_contact: false, merged_into_id: null, archived_at: null, sms_consent: true, email_consent: true, ...extra })
 
 const rows = []
-let sweptOld = null, dnc4 = false
-const dncInfo = {}
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
 
 ;(async () => {
@@ -237,7 +193,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
         { id: 'mm-i2', connection_id: 'box1', gmail_message_id: 'g-i2', gmail_thread_id: 'th-i2', from_address: 'ci2@example.com', received_at: ago(30) }],
       hub_resource_links: [{ id: 'L1', org_id: ORG, contact_id: 'cBT', code: 'CODEtext00001', created_at: ago(72) }, { id: 'L2', org_id: ORG, contact_id: 'cBE', code: 'CODEmail00002', created_at: ago(72) }],
       hub_touchpoint_situations: [
-        sit('sA', 'cA', 'coursework_quiet'), sit('sB', 'cB', 'discovery_no_followup'), sit('sR1', 'cR1', 'text_waiting_1h', { message_id: 'm-r1' }),
+        sit('sA', 'cA', 'coursework_quiet'), sit('sB', 'cB', 'discovery_no_followup'), sit('sR1', 'cR1', 'text_no_reply', { message_id: 'm-r1' }),
         sit('sR2', 'cR2', 'inbound_no_reply', { message_id: 'mm-r2', mailbox_id: 'box1' }), sit('sBT', 'cBT', 'booking_link_not_booked', { link_id: 'L1' }),
         sit('sBE', 'cBE', 'booking_link_not_booked', { link_id: 'L2' }), sit('sI', 'cI', 'coursework_quiet'), sit('sI2', 'cI2', 'coursework_quiet'), sit('sC', 'cC', 'discovery_no_followup'), sit('sN', 'cN', 'coursework_quiet'),
       ],
@@ -245,8 +201,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     }
     for (const c of T.contacts) c.email = `${c.id.toLowerCase()}@example.com`
     const r = await fu.draftFollowups({ db: memDb(T), orgId: ORG, now: NOW, owner: OWNER, hubUrl: 'https://hub.example' }, { model, mailbox, budgetMs: 60_000 })
-    // a follow-up row's channel; an email placed on their Inbox message (the situation names it) is 'email'
-    const ch = (s) => T.hub_drafts.find((d) => d.source_id === s)?.channel ?? (T.hub_touchpoint_situations.find((x) => x.id === s)?.detail?.inbox_message_id ? 'email' : null)
+    const ch = (s) => T.hub_drafts.find((d) => d.source_id === s)?.channel ?? null
     const all = { sA: ch('sA'), sB: ch('sB'), sR1: ch('sR1'), sR2: ch('sR2'), sBT: ch('sBT'), sBE: ch('sBE'), sI: ch('sI'), sI2: ch('sI2'), sC: ch('sC'), sN: ch('sN'), run: r }
     // and the rule itself, on touches given directly (so no other tamper of the reads can hide it)
     const pure = [
@@ -254,8 +209,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
       chan.resolveChannel('discovery_no_followup', [{ channel: 'email', direction: 'outbound', at: 10 }, { channel: 'sms', direction: 'outbound', at: 5 }, { channel: 'sms', direction: 'inbound', at: 20 }]).channel,
     ]
     check('F_LAST_OUTBOUND', all.sA === 'sms' && all.sB === 'email' && pure[0] === 'sms' && pure[1] === 'email', { ...all, pure })
-    const r2 = T.hub_touchpoint_situations.find((x) => x.id === 'sR2')
-    check('F_REPLY_SAME', all.sR1 === 'sms' && r2.detail.inbox_message_id === 'mm-r2' && !T.hub_drafts.some((d) => d.source_id === 'sR2'), { ...all, r2: r2.detail })
+    check('F_REPLY_SAME', all.sR1 === 'sms' && all.sR2 === 'email', all)
     check('F_BOOK_LINK', all.sBT === 'sms' && all.sBE === 'email', all)
     check('F_INBOUND_ONLY', all.sI === 'sms' && all.sI2 === 'email', all)
     check('F_NONE', all.sN === 'email', all)
@@ -271,18 +225,14 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
       hub_resource_links: [{ id: 'link1', org_id: ORG, resource_id: 'res-book', contact_id: 'cbook', code: 'CODEbook0001', created_at: ago(72), revoked_at: null }],
       hub_booking_syncs: [], hub_mail_messages: [], hub_mail_sent: [], conversations: [], crm_messages: [], hub_lifecycle_events: [],
       kanban_columns: [{ id: 'col-act', org_id: ORG, title: 'Action Steps', sort_order: 1 }, { id: 'col-done', org_id: ORG, title: 'Done', sort_order: 4 }],
-      kanban_tasks: [], job_runs: [],
-      // cleared before this fix with its draft left pending: the run rejects it (F_CLEARED_REJECTS)
-      hub_touchpoint_situations: [{ id: 'sOld', org_id: ORG, contact_id: 'cgone', kind: 'coursework_quiet', situation_key: 'old', task_id: null, cleared_at: ago(5), waiting_since: ago(200) }],
-      hub_drafts: [{ id: 'dOld', org_id: ORG, contact_id: 'cgone', source_table: 'hub_touchpoint_situations', source_id: 'sOld', kind: 'followup', channel: 'sms', status: 'pending', body: 'Hi' }],
+      kanban_tasks: [], hub_touchpoint_situations: [], job_runs: [], hub_drafts: [],
     }
     const before = fetches.length
     const out = await run.runTouchpoints({ db: memDb(T), orgId: ORG, now: NOW, enrolledPipeline: 'enrolled', owner: OWNER, hubUrl: 'https://hub.example',
       isTest: () => false, slack: async () => ({ ok: true, code: null }), followups: { draft: (ctx) => fu.draftFollowups(ctx, { model, mailbox, budgetMs: 60_000 }) } })
-    const s = T.hub_touchpoint_situations.find((x) => x.id !== 'sOld')
+    const s = T.hub_touchpoint_situations[0]
     const d = T.hub_drafts.filter((x) => x.source_id === s?.id)
-    sweptOld = T.hub_drafts.find((x) => x.id === 'dOld')?.status
-    check('F_RUN_DRAFTS_ONLY', out.raised === 1 && s && !s.task_id && T.kanban_tasks.length === 0 && d.length === 1 && d[0].status === 'pending' && !d[0].sent_at && d[0].kind === 'followup'
+    check('F_RUN_DRAFTS_ONLY', out.raised === 1 && s?.task_id && d.length === 1 && d[0].status === 'pending' && !d[0].sent_at && d[0].kind === 'followup'
       && /\/r\/CODEbook0001/.test(String(modelCalls.map((m) => m.system?.[0]?.text).join(' '))) && typeof d[0].body === 'string' && d[0].body.length > 10
       && T.crm_messages.length === 0 && fetches.length === before && out.followups?.drafted === 1, { out, d })
   }
@@ -331,8 +281,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     // F_DNC
     const n2 = sms.length
     const c4 = await fs.actFollowup(deps(), 's4', 'send')
-    dnc4 = c4.status === 403 && /do not contact/.test(c4.body.error) && sms.length === n2 && draft('d4').status === 'pending'
-    dncInfo.c4 = c4
+    check('F_DNC', c4.status === 403 && /do not contact/.test(c4.body.error) && sms.length === n2 && draft('d4').status === 'pending', { c4 })
 
     // F_PRIVATE
     const v5 = await fs.viewFollowup(deps(), 's5')
@@ -349,53 +298,6 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     const s7 = await fs.actFollowup(deps(), 's7', 'send')
     const sit7 = T.hub_touchpoint_situations.find((x) => x.id === 's7')
     check('F_FAIL_REVERT', s7.status === 502 && draft('d7').status === 'pending' && !draft('d7').sent_at && draft('d7').body && !sit7.cleared_at && card('k7').column_id === 'col-rev', { s7, d7: draft('d7') })
-  }
-
-  // ══ hub-ops inbox 003: reply cards need no consent; other cards keep it; a cleared card rejects its open draft ══
-  {
-    const T = {
-      contacts: [contact('r1', { sms_consent: false }), contact('r2', { email_consent: false }), contact('r3', { sms_consent: false, email_consent: false, do_not_contact: true }),
-        contact('o1', { email_consent: false }), contact('o2', { email_consent: false }), contact('x1'), contact('x2'), contact('x3')],
-      kanban_columns: [{ id: 'col-rev', org_id: ORG, title: 'Follow-ups to review', sort_order: 1 }, { id: 'col-done', org_id: ORG, title: 'Done', sort_order: 4 }],
-      kanban_tasks: [], hub_touchpoint_situations: [], hub_drafts: [],
-    }
-    const add = (sid, cid, kind, channel, status = 'pending') => {
-      T.kanban_tasks.push({ id: `k-${sid}`, org_id: ORG, column_id: 'col-rev', title: cid, description: 'Why' })
-      T.hub_touchpoint_situations.push({ id: sid, org_id: ORG, contact_id: cid, kind, task_id: `k-${sid}`, cleared_at: null })
-      T.hub_drafts.push({ id: `d-${sid}`, org_id: ORG, contact_id: cid, source_table: 'hub_touchpoint_situations', source_id: sid, kind: 'followup', channel, status,
-        subject: channel === 'email' ? 'Re: Question' : null, body: 'Hi, thanks for writing. Happy to help. - Cameron', to_header: channel === 'email' ? `${cid}@example.com` : null,
-        connection_id: channel === 'email' ? 'box-send' : null, gmail_thread_id: null, draft_shape: { words: 8 } })
-    }
-    add('sr1', 'r1', 'text_no_reply', 'sms'); add('sr2', 'r2', 'inbound_no_reply', 'email'); add('sr3', 'r3', 'inbound_no_reply', 'email')
-    add('so1', 'o1', 'booking_link_not_booked', 'email'); add('so2', 'o2', 'text_no_reply', 'email')
-    add('sx1', 'x1', 'coursework_quiet', 'sms'); add('sx2', 'x2', 'coursework_quiet', 'sms', 'sent'); add('sx3', 'x3', 'coursework_quiet', 'email', 'needs_person')
-    const sms = [], mails = []
-    const box = { id: 'box-send', email_address: 'cameron@neuroprogeny.com', status: 'active', scopes: [fs.SEND_SCOPE] }
-    const deps = () => ({ db: memDb(T), userId: USER, orgIds: [ORG], now: new Date(NOW), visibleMailbox: async () => box, isDnc: async (_o, c) => !!c.do_not_contact,
-      sendSms: async (a) => { sms.push(a) }, sendEmail: async (a) => { mails.push(a) } })
-    const draft = (sid) => T.hub_drafts.find((x) => x.source_id === sid)
-
-    const vr1 = await fs.viewFollowup(deps(), 'sr1')
-    const r1 = await fs.actFollowup(deps(), 'sr1', 'send')
-    const r2 = await fs.actFollowup(deps(), 'sr2', 'send')
-    const r3 = await fs.actFollowup(deps(), 'sr3', 'send')
-    check('F_REPLY_NO_CONSENT', vr1.body.draft?.block === null && r1.status === 200 && r2.status === 200 && sms.filter((x) => x.contactId === 'r1').length === 1
-      && mails.filter((x) => x.contactId === 'r2').length === 1 && draft('sr1').status === 'sent' && draft('sr2').status === 'sent', { vr1, r1, r2 })
-    // do not contact still blocks a reply card (F_DNC covers both: a coursework text, and this inbound_no_reply email)
-    check('F_DNC', dnc4 && r3.status === 403 && /do not contact/.test(r3.body.error) && !mails.some((x) => x.contactId === 'r3') && draft('sr3').status === 'pending', { ...dncInfo, r3 })
-
-    const o1 = await fs.actFollowup(deps(), 'so1', 'send')
-    const o2 = await fs.actFollowup(deps(), 'so2', 'send')
-    // and the rule itself, called directly, so a tamper of the send path cannot hide it
-    const pureOther = [fs.isReplyToThem('booking_link_not_booked', 'email'), fs.isReplyToThem('text_no_reply', 'email'), fs.isReplyToThem('coursework_quiet', 'sms'), fs.isReplyToThem('inbound_no_reply', 'sms')]
-    check('F_OTHER_CONSENT', pureOther.every((x) => x === false) && o1.status === 403 && /email consent/.test(o1.body.error) && o2.status === 403 && /email consent/.test(o2.body.error)
-      && !mails.some((x) => x.contactId === 'o1') && !mails.some((x) => x.contactId === 'o2') && draft('so1').status === 'pending' && draft('so2').status === 'pending', { o1, o2, pureOther })
-
-    // a card clears on its own (the run's path) with a pending draft, one with a sent draft, one with needs_person
-    const sit = (id) => T.hub_touchpoint_situations.find((x) => x.id === id)
-    for (const id of ['sx1', 'sx2', 'sx3']) await run.clearSituation(memDb(T), NOW, sit(id), 'no longer applies', 'col-done', null)
-    check('F_CLEARED_REJECTS', draft('sx1').status === 'rejected' && draft('sx2').status === 'sent' && draft('sx3').status === 'rejected' && !!sit('sx1').cleared_at
-      && sweptOld === 'rejected', { sx1: draft('sx1').status, sx2: draft('sx2').status, sx3: draft('sx3').status, sweptOld })
   }
 
   // ══ the Mail section's Drafts tab never lists a follow-up ══
@@ -456,65 +358,6 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     const bad = []
     for (const t of Array.from(reached).filter((n) => n.startsWith('lib/touchpoints/'))) for (const n of reach(t)) if (n.startsWith('lib/mail/') || n.startsWith('builtin:')) bad.push(`${t} -> ${n}`)
     check('F_CLIENT_SAFE', clients.length > 50 && reached.has('lib/resolve/check') && bad.length === 0, { clients: clients.length, bad: Array.from(new Set(bad)).slice(0, 6) })
-  }
-
-  // ══ hub-ops inbox 005: a covered situation is not drafted ══
-  {
-    var sit = (id, contactId, kind, detail = {}) => ({ id, org_id: ORG, contact_id: contactId, kind, situation_key: `${contactId}:${kind}:x`, waiting_since: ago(60), opened_at: ago(1), cleared_at: null, detail, task_id: null, severity: 'low' })
-    const T = {
-      contacts: [contact('cv1'), contact('cv2')], hub_mail_connections: [{ id: 'box1', org_id: ORG, owner_user_id: OWNER, email_address: 'cameron@neuroprogeny.com', status: 'active' }],
-      conversations: [], crm_messages: [], hub_mail_sent: [], hub_mail_messages: [], hub_resource_links: [], team_profiles: [], profiles: [], sequences: [], hub_drafts: [],
-      hub_touchpoint_situations: [sit('sV1', 'cv1', 'coursework_quiet'), sit('sV2', 'cv2', 'coursework_quiet')],
-    }
-    for (const c of T.contacts) c.email = `${c.id}@example.com`
-    const r = await fu.draftFollowups({ db: memDb(T), orgId: ORG, now: NOW, owner: OWNER, hubUrl: 'https://hub.example', skip: new Set(['sV1']) }, { model, mailbox, budgetMs: 60_000 })
-    check('F_COVERED_SKIP', !T.hub_drafts.some((d) => d.source_id === 'sV1') && T.hub_drafts.filter((d) => d.source_id === 'sV2').length === 1, { r, d: T.hub_drafts.map((d) => d.source_id) })
-  }
-
-  // ══ hub-ops inbox 004 step 3: the Conversations end ══
-  {
-    const mk = () => ({
-      contacts: [contact('cw'), contact('cq'), contact('cz')],
-      hub_touchpoint_situations: [sit('sW', 'cw', 'text_waiting_1h', { message_id: 'm-w' }), sit('sQ', 'cq', 'coursework_quiet')],
-      hub_drafts: [
-        { id: 'dW', org_id: ORG, contact_id: 'cw', source_table: 'hub_touchpoint_situations', source_id: 'sW', kind: 'followup', channel: 'sms', status: 'pending', body: 'Hi, yes, Tuesday works.', draft_shape: { words: 4 }, created_at: ago(1) },
-        { id: 'dQ', org_id: ORG, contact_id: 'cq', source_table: 'hub_touchpoint_situations', source_id: 'sQ', kind: 'followup', channel: 'sms', status: 'pending', body: 'Checking in.', draft_shape: {}, created_at: ago(1) },
-      ],
-      crm_messages: [{ id: 'sent-1', body: 'Hi! Tuesday at 3 works, see you then.' }],
-      kanban_columns: [{ id: 'col-done', org_id: ORG, title: 'Done', sort_order: 4 }, { id: 'col-trash', org_id: ORG, title: 'Trash', sort_order: 6 }], kanban_tasks: [],
-    })
-    // edited: what was sent differs from the draft
-    const T = mk()
-    const o = await ts.textSent(memDb(T), ORG, 'cw', NOW, { messageId: 'sent-1', text: 'Hi! Tuesday at 3 works, see you then.' })
-    const dW = T.hub_drafts.find((d) => d.id === 'dW'), sW = T.hub_touchpoint_situations.find((x) => x.id === 'sW')
-    const n = await fu.learnSentTexts({ db: memDb(T), orgId: ORG, now: NOW, owner: OWNER, hubUrl: 'https://hub.example' }, { model, mailbox, budgetMs: 60_000 })
-    // unedited: sent as drafted
-    const T2 = mk()
-    await ts.textSent(memDb(T2), ORG, 'cw', NOW, { messageId: 'sent-2', text: 'Hi, yes, Tuesday works.' })
-    const n2 = await fu.learnSentTexts({ db: memDb(T2), orgId: ORG, now: NOW, owner: OWNER, hubUrl: 'https://hub.example' }, { model, mailbox, budgetMs: 60_000 })
-    const dW2 = T2.hub_drafts.find((d) => d.id === 'dW')
-    check('F_CONV_SEND', o.closed === 1 && o.waiting === 1 && dW.status === 'sent' && dW.draft_shape.edited === true && dW.draft_shape.sent_message_id === 'sent-1'
-      && sW.cleared_at && sW.cleared_reason === 'answered from Conversations' && T.hub_drafts.find((d) => d.id === 'dQ').status === 'pending'
-      && n === 1 && dW.lesson === 'Cameron keeps follow-ups to two sentences.' && dW2.status === 'sent' && dW2.draft_shape.edited === false && n2 === 0 && !dW2.lesson,
-      { o, dW, sW: [sW.cleared_at, sW.cleared_reason], n, dW2, n2 })
-  }
-  {
-    const T = {
-      contacts: [contact('cw'), contact('cq'), contact('cz')],
-      hub_touchpoint_situations: [sit('sW', 'cw', 'text_waiting_1h', { message_id: 'm-w' }), sit('sQ', 'cq', 'coursework_quiet')],
-      hub_drafts: [
-        { id: 'dW', org_id: ORG, contact_id: 'cw', source_table: 'hub_touchpoint_situations', source_id: 'sW', kind: 'followup', channel: 'sms', status: 'pending', body: 'a', created_at: ago(1) },
-        { id: 'dQ', org_id: ORG, contact_id: 'cq', source_table: 'hub_touchpoint_situations', source_id: 'sQ', kind: 'followup', channel: 'sms', status: 'pending', body: 'b', created_at: ago(1) },
-      ],
-    }
-    const db = memDb(T)
-    const got = [await ts.replyToTheirText(db, ORG, 'cw'), await ts.replyToTheirText(db, ORG, 'cq'), await ts.replyToTheirText(db, ORG, 'cz')]
-    check('F_CONV_CONSENT', got[0] === true && got[1] === false && got[2] === false, { got })
-    T.hub_drafts.push({ id: 'dS', org_id: ORG, contact_id: 'cw', source_table: 'hub_touchpoint_situations', source_id: 'sW', kind: 'followup', channel: 'sms', status: 'sent', body: 'c' })
-    const n = await ts.textNotNeeded(memDb(T), ['sW'], 'a personal contact', NOW)
-    const st = (id) => T.hub_drafts.find((d) => d.id === id)
-    check('F_NOT_NEEDED', n === 1 && st('dW').status === 'skipped' && st('dW').lesson === 'A person marked a text like this as needing no reply (a personal contact).'
-      && st('dQ').status === 'pending' && !st('dQ').lesson && st('dS').status === 'sent' && !st('dS').lesson, { n, d: T.hub_drafts.map((d) => [d.id, d.status, d.lesson]) })
   }
 
   H.report(rows, active, RED_OF)

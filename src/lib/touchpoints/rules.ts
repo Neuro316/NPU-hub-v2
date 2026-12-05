@@ -12,11 +12,8 @@ const DAY = 24 * HOUR
 /** How long someone waits before it is a situation. One place, no settings UI in Part 1. */
 export const THRESHOLDS: Record<SituationKind, number> = {
   booking_link_not_booked: 48 * HOUR,
-  // hub-ops inbox 004 (Shane 2026-12-04): emails at 4 hours, drafted through the Inbox
-  inbound_no_reply: 4 * HOUR,
-  // THE text clock (hub-ops inbox 004): the #np-follow-ups text alert reads it (text-alerts.ts TEXT_WAIT_MS). The
-  // text_no_reply situation itself is retired: a waiting text is the alert's text_waiting_1h row, with its draft
-  text_no_reply: HOUR,
+  inbound_no_reply: 24 * HOUR,
+  text_no_reply: 24 * HOUR,
   coursework_quiet: 7 * DAY,
   discovery_no_followup: 48 * HOUR,
 }
@@ -120,36 +117,5 @@ export function digestText(counts: Partial<Record<SituationKind, number>>): stri
   const hot = SITUATIONS.filter((k) => (counts[k] ?? 0) >= DIGEST_MIN)
   if (!hot.length) return null
   const lines = hot.map((k) => `- ${PLAIN[k]}: ${counts[k]} in the last 7 days. Suggested fix: ${SUGGESTION[k]}.`)
-  return ['Touchpoints: people left waiting on us this week', ...lines, 'Each one is posted in #np-follow-ups with a link to the conversation and its drafted reply.'].join('\n')
+  return ['Touchpoints: people left waiting on us this week', ...lines, 'The cards are in Follow-ups to review on the board.'].join('\n')
 }
-
-// ── follow-up types, modes and campaign coverage (hub-ops inbox 004 and 005) ─────────────────────────────────────
-/** The follow-up types a mode is read for: the text alert ('text') and the situations that still raise. */
-export const FOLLOWUP_TYPES = ['text', 'inbound_no_reply', 'booking_link_not_booked', 'discovery_no_followup', 'coursework_quiet'] as const
-export type FollowupType = (typeof FOLLOWUP_TYPES)[number]
-/** 'review' (the Slack link flow) is the only mode honoured now; 'buttons' and 'auto' are reserved for later. */
-export type FollowupMode = 'review'
-export const RESERVED_MODES = ['buttons', 'auto']
-/** org_settings 'hub_followup_modes' (a JSON object of type to mode): every type is 'review'. Any other value, reserved
- *  or unknown, is noted in the run detail and treated as 'review'. */
-export function followupModes(raw: unknown): { modes: Record<FollowupType, FollowupMode>; ignored: string[] } {
-  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
-  const modes = {} as Record<FollowupType, FollowupMode>
-  const ignored: string[] = []
-  for (const t of FOLLOWUP_TYPES) {
-    modes[t] = 'review'
-    const v = obj[t]
-    if (v !== undefined && v !== 'review') ignored.push(`${t}: '${String(v).slice(0, 20)}' is not honoured yet, so review`)
-  }
-  return { modes, ignored }
-}
-
-/** 005: a touchpoint follow-up is not drafted or posted while a funnel campaign covers the person for that situation:
- *  an ACTIVE, unfinished campaign_enrollments row in one of these funnel campaigns (by name, case and spacing aside).
- *  inbound_no_reply and the text alert are one-off replies: no campaign covers them. */
-export const COVERED_BY: Partial<Record<SituationKind, string[]>> = {
-  discovery_no_followup: ['Post-discovery follow-up', 'Discovery no-show'],
-  coursework_quiet: ['Drop-off nudge'],
-  booking_link_not_booked: ['Post-discovery follow-up'],
-}
-export const campaignKey = (name: unknown) => String(name ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()

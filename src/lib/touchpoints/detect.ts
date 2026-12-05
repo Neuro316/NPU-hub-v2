@@ -8,10 +8,10 @@
 //   booking_link_not_booked  a booking link (hub_resource_links on a 'booking_link' resource, not revoked) shared more
 //                            than 48 h ago, and no University booking (hub_booking_syncs) for the contact since.
 //   inbound_no_reply         the contact's email (hub_mail_messages.from_address = their address) reached a connected
-//                            mailbox more than 4 h ago (THRESHOLDS) and that mailbox has sent them nothing since (hub_mail_sent,
+//                            mailbox more than 24 h ago and that mailbox has sent them nothing since (hub_mail_sent,
 //                            metadata only). Reads id, mailbox, thread, sender and received time; never subject or body.
-//   text_no_reply            RETIRED (hub-ops inbox 004): a waiting text is the #np-follow-ups alert (text-alerts.ts),
-//                            at one hour, with its drafted reply. Nothing is raised for it here.
+//   text_no_reply            the contact's latest text (crm_messages in their conversations) is inbound, more than 24 h
+//                            old, with no outbound since.
 //   coursework_quiet         in the Enrolled pipeline at a stage that is not Completed, and no University activity for
 //                            7 days, by the same activity sources as the lifecycle inactive_5d scan (clientActivityTimes).
 //   discovery_no_followup    a discovery call held (lifecycle booking_held or coaching_held, or a synced discovery
@@ -114,10 +114,29 @@ async function inboundMail(d: DetectDeps, out: Detection) {
   }
 }
 
-/** text_no_reply is retired (hub-ops inbox 004): a waiting text is the #np-follow-ups alert's text_waiting_1h row, on
- *  the one text rule (text-alerts.findWaiting), so one text never produces two alerts. Nothing is found here; an open
- *  text_no_reply row left from before clears on the next run. */
-async function texts(_d: DetectDeps, _out: Detection) { /* retired */ }
+async function texts(d: DetectDeps, out: Detection) {
+  const { db, orgId, now } = d
+  const { data: convs, error } = await db.from('conversations').select('id, contact_id').eq('org_id', orgId).gte('last_message_at', iso(d.from))
+  if (error) throw fail('conversations', error)
+  const mine = ((convs ?? []) as any[]).filter((c) => d.contacts.has(c.contact_id))
+  if (!mine.length) return
+  const byConv = new Map(mine.map((c) => [c.id as string, c.contact_id as string]))
+  const { data: msgs, error: mErr } = await db.from('crm_messages').select('id, conversation_id, direction, created_at').in('conversation_id', Array.from(byConv.keys()))
+    .gte('created_at', iso(d.from))
+  if (mErr) throw fail('crm_messages', mErr)
+  const byContact = new Map<string, any[]>()
+  for (const m of (msgs ?? []) as any[]) { const c = byConv.get(m.conversation_id)!; byContact.set(c, [...(byContact.get(c) ?? []), m]) }
+  for (const [contactId, list] of Array.from(byContact.entries())) {
+    const sorted = list.slice().sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+    const lastOut = sorted.filter((m) => m.direction === 'outbound').reduce((t, m) => Math.max(t, Date.parse(m.created_at)), 0)
+    for (const m of sorted) if (m.direction === 'inbound' && Date.parse(m.created_at) <= lastOut) out.resolved.set(key(contactId, 'text_no_reply', m.id), CLEARED.text_no_reply)
+    const last = sorted[sorted.length - 1]
+    if (!last || last.direction !== 'inbound' || now - Date.parse(last.created_at) < THRESHOLDS.text_no_reply) continue
+    const first = sorted.find((m) => m.direction === 'inbound' && Date.parse(m.created_at) > lastOut)!
+    out.found.push({ contactId, kind: 'text_no_reply', key: key(contactId, 'text_no_reply', first.id), triggerId: first.id, since: first.created_at,
+      detail: { message_id: first.id, received_at: first.created_at } })
+  }
+}
 
 async function coursework(d: DetectDeps, out: Detection) {
   const { db, orgId, now } = d
