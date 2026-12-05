@@ -10,8 +10,8 @@
 //   F_LAST_OUTBOUND   a card's draft goes on the channel of the latest one-to-one outbound touch: last a Hub text -> a text,
 //                     last a mailbox email -> an email, even when their own latest message came the other way
 //   F_REPLY_SAME      a waiting text (the alert's text_waiting_1h row) is answered by text, whatever we sent them last
-//                     (decision 2); an inbound_no_reply makes no follow-up row: it goes the Inbox way, the situation naming
-//                     the message the Slack link opens (detail.inbox_message_id, hub-ops inbox 004 step 4)
+//                     (decision 2); an inbound_no_reply is NOT drafted by the run (hub-ops inbox 009: the Inbox's own drafter
+//                     and triage own emails): no follow-up row, no Inbox draft, nothing written on the situation
 //   F_BOOK_LINK       a booking link sent by text gets a text, sent by email an email, even when a later touch used the other
 //   F_INBOUND_ONLY    with no outbound touch, the channel of their latest inbound message (a text -> a text, an email -> an email)
 //   F_NONE            with no history at all, an email
@@ -103,7 +103,7 @@ const TAMPERS = {
     "export const REPLY_CHANNEL: Record<string, 'sms' | 'email'> = { text_no_reply: 'sms', inbound_no_reply: 'email', booking_link_not_booked: 'email' }"],
     [FS, '!!kind && REPLY_CHANNEL[kind] === channel', '!!kind && !!REPLY_CHANNEL[kind] && !!channel']],
   keepopen: [[RUN, '  if (!situationIds.length) return\n', '  return\n']],
-  draftcovered: [[FU, '.filter((r) => !ctx.skip?.has(r.id))', '.filter(() => true)']],
+  draftcovered: [[FU, '.filter((r) => !ctx.skip?.has(r.id) && ', '.filter((r) => ']],
   convkeeps: [[TS, ".update({ status: 'sent', sent_at: at, reviewed_at: at, draft_shape: shape, updated_at: at })", ".update({ status: 'pending', draft_shape: shape, updated_at: at })"]],
   convanyreply: [[TS, '  return d?.kind === TEXT_WAIT_KIND', '  return !!d']],
   notneededkeeps: [[TS, ".update({ status: 'skipped', reviewed_at: at, lesson: notNeededLesson(reason), updated_at: at })", ".update({ updated_at: at })"]],
@@ -255,7 +255,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     ]
     check('F_LAST_OUTBOUND', all.sA === 'sms' && all.sB === 'email' && pure[0] === 'sms' && pure[1] === 'email', { ...all, pure })
     const r2 = T.hub_touchpoint_situations.find((x) => x.id === 'sR2')
-    check('F_REPLY_SAME', all.sR1 === 'sms' && r2.detail.inbox_message_id === 'mm-r2' && !T.hub_drafts.some((d) => d.source_id === 'sR2'), { ...all, r2: r2.detail })
+    check('F_REPLY_SAME', all.sR1 === 'sms' && !r2.detail.inbox_message_id && !T.hub_drafts.some((d) => d.source_id === 'sR2' || d.source_id === 'mm-r2'), { ...all, r2: r2.detail })
     check('F_BOOK_LINK', all.sBT === 'sms' && all.sBE === 'email', all)
     check('F_INBOUND_ONLY', all.sI === 'sms' && all.sI2 === 'email', all)
     check('F_NONE', all.sN === 'email', all)
