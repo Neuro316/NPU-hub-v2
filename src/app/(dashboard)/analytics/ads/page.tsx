@@ -1,7 +1,7 @@
 'use client'
 
 // Ads dashboard (superadmin only), URL /analytics/ads. Choose Your Year, Dec 15 2026. Reads /api/analytics/ads: the
-// Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H6, W1) with Meta-reported leads,
+// Webinar scorecard (whole webinar, ignores the range), Meta spend by hook (H0 to H7, W1) with Meta-reported leads,
 // the earlier and other campaigns, the import status, the Broadcasts section and email health per send.
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
