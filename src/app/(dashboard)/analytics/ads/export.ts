@@ -2,7 +2,7 @@
 // of the export"). Built in the browser from the data already on the page; escaping is csvCell/toCsv in roi.ts.
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
 // include and exclude lists, the spend the exclude list left out of the range), then the column header, then the rows.
-import { toCsv, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
+import { toCsv, type AdLine, type NoLeadFlag, type WorkbookDownloads, type WorkbookBucket } from '@/lib/ads/roi'
 import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
 
@@ -17,6 +17,7 @@ export interface ExportData {
   settings: { campaign_name_include: string[]; campaign_name_exclude: string[] }
   left_out: { amount: number; campaigns: number }
   no_leads: NoLeadFlag[]
+  workbook?: ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
   status: { lastImportedAt: string | null }
   hooks: (SpendLine & { row: string })[]; totals: SpendLine
   ads: AdLine[]
@@ -54,7 +55,7 @@ const spendCells = (l: SpendLine | null): Cell[] => (l
   : [null, null, null, null, null, null, null, null])
 
 /**
- * Export by hook: H0 to H7, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
+ * Export by hook: H0 to H7, W1, organic, other (workbook downloads only) and Total. The last four columns come from the scorecard (whole webinar) and
  * follow its state: empty while waiting on import; attend rate empty until the state is ready.
  */
 export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
@@ -67,12 +68,16 @@ export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: 
     if (!c) return [null, null, null, null]
     return [c.registrants, live.state === 'ready' ? pct(c.show_rate) : null, pct(c.registrants ? c.booked / c.registrants : null), money(c.cost_per_booked_call)]
   }
+  // workbook downloads in the range, per hook: their own column, never added to registrants or leads
+  const wb = d.workbook && d.workbook.state === 'ready' ? d.workbook : null
+  const wbOf = (h: WorkbookBucket | null): Cell => (wb ? (h === null ? wb.total : wb.byHook[h] ?? 0) : 'unavailable')
   const lines: Cell[][] = [
     ...meta(d, now.stamp),
-    ['Hook', ...SPEND_HEAD, `Registrants (${w?.label ?? 'webinar'}, whole webinar)`, 'Attend rate (%)', 'Booked rate (%)', 'Cost per booked call ($)'],
-    ...d.hooks.map((h) => [h.row, ...spendCells(h), ...scoreOf(h.row)]),
-    ['organic', ...spendCells(null), ...scoreOf('organic')],
-    ['Total', ...spendCells(d.totals), ...scoreOf(null)],
+    ['Hook', ...SPEND_HEAD, `Registrants (${w?.label ?? 'webinar'}, whole webinar)`, 'Attend rate (%)', 'Booked rate (%)', 'Cost per booked call ($)', 'Workbook downloads (people, range)'],
+    ...d.hooks.map((h) => [h.row, ...spendCells(h), ...scoreOf(h.row), wbOf(h.row as WorkbookBucket)]),
+    ['organic', ...spendCells(null), ...scoreOf('organic'), wbOf('organic')],
+    ['other', ...spendCells(null), null, null, null, null, wbOf('other')],
+    ['Total', ...spendCells(d.totals), ...scoreOf(null), wbOf(null)],
   ]
   return { name: `ads-by-hook-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }
