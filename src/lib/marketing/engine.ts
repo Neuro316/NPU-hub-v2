@@ -18,6 +18,7 @@ import { endAsExited, exitReason, parseExitRules, isTestDrive } from './exits'
 import { BOOKING_TOKEN, CHECKOUT_TOKEN, applyLinks, checkoutUrl, parseEntryPaywalls, paywallEligible, usesToken } from './links'
 import { discoveryBookingUrl, resolveCheckoutPaywall } from './checkout-link'
 import type { EmailProvider, SmsProvider } from './providers/types'
+import { campaignSendMode, holdStep, sweepHeld } from './held'
 
 export const STEP_LEASE_MINUTES = 10
 export const RETRY_MINUTES = 15
@@ -58,7 +59,7 @@ interface TestNote {
 type Gate = { decision: 'allow' | 'deny' | 'defer'; mode: 'live' | 'dry_run'; reason: string; step: string;
   to_address: string | null; consent_event_id: string | null; contact_id?: string; retry_at?: string }
 
-const minutes = (d: Date, n: number) => new Date(d.getTime() + n * 60_000).toISOString()
+export const minutes = (d: Date, n: number) => new Date(d.getTime() + n * 60_000).toISOString()
 
 /** Dedupe key for one step of one campaign enrollment: stable across retries. */
 export function stepDedupeKey(campaignId: string, campaignEnrollmentId: string, stepId: string): string {
@@ -70,7 +71,7 @@ export function assetLink(appUrl: string, token: string): string {
 }
 
 /** Throws unless the write succeeded AND touched exactly one row (a zero-row update returns no error). */
-async function one(q: PromiseLike<{ data: any; error: any }>, what: string): Promise<void> {
+export async function one(q: PromiseLike<{ data: any; error: any }>, what: string): Promise<void> {
   const { data, error } = await q
   const n = Array.isArray(data) ? data.length : data ? 1 : 0
   if (error || n !== 1) throw new Error(`${what}: ${error ? `error ${error.code ?? 'unknown'}` : `matched ${n} rows`}`)
@@ -97,7 +98,7 @@ async function stageForMerge(db: SupabaseClient, orgId: string, contactId: strin
 }
 
 /** Moves to the next step after its delay. A test drive (noDelay) runs the next step on the next engine pass. */
-async function advance(db: SupabaseClient, enr: any, now: Date, noDelay = false): Promise<'advanced' | 'completed'> {
+export async function advance(db: SupabaseClient, enr: any, now: Date, noDelay = false): Promise<'advanced' | 'completed'> {
   const { data: next, error } = await db.from('sequence_steps').select('step_order, delay_minutes')
     .eq('sequence_id', enr.sequence_id).gt('step_order', enr.current_step)
     .order('step_order', { ascending: true }).limit(1)
@@ -126,6 +127,8 @@ export async function processCampaignSteps(deps: EngineDeps, limit = 25): Promis
     .update({ status: 'skipped', skip_reason: 'outcome_unknown' })
     .eq('status', 'sending').eq('source_kind', 'campaign').lt('claimed_at', minutes(now, -STUCK_SEND_MINUTES)).select('id')
   for (const r of reaped ?? []) console.error(`[engine] send=${r.id} stuck in sending; recorded as outcome_unknown, not retried`)
+  // a held step (held.ts) whose person has left the campaign can no longer be sent
+  await sweepHeld(db, now).catch(() => 0)
 
   const { data: due, error } = await db.from('sequence_enrollments')
     .select('id, sequence_id, contact_id, current_step, next_step_at, campaign_enrollment_id')
@@ -331,6 +334,15 @@ async function runOne(deps: EngineDeps, enr: any, now: Date, flagCache: Map<stri
     }
     if (g.mode === 'dry_run') {
       return { ...base, outcome: `dry_run_${await next()}`, mode: 'dry_run', send: sid }
+    }
+
+    // ── hub-ops 005 Part B: a campaign in review (funnel_campaigns.send_mode, 'review' by default) never sends a live
+    //    step here. The rendered copy is held for a person (held.ts) and the enrollment waits on this step; approval.ts
+    //    sends it or marks it not needed. A read or write failure throws: nothing is sent and the step is retried. ──
+    if (await campaignSendMode(db, camp.id) === 'review') {
+      await holdStep(db, { orgId, contactId, sendId: sid, channel, kind, subject: r.subject || null, text: r.text,
+        sequenceEnrollmentId: enr.id, campaignId: camp.id, campaignEnrollmentId: ce.id, stepId: step.id, stepOrder: step.step_order, testDrive }, now)
+      return { ...base, outcome: 'held_for_review', mode: 'live', send: sid }
     }
 
     // ── live: provider gates, then the one send ──
