@@ -99,6 +99,10 @@
 //   H_H7ROW      H7 is a row between H6 and W1; NP_Live_H7_Overstimulated_US-CA_woodsvideo's spend lands in H7 in Spend by
 //                hook and webinar spend exactly as an H6 ad's lands in H6, never in baseline (compared with H6, so a
 //                break of the H token itself, rowparse, is not this check's defect)
+//   W_WORKBOOK   workbook downloads count persons with a np-cyy-workbook request: two cards of one person count once,
+//                a person who had a lead row before (an ad first touch) counts under that hook, a repeat request
+//                counts once, another source (holiday-checklist) is not counted; a first touch with a utm_content that
+//                is not a hook is "other", none is "organic" (4 people: W1 2, other 1, organic 1)
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -158,6 +162,7 @@
 //   nolead      the 3-day minimum and the 50-view boundary drop out    {N_NOLEAD}
 //   noleadwhere an old flagged campaign raises the banner             {N_NOLEADWHERE}
 //   h7row       H7 is dropped from HOOK_ROWS                           {H_H7ROW}
+//   workbook    grouping is skipped and "other" is folded into organic {W_WORKBOOK}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -233,6 +238,10 @@ const TAMPERS = {
   ],
   noleadwhere: [[ROI, 'banner: lastSpend >= recentFrom', 'banner: true']],
   h7row: [[ROI, "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const", "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const"]],
+  workbook: [
+    [ROI, '  for (const person of groupPeople(cards.slice())) {\n', '  for (const person of cards.map((c) => [c])) {\n'],
+    [ROI, "    byHook[hook !== 'organic' ? hook : named ? 'other' : 'organic']++\n", "    byHook[hook !== 'organic' ? hook : 'organic']++\n"],
+  ],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -253,7 +262,7 @@ const RED_OF = {
   bunsub: ['B_UNSUB'], bbooked: ['B_BOOKED'], bsignup: ['B_SIGNUP'], bcsv: ['B_CSV'],
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
-  h7row: ['H_H7ROW'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
+  h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -1052,6 +1061,34 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       ['Spend by hook: H7 holds its spend as H6 does', of('H7') === null ? null : of('H7') * 10, h6 * 7],
       ['never in baseline while H6 is not', t.baselineTotal.spend, h6 === 10 ? 0 : 17],
       ['webinar spend: H7 as H6', w.byHook.H7 === undefined ? null : w.byHook.H7 * 10, w.byHook.H6 * 7],
+    ])
+  }
+
+  // ── Workbook downloads (Shane's ruling, Dec 5 2026) ──
+  {
+    const { workbookDownloads } = roi
+    const SRC = 'np-cyy-workbook'
+    const req = (contact_id, source = SRC) => ({ contact_id, source })
+    const at = (contact_id, first_touch_at, extra = {}) => ({ contact_id, first_touch_at, ad_name: null, adset_name: null, utm_content: null, ...extra })
+    const wb = workbookDownloads(
+      [req('a1'), req('a2'), req('b1'), req('c1'), req('d1'), req('d1'), req('e1', 'holiday-checklist')],
+      SRC,
+      [{ id: 'a1', email: 'ann@example.com' }, { id: 'a2', email: 'ann@example.com' }, { id: 'b1', email: 'bo@example.com' },
+        { id: 'c1', email: 'cy@example.com' }, { id: 'd1', email: 'di@example.com' }, { id: 'e1', email: 'ed@example.com' }],
+      [
+        // ann: two cards; the earlier first touch (W1) wins over the later workbook one
+        at('a1', '2026-11-20T12:00:00.000Z', { utm_content: 'W1' }), at('a2', '2026-12-05T12:00:00.000Z', { utm_content: 'newsletter' }),
+        // bo: a workbook first touch with a utm_content that is not a hook
+        at('b1', '2026-12-05T12:00:00.000Z', { utm_content: 'newsletter' }),
+        // di: came from a W1 ad (had a lead row before), downloaded twice
+        at('d1', '2026-11-28T12:00:00.000Z', { ad_name: 'NP_Live_W1_video' }),
+        // cy: no attribution row at all
+      ])
+    run('W_WORKBOOK', [
+      ['people', wb.total, 4],
+      ['W1 (ann once, di once)', wb.byHook.W1, 2],
+      ['other', wb.byHook.other, 1],
+      ['organic', wb.byHook.organic, 1],
     ])
   }
 
