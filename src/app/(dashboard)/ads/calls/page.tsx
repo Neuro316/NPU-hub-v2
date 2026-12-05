@@ -100,7 +100,6 @@ export default function CallsPage() {
               <span className="text-gray-500">Attempts: {t.attempts}</span>
               <span className="text-gray-500">Due: {when(t.dueAt)}</span>
             </div>
-            {t.question && <div className="text-sm text-gray-800 whitespace-pre-wrap break-words">Their question: {t.question}</div>}
             <div className="flex flex-wrap gap-2">
               {CALL_OUTCOMES.map((o) => (
                 <button key={o} onClick={() => outcome(t.taskId, o)} disabled={!!busy || !canWrite}

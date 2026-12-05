@@ -97,8 +97,6 @@ export interface QueueItem {
   q1: string | null
   q2: string | null
   hook: string | null
-  /** the person's question from the sign-up page (contact_attribution.qualifiers.question), or null */
-  question: string | null
   firstTouchAt: string | null
   dueAt: string | null
   attempts: number
@@ -124,13 +122,7 @@ export function taskPriority(q2: string | null | undefined): 'urgent' | 'high' |
   return r === 0 ? 'urgent' : r === 1 ? 'high' : 'medium'
 }
 
-export interface TaskPerson { contactId: string; firstName: string | null; lastName: string | null; phone: string | null; q1: string | null; q2: string | null; hook: string | null; question?: string | null }
-
-/** Pure: the question kept in contact_attribution.qualifiers (page v6), or null. */
-export const questionFrom = (qualifiers: unknown): string | null => {
-  const q = qualifiers && typeof qualifiers === 'object' ? (qualifiers as Record<string, unknown>).question : null
-  return typeof q === 'string' && q.trim() ? q.trim() : null
-}
+export interface TaskPerson { contactId: string; firstName: string | null; lastName: string | null; phone: string | null; q1: string | null; q2: string | null; hook: string | null }
 
 /** Pure: the public.tasks row for one contact. */
 export function taskFields(orgId: string, p: TaskPerson, assigneeId: string, pipelineId: string, now: Date): Record<string, unknown> {
@@ -139,7 +131,7 @@ export function taskFields(orgId: string, p: TaskPerson, assigneeId: string, pip
     org_id: orgId, contact_id: p.contactId, assigned_to: assigneeId,
     title: `${name}: Choose Your Year call`,
     description: [`Phone: ${p.phone ?? ''}`, `Q1: ${p.q1 ?? 'not answered'}`, `Q2: ${p.q2 ?? 'not answered'}`, `Hook: ${p.hook ?? 'organic'}`,
-      ...(p.question ? [`Their question: ${p.question}`] : []), 'Log the outcome on /ads/calls.'].join('\n'),
+      'Log the outcome on /ads/calls.'].join('\n'),
     priority: taskPriority(p.q2), status: 'todo', source: CALL_TASK_SOURCE, source_id: pipelineId,
     due_date: new Date(now.getTime() + CALL_TASK_DUE_HOURS * 3_600_000).toISOString(),
   }
@@ -301,7 +293,7 @@ export async function planCallTasks(db: SupabaseClient, orgId: string, settings:
       db.from('contacts').select('id, first_name, last_name, phone, tags, do_not_contact').in('id', ch),
       db.from('contact_pipeline_positions').select('contact_id, stage_id').eq('pipeline_id', cyy.pipeline.id).in('contact_id', ch),
       db.from('tasks').select('contact_id').eq('org_id', orgId).eq('source', CALL_TASK_SOURCE).eq('source_id', cyy.pipeline.id).in('contact_id', ch),
-      db.from('contact_attribution').select('contact_id, q1, q2, qualifiers').in('contact_id', ch),
+      db.from('contact_attribution').select('contact_id, q1, q2').in('contact_id', ch),
     ])
     if (c.error) throw fail('contacts', c.error)
     if (pos.error) throw fail('positions', pos.error)
@@ -317,7 +309,7 @@ export async function planCallTasks(db: SupabaseClient, orgId: string, settings:
       const hook = ((x.tags ?? []) as string[]).find((g) => g.startsWith('hook:'))?.slice(5) ?? null
       const at = attr.get(x.id)
       out.rows.push(taskFields(orgId, { contactId: x.id, firstName: x.first_name, lastName: x.last_name, phone: x.phone,
-        q1: at?.q1 ?? null, q2: at?.q2 ?? null, hook, question: questionFrom(at?.qualifiers) }, assignee.id, cyy.pipeline.id, now))
+        q1: at?.q1 ?? null, q2: at?.q2 ?? null, hook }, assignee.id, cyy.pipeline.id, now))
     }
   }
   return out
@@ -372,7 +364,7 @@ export async function loadQueue(db: SupabaseClient, orgId: string, settings: Cal
   for (const ch of chunks(ids, 200)) {
     const [c, a, e] = await Promise.all([
       db.from('contacts').select('id, first_name, last_name, phone, tags').in('id', ch),
-      db.from('contact_attribution').select('contact_id, q1, q2, first_touch_at, qualifiers').in('contact_id', ch),
+      db.from('contact_attribution').select('contact_id, q1, q2, first_touch_at').in('contact_id', ch),
       db.from('ad_events').select('external_id, metadata').eq('event', 'contacted').eq('source', CALL_EVENT_SOURCE).in('contact_id', ch),
     ])
     if (c.error) throw fail('contacts', c.error)
@@ -388,7 +380,7 @@ export async function loadQueue(db: SupabaseClient, orgId: string, settings: Cal
   const items = sortQueue(shown.map((t) => {
     const p = people.get(t.contact_id), a = attr.get(t.contact_id), at = att.get(t.contact_id)
     return { taskId: t.id, contactId: t.contact_id, name: nameOf(p), phone: p?.phone ?? null, q1: a?.q1 ?? null, q2: a?.q2 ?? null,
-      hook: ((p?.tags ?? []) as string[]).find((g) => g.startsWith('hook:'))?.slice(5) ?? null, question: questionFrom(a?.qualifiers),
+      hook: ((p?.tags ?? []) as string[]).find((g) => g.startsWith('hook:'))?.slice(5) ?? null,
       firstTouchAt: a?.first_touch_at ?? null, dueAt: t.due_date, attempts: tries.get(`task:${t.id}`) ?? 0,
       minutes: at?.minutes ?? null, stayedToEnd: at?.stayedToEnd === true }
   }))
