@@ -32,6 +32,7 @@ import { conversationHref } from '@/lib/comms/conversation-link'
 import { altEmails } from '@/lib/contacts/same-person'
 import { DIGEST_HOUR_ET, LOOKBACK_DAYS, THRESHOLDS, nyDayHour, waited } from './rules'
 import { liveResolutions } from '@/lib/resolve/check'
+import { markHeldListed } from '@/lib/marketing/held'
 
 export const TEXT_WAIT_KIND = 'text_waiting_1h'
 /** THE text clock (one hour), in one place: rules.THRESHOLDS.text_no_reply */
@@ -68,7 +69,9 @@ export interface TextAlertDeps {
 /** One newly waiting follow-up in the post: who, the plain why line, how long, and its link. No message text. */
 export interface PostItem { situationId: string; contactId: string; who: string; why: string; waited: string; since: string; href: string; label: string
   /** a draft is really there behind the link (hub-ops inbox 009: the header counts only these) */
-  drafted: boolean }
+  drafted: boolean
+  /** hub-ops 005 Part B: a held campaign step (no situation); it is marked listed on its hub_drafts row */
+  draftId?: string }
 
 /** Pure: one line per person (hub-ops inbox 009): their follow-ups joined, newest first, the longest wait, every
  *  distinct link once. */
@@ -320,7 +323,8 @@ export async function textAlerts(d: TextAlertDeps, people: TextPeople): Promise<
 /** 004: each follow-up is listed once (detail.alerted_at, after Slack accepted the post). */
 async function markListed(d: TextAlertDeps, items: PostItem[]) {
   const { db, now } = d
-  for (const it of items) {
+  await markHeldListed(db, items.filter((i) => i.draftId).map((i) => i.draftId!), now)
+  for (const it of items.filter((i) => !i.draftId)) {
     const { data: row } = await db.from(TABLE).select('detail').eq('id', it.situationId).maybeSingle()
     const { error: aErr } = await db.from(TABLE).update({ detail: { ...((row as any)?.detail ?? {}), alerted_at: iso(now) }, updated_at: iso(now) }).eq('id', it.situationId)
     if (aErr) console.error(`[touchpoints] follow-up mark failed: ${aErr.code ?? 'unknown'}`)

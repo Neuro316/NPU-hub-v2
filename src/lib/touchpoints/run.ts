@@ -37,6 +37,7 @@ import {
 } from './rules'
 import type { PostItem } from './text-alerts'
 import { needsReviewOf } from '@/lib/drafts/review-state'
+import { heldItems } from '@/lib/marketing/held'
 
 export { REVIEW_COLUMN, TABLE, columnId }
 /** Cameron and Shane (Hub profiles): the daily suggestion goes to both. */
@@ -377,7 +378,8 @@ export async function followupItems(db: SupabaseClient, orgId: string, now: numb
   const kinds = SITUATIONS.filter((k) => k !== 'text_no_reply')
   const { data: open } = await db.from(TABLE).select('id, contact_id, kind, waiting_since, detail, task_id').eq('org_id', orgId).in('kind', kinds as unknown as string[]).is('cleared_at', null)
   const rows = ((open ?? []) as any[]).filter((r) => !covered.has(r.id) && !r.detail?.alerted_at && followupEligible(r, now, modes))
-  if (!rows.length) return []
+  const campaign = () => campaignItems(db, orgId, now, hubUrl, names).catch(() => [] as PostItem[])
+  if (!rows.length) return campaign()
   const mailIds = rows.filter((r) => r.kind === 'inbound_no_reply' && r.detail?.message_id).map((r) => String(r.detail.message_id))
   const review = mailIds.length ? await needsReviewOf(db, { messageIds: mailIds }).catch(() => new Map<string, string>()) : new Map<string, string>()
   const others = rows.filter((r) => r.kind !== 'inbound_no_reply')
@@ -408,6 +410,34 @@ export async function followupItems(db: SupabaseClient, orgId: string, now: numb
     }
     // an email to a person who never wrote to our mailboxes: the draft is held in the Hub; the contact is the link
     items.push({ ...base, drafted, href: `${hubUrl}/crm/contacts?id=${encodeURIComponent(r.contact_id)}`, label: 'Open the contact (the draft is held in the Hub)' })
+  }
+  return [...items, ...(await campaign())]
+}
+
+/** hub-ops 005 Part B: each held campaign step (marketing/held.ts) not listed before, with its link: a text opens the
+ *  conversation with the step in the reply box (or the campaign page when there is no conversation yet), an email
+ *  opens the campaign page, where Send and Not needed are. Ids, names, the campaign name and the step only. */
+export async function campaignItems(db: SupabaseClient, orgId: string, now: number, hubUrl: string, names: Map<string, string>): Promise<PostItem[]> {
+  const held = (await heldItems(db, orgId)).filter((h) => !h.listed)
+  if (!held.length) return []
+  const { data: camps } = await db.from('funnel_campaigns').select('id, name').in('id', Array.from(new Set(held.map((h) => h.campaignId))))
+  const campName = new Map(((camps ?? []) as any[]).map((c) => [c.id as string, String(c.name ?? 'Campaign')]))
+  const unnamed = Array.from(new Set(held.map((h) => h.contactId).filter((id) => !names.has(id))))
+  const { data: people } = unnamed.length ? await db.from('contacts').select('id, first_name, last_name').in('id', unnamed) : { data: [] }
+  const who = new Map(names)
+  for (const p of (people ?? []) as any[]) who.set(p.id, `${p.first_name ?? ''} ${p.last_name ?? ''}`.trim() || 'Contact')
+  const items: PostItem[] = []
+  for (const h of held) {
+    const page = `${hubUrl}/campaigns?tab=funnels&campaign=${encodeURIComponent(h.campaignId)}`
+    const base = { situationId: '', draftId: h.id, contactId: h.contactId, who: who.get(h.contactId) ?? 'Contact', drafted: true,
+      why: `${campName.get(h.campaignId) ?? 'Campaign'} step ${h.stepOrder} (${h.channel === 'sms' ? 'text' : 'email'}) is ready to send`,
+      waited: waited(now - Date.parse(h.createdAt)), since: h.createdAt }
+    if (h.channel === 'sms') {
+      const { data: conv } = await db.from('conversations').select('id').eq('contact_id', h.contactId).order('last_message_at', { ascending: false }).limit(1)
+      const cid = ((conv ?? []) as any[])[0]?.id
+      if (cid) { items.push({ ...base, href: `${hubUrl}${conversationHref(cid)}`, label: 'Open the conversation with the campaign text' }); continue }
+    }
+    items.push({ ...base, href: page, label: 'Open the campaign to send it' })
   }
   return items
 }
