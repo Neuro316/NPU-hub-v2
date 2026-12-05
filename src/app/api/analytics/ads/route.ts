@@ -10,6 +10,8 @@
 //     tags), their contact_attribution and ad_events rows (hub_255), the webinar's settings key and ad_spend_daily up
 //     to its start date, and their outbound call_logs (speed to first call). Writes nothing. Never calls hub_contact_facts or loadSamePerson (a whole-org contacts read).
 //     A failed read or a missing pipeline or settings key gives that entry state 'unavailable'; the rest still loads.
+//   workbook: Choose Your Year workbook downloads in the range (persons, per hook), from contact_timeline
+//     online_resource_requested rows of np-cyy-workbook; never mixed into the scorecard, the registrants or the leads.
 //   POST { action: 'capi' }: runs the Conversions API queue now (job ads-capi); sends nothing while hub_ads.capi_enabled
 //     is off, and with a test event code it sends to Meta's Test Events without marking any row.
 //   POST { action: 'import', days?: 1..90 }: runs the spend import now, recorded in job_runs as ads-spend. Without days
@@ -22,13 +24,15 @@ import { withJobRun } from '@/lib/marketing/job-runs'
 import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
+import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
+import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
 } from '@/lib/ads/broadcasts'
 import {
-  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
+  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
-  type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
+  type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed, type WorkbookDownloads,
 } from '@/lib/ads/roi'
 
 export const dynamic = 'force-dynamic'
@@ -173,6 +177,35 @@ export type ScorecardEntry = {
 
 class Unavailable extends Error {}
 
+type WorkbookBlock = ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
+
+/**
+ * Workbook downloads in the range (roi.ts workbookDownloads): the contact_timeline online_resource_requested rows of
+ * the workbook source, then only those contacts (for the same-person rule) and their contact_attribution (for the
+ * hook). Read-only; only the counts are returned. A failed read gives 'unavailable' and the rest of the page loads.
+ */
+async function loadWorkbook(db: SupabaseClient, since: string): Promise<WorkbookBlock> {
+  try {
+    const reqs = await readAll<{ contact_id: string; source: string | null }>((a, b) => db.from('contact_timeline')
+      .select('contact_id, source:metadata->>source')
+      .eq('org_id', NP_ORG).eq('event_type', WORKBOOK_TIMELINE_EVENT).eq('metadata->>source', WORKBOOK_SOURCE_ID)
+      .gte('occurred_at', `${since}T00:00:00Z`).order('id').range(a, b))
+    const ids = Array.from(new Set(reqs.rows.map((r) => r.contact_id).filter(Boolean)))
+    const contacts: ScoreContact[] = [], attribution: ScoreAttribution[] = []
+    for (const ch of chunked(ids)) {
+      const [c, at] = await Promise.all([
+        readAll<ScoreContact>((x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
+        readAll<ScoreAttribution>((x, y) => db.from('contact_attribution')
+          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content').in('contact_id', ch).order('contact_id').range(x, y)),
+      ])
+      contacts.push(...c.rows); attribution.push(...at.rows)
+    }
+    return { state: 'ready', ...workbookDownloads(reqs.rows, WORKBOOK_SOURCE_ID, contacts, attribution) }
+  } catch {
+    return { state: 'unavailable', reason: 'The workbook requests could not be read.' }
+  }
+}
+
 /** One webinar's scorecard entry. Never throws: any failure is state 'unavailable' with a short reason. */
 async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promise<ScorecardEntry> {
   const head = { key: w.key, label: w.label, show_rate_target: w.showRateTarget }
@@ -243,6 +276,8 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     // the whole webinar, independent of range; runs beside the reads below and never fails the response
     const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
     // every broadcast, independent of range; sign-ups wait while the Dec 15 scorecard waits on import
+    // workbook downloads in the range, beside spend by hook; never in the scorecard or the lead counts
+    const workbookP = loadWorkbook(db, since)
     const broadcastsP = loadBroadcasts(db, settings, scorecardP.then((ws) => ws[0]?.state === 'waiting'))
 
     const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
@@ -283,7 +318,7 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
       broadcasts: { ...broadcasts, campaign_ids: undefined, window_days: BROADCAST_WINDOW_DAYS }, email_in_broadcasts: email.inBroadcasts,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
-      ads, campaigns, left_out: excluded, no_leads: noLeads,
+      ads, campaigns, left_out: excluded, no_leads: noLeads, workbook: await workbookP,
       status: {
         lastImportedAt, oldestDate, newestDate, lastRun,
         backfillReached: marker?.detail?.backfill_reached ?? null,
