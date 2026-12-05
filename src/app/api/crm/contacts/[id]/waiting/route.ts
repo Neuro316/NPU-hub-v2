@@ -35,8 +35,9 @@ export const GET = withStaff<{ id: string }>(async (_req: NextRequest, ctx, para
       for (const x of (b ?? []) as Mailbox[]) boxes.set(x.id, x)
     }
     // hub-ops 017: an email follow-up held in the Hub (no Inbox thread can take it) is sent from here (draft: true; the
-    // card's FollowupDraft reads it through /api/touchpoints/followups/<id>, which applies the mailbox rule)
-    const held = await heldEmailSituations(ctx.db, rows.map((r) => r.id)).catch(() => new Set<string>())
+    // card's FollowupDraft reads it through /api/touchpoints/followups/<id>, which applies the mailbox rule); never for a
+    // type switched off in hub_followup_modes
+    const held = await heldEmailSituations(ctx.db, orgId, rows.map((r) => ({ id: r.id, kind: r.kind }))).catch(() => new Set<string>())
     const viewer = { userId: ctx.userId, isSuperadmin: ctx.isSuperadmin }
     const now = Date.now()
     const waiting = rows.map((r) => {

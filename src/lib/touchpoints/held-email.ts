@@ -14,10 +14,16 @@
 //   rehomeHeldEmails   applies placeFor to the open held drafts; a moved or covered one becomes 'rejected' with
 //              draft_shape.moved_to_inbox (the message id) and its situation links that Inbox message, so the
 //              #np-follow-ups line opens it there
+// A follow-up TYPE switched 'off' in org_settings hub_followup_modes is left alone (Shane, Dec 5 2026 2:23 PM CST): its
+// drafts are never moved, shown or posted. An open held draft of an off type is retired by the run: status 'rejected',
+// draft_shape.retired_type_off (the type) and draft_shape.retired_from_status (pending or needs_person), so a rollback
+// puts back exactly those rows. Nothing is sent. Switched back to review later, new drafts follow the normal rules and
+// the retired ones stay retired.
 // Ids only in logs. Nothing is sent here. No Gmail or model code is reachable from this file (run.ts imports it).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { subjectFor } from '@/lib/comms/history'
 import { REVIEW_STATUSES } from '@/lib/drafts/rules'
+import { followupModes, typeOf, type FollowupMode, type FollowupType } from './rules'
 
 const TABLE = 'hub_touchpoint_situations'
 const OPEN = ['pending', 'needs_person']
@@ -83,11 +89,20 @@ async function linkInbox(db: SupabaseClient, sit: any, messageId: string, now: n
   await db.from(TABLE).update({ detail: { ...(sit.detail ?? {}), inbox_message_id: messageId }, updated_at: iso(now) }).eq('id', sit.id)
 }
 
-export interface RehomeOut { moved: number; covered: number; stay: number; failed: number }
+export interface RehomeOut { moved: number; covered: number; stay: number; failed: number; retired: number }
+
+/** The org's follow-up modes (org_settings hub_followup_modes); unreadable means every type is 'review'. */
+export async function modesOf(db: SupabaseClient, orgId: string): Promise<Record<FollowupType, FollowupMode>> {
+  const { data, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', 'hub_followup_modes').maybeSingle()
+  return followupModes(error ? null : (data as any)?.setting_value ?? null).modes
+}
+/** Pure: the situation kind's follow-up type is switched off. */
+export const isOffKind = (kind: string, modes: Record<FollowupType, FollowupMode>): boolean => { const t = typeOf(kind); return !!t && modes[t] === 'off' }
 
 /** Moves the open held email follow-up drafts that have an Inbox thread into Needs review (see the header). */
-export async function rehomeHeldEmails(db: SupabaseClient, orgId: string, now: number): Promise<RehomeOut> {
-  const out: RehomeOut = { moved: 0, covered: 0, stay: 0, failed: 0 }
+export async function rehomeHeldEmails(db: SupabaseClient, orgId: string, now: number, modes?: Record<FollowupType, FollowupMode>): Promise<RehomeOut> {
+  const out: RehomeOut = { moved: 0, covered: 0, stay: 0, failed: 0, retired: 0 }
+  const m = modes ?? await modesOf(db, orgId)
   const { data } = await db.from('hub_drafts').select('id, source_id, contact_id, status, subject, body, to_header, draft_shape')
     .eq('org_id', orgId).eq('kind', 'followup').eq('source_table', TABLE).eq('channel', 'email').in('status', OPEN)
     .order('created_at', { ascending: true }).limit(MAX_REHOME_PER_RUN)
@@ -95,6 +110,13 @@ export async function rehomeHeldEmails(db: SupabaseClient, orgId: string, now: n
     try {
       const { data: sit } = await db.from(TABLE).select('id, kind, contact_id, detail, cleared_at').eq('id', d.source_id).maybeSingle()
       if (!sit || (sit as any).cleared_at) { out.stay++; continue }
+      // a type switched off: retired, never moved, shown or posted
+      if (isOffKind((sit as any).kind, m)) {
+        const { data: ret } = await db.from('hub_drafts').update({ status: 'rejected', updated_at: iso(now),
+          draft_shape: { ...(d.draft_shape ?? {}), retired_type_off: typeOf((sit as any).kind), retired_from_status: d.status } }).eq('id', d.id).in('status', OPEN).select('id')
+        if (((ret ?? []) as any[]).length) out.retired++
+        continue
+      }
       const p = await placeFor(db, orgId, sit as any)
       if (p.to === 'contact') { out.stay++; continue }
       if (p.to === 'inbox') {
@@ -120,8 +142,10 @@ export async function rehomeHeldEmails(db: SupabaseClient, orgId: string, now: n
 }
 
 /** The situations (of these) whose email follow-up is held in the Hub and open: shown with Send and Not needed on the
- *  contact's page. */
-export async function heldEmailSituations(db: SupabaseClient, situationIds: string[]): Promise<Set<string>> {
+ *  contact's page. Never a situation whose type is switched off. */
+export async function heldEmailSituations(db: SupabaseClient, orgId: string, situations: Array<{ id: string; kind: string }>): Promise<Set<string>> {
+  const modes = await modesOf(db, orgId)
+  const situationIds = situations.filter((x) => !isOffKind(x.kind, modes)).map((x) => x.id)
   if (!situationIds.length) return new Set()
   const { data } = await db.from('hub_drafts').select('source_id').eq('kind', 'followup').eq('source_table', TABLE).eq('channel', 'email')
     .in('status', OPEN).in('source_id', situationIds)

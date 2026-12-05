@@ -332,7 +332,8 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   out.covered = covered.size
   await sweepClearedDrafts(db, orgId, now).catch(() => 0)
   // hub-ops 017: a held email follow-up whose person now has an Inbox thread that can take it moves to Needs review
-  out.rehomed = await rehomeHeldEmails(db, orgId, now).catch(() => undefined)
+  // (a type switched off is retired instead, never moved, shown or posted)
+  out.rehomed = await rehomeHeldEmails(db, orgId, now, modes).catch(() => undefined)
   // the drafting step, once now (new situations) and again inside the alert right before its post (new text threads);
   // only what may be posted is drafted (rules.followupEligible)
   const eligible = (r: { kind: string; task_id?: string | null; waiting_since: string }) => followupEligible(r, now, modes)

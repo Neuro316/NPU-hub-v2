@@ -15,6 +15,9 @@
 //   H_HANDLED  a message whose Inbox draft was already sent, skipped or rejected never takes a second one
 //   H_CONTACT  the contact's Waiting on us route marks a situation whose email draft is held (draft: true), and not one
 //              whose draft moved to the Inbox
+//   H_OFF      a follow-up type switched off in hub_followup_modes (Shane, Dec 5 2:23 PM CST) is left alone: its held
+//              draft is not moved to Needs review and not shown on the contact's page; the run retires it (rejected,
+//              draft_shape.retired_type_off and retired_from_status for the rollback) and writes nothing else
 //   H_NO_TASK  nothing here writes the Task Manager (Shane, hub-ops inbox 010: no board card, column or task for a
 //              follow-up, ever)
 //
@@ -25,7 +28,8 @@
 //   handledok   a message with a handled Inbox draft takes another         {H_HANDLED}
 //   nodraftflag the contact route never marks a held draft                 {H_CONTACT}
 //   taskwrite   a moved draft also writes a task                           {H_NO_TASK}
-// TAMPER=1 reddens the sum (7).
+//   offsurfaced an off type's draft is placed like any other              {H_OFF}
+// TAMPER=1 reddens the sum (8).
 const fs = require('fs')
 const H = require('../agent/lib/harness.cjs')
 
@@ -38,9 +42,10 @@ const TAMPERS = {
   closedok: [[HE, "  if (t.m.status === 'done') return { to: 'contact', why: 'message_closed' }\n", '']],
   handledok: [[HE, "  return { to: 'contact', why: 'inbox_draft_handled' }", "  return { to: 'inbox', m: t.m }"]],
   nodraftflag: [[WR, 'draft: held.has(r.id) }', 'draft: false }']],
+  offsurfaced: [[HE, '      if (isOffKind((sit as any).kind, m)) {', '      if (false) {']],
   taskwrite: [[HE, '      if (((upd ?? []) as any[]).length) await linkInbox(db, sit, p.m.id, now)', "      if (((upd ?? []) as any[]).length) { await linkInbox(db, sit, p.m.id, now); await db.from('kanban_tasks').insert({ title: 'Follow-up' }) }"]],
 }
-const RED_OF = { nomove: ['H_MOVE'], nocover: ['H_COVER'], dropnothread: ['H_STAY'], closedok: ['H_CLOSED'], handledok: ['H_HANDLED'], nodraftflag: ['H_CONTACT'], taskwrite: ['H_NO_TASK'] }
+const RED_OF = { nomove: ['H_MOVE'], nocover: ['H_COVER'], dropnothread: ['H_STAY'], closedok: ['H_CLOSED'], handledok: ['H_HANDLED'], nodraftflag: ['H_CONTACT'], taskwrite: ['H_NO_TASK'], offsurfaced: ['H_OFF'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-heldemail')
 const load = H.install(out)
@@ -171,6 +176,27 @@ const allWrites = []
     const r = await route.GET({}, { params: { id: CID } })
     const by = new Map(((r.body && r.body.waiting) || []).map((x) => [x.id, x.draft]))
     check('H_CONTACT', r.status === 200 && by.get('s-1') === true && by.get('s-2') === false, { status: r.status, waiting: r.body })
+  }
+
+  // H_OFF
+  {
+    const CID = '22222222-2222-4222-8222-222222222222'
+    const w = world({ msg: 'new' })
+    w.T.contacts[0].id = CID
+    const sit = w.T.hub_touchpoint_situations[0]
+    Object.assign(sit, { contact_id: CID, kind: 'inbound_no_reply', detail: { message_id: 'm-1' } })
+    w.T.hub_drafts[0].contact_id = CID
+    w.T.org_settings = [{ org_id: ORG, setting_key: 'hub_followup_modes', setting_value: { inbound_no_reply: 'off' } }]
+    global.__ctx = { userId: USER, orgIds: [ORG], orgRoles: { [ORG]: 'admin' }, isSuperadmin: false, db: w.db }
+    const view = await route.GET({}, { params: { id: CID } })
+    const shown = ((view.body && view.body.waiting) || []).find((x) => x.id === 's-1')
+    const r = await held.rehomeHeldEmails(w.db, ORG, NOW)
+    allWrites.push(...w.writes)
+    const d1 = w.T.hub_drafts.find((d) => d.id === 'd-1')
+    check('H_OFF', shown && shown.draft === false && r.retired === 1 && r.moved === 0 && d1.status === 'rejected'
+      && d1.draft_shape.retired_type_off === 'inbound_no_reply' && d1.draft_shape.retired_from_status === 'pending'
+      && !w.T.hub_drafts.some((d) => d.kind === 'support') && !sit.detail.inbox_message_id,
+      { shown, r, held: d1.status, shape: d1.draft_shape })
   }
 
   // H_NO_TASK
