@@ -3,7 +3,7 @@
 //
 // Ads dashboard v1 (src/lib/ads/roi.ts) and the Meta spend import (src/lib/ads/spend.ts). Checks:
 //   A_HOOK       the hook row is the first H0 to H6 token of the ad name, without regard to case; a bare H0 is H0;
-//                H7, H10 and W12 are not hooks
+//                H8, H10 and W12 are not hooks (H7 became a hook Dec 5 2026)
 //   A_W1         W1 wins over an H# token, from the ad name or from a W1 token in the ad set name; a bare W1 is W1
 //   A_BASELINE   a spend name with no hook ("OCT 10/20 webinar 1 - Copy") is baseline; a contact with no ad is organic
 //   A_INCLUDE    an empty include list keeps every campaign (a null name too); an entry keeps names containing it,
@@ -169,9 +169,9 @@ const H = require('../agent/lib/harness.cjs')
 
 const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
-  rowparse: [[ROI, 'const H_TOKEN = /^H[0-6]$/', 'const H_TOKEN = /^h[0-6]$/']],
+  rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
-  w1first: [[ROI, "includes('W1')) return 'W1'\n", "includes('W1')) return (own.find((t) => /^H[0-6]$/.test(t)) ?? 'W1') as AdsRow\n"]],
+  w1first: [[ROI, "includes('W1')) return 'W1'\n", "includes('W1')) return (own.find((t) => /^H[0-7]$/.test(t)) ?? 'W1') as AdsRow\n"]],
   baseline: [[ROI, "  return kind === 'spend' ? 'baseline' : 'organic'\n", "  return 'organic'\n"]],
   include: [[ROI, '  if (!list.length) return true\n', '  if (!list.length) return false\n']],
   divzero: [[ROI, '  if (!Number.isFinite(n) || !Number.isFinite(d) || d === 0) return null\n  const r = n / d\n  return Number.isFinite(r) ? r : null\n', '  return n / d\n']],
@@ -292,7 +292,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     ['ad name H3', rowOf('NP_Live_H3_cold_video', null, 'spend'), 'H3'],
     ['bare H0 (Klaviyo form)', rowOf('H0', null, 'contact'), 'H0'],
     ['lower case', rowOf('np_live_h5_warm_static', null, 'spend'), 'H5'],
-    ['H7 is not a hook', rowOf('NP_Live_H7_cold_video', null, 'contact'), 'organic'],
+    ['H8 is not a hook', rowOf('NP_Live_H8_cold_video', null, 'contact'), 'organic'],
     ['H10 is not a hook', rowOf('H10', null, 'contact'), 'organic'],
     ['W12 is not W1', rowOf('W12', null, 'contact'), 'organic'],
   ])
@@ -583,7 +583,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     const sum = (k) => card.hooks.reduce((n, h) => n + h[k], 0)
     const sumOut = (k) => card.hooks.reduce((n, h) => n + h.outside[k], 0)
     run('S_HOOKSUM', [
-      ['nine hook rows', card.hooks.length, 9],
+      ['one row per HOOK_ROWS entry plus organic', card.hooks.length, roi.HOOK_ROWS.length + 1],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
     ])
