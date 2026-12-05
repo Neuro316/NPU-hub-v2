@@ -101,7 +101,8 @@ export const BOOKING_LINK_CID_KEY = 'cid'
 export const ATTRIBUTION = { model: 'first_touch', windowDays: 30 } as const
 
 /** contact_attribution.source: where the lead came from. */
-export const LEAD_SOURCES = ['meta_lead_form', 'zoom_direct', 'live_page', 'university', 'participant_import', 'klaviyo_cyy'] as const
+export const LEAD_SOURCES = ['meta_lead_form', 'zoom_direct', 'live_page', 'university', 'participant_import', 'klaviyo_cyy',
+  'website_workbook'] as const
 export type LeadSource = (typeof LEAD_SOURCES)[number]
 
 /** Meta's platform value; contact_attribution.platform is this for a Meta lead and null otherwise. */
@@ -151,6 +152,13 @@ export interface HubCyySettings {
    * wording, never inferred. A ticked box on a form with no entry records nothing (sms_kind_not_set).
    */
   meta_form_sms_kinds?: Record<string, ConsentKind>
+  /**
+   * Optional: the exact words of the email notice on neuroprogeny.com/workbook, as the visitor saw them, written by the
+   * coordinator from the website chat's copy. The workbook source records email consent only when this is set (a
+   * non-empty string); a text sent by the browser is never evidence. Absent: nothing recorded (notice_not_set).
+   * Malformed: nothing recorded (notice_malformed), the sign-up itself is still written (readWorkbookNotice).
+   */
+  workbook_notice_text?: string
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -429,6 +437,30 @@ export function readMetaSmsKinds(v: unknown): { kinds: Record<string, ConsentKin
   return { kinds: out, problem: null }
 }
 
+// ─── The Choose Your Year workbook (neuroprogeny.com/workbook, hub-ingest inbox 012 Part 2) ───────────────────────
+
+/** contact_attribution.source and ad_events.source for a workbook request. */
+export const WORKBOOK_LEAD_SOURCE = 'website_workbook'
+/** The lead-capture source name the website sends. */
+export const WORKBOOK_SOURCE_ID = 'np-cyy-workbook'
+/** The contact's source key, and the consent source of an email grant. */
+export const WORKBOOK_SOURCE_KEY = 'website:np-cyy-workbook'
+export const WORKBOOK_TAG = 'Choose Your Year workbook'
+export const WORKBOOK_LANDED_VIA = 'neuroprogeny.com/workbook'
+export const WORKBOOK_PAGE_URL = 'https://neuroprogeny.com/workbook'
+/** The lead row's external_id: workbook: and the lower-cased email. */
+export const workbookExternalId = (email: string) => `workbook:${String(email ?? '').trim().toLowerCase()}`
+
+/**
+ * Pure: hub_cyy.workbook_notice_text read strictly. Absent or null: no text, no problem (consent stays off,
+ * notice_not_set). A non-empty string: the text, trimmed. Anything else: no text and the problem in words.
+ */
+export function readWorkbookNotice(v: unknown): { text: string | null; problem: string | null } {
+  if (v === undefined || v === null) return { text: null, problem: null }
+  if (typeof v !== 'string' || !v.trim()) return { text: null, problem: 'hub_cyy.workbook_notice_text must be a non-empty string.' }
+  return { text: v.trim(), problem: null }
+}
+
 // ─── Payload 2: Zoom registrant (API add, and the daily registrant pull) ─────────────────────────────────────────
 
 export interface ZoomRegistrant {
@@ -660,6 +692,14 @@ export interface KlaviyoProfileRow {
   cyy_email_notice?: string | null
   /** The SMS box text the page showed, sent with cyy_consent_version: preferred over the version's sms_text. */
   cyy_sms_text?: string | null
+  /** Page v6 (coordinator-inbox 045 item 1, Dec 5 2026): whether the person typed a question for the call. */
+  cyy_has_question?: boolean | null
+  /**
+   * Page v6: the person's question, free text, trimmed and cut to 1,000 characters. Kept only in
+   * contact_attribution.qualifiers.question (first touch) and shown on the call task and /ads/calls. Never a tag, never
+   * logged, never sent to Meta.
+   */
+  cyy_question?: string | null
 }
 
 /**
