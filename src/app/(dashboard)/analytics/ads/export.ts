@@ -54,7 +54,7 @@ const spendCells = (l: SpendLine | null): Cell[] => (l
   : [null, null, null, null, null, null, null, null])
 
 /**
- * Export by hook: H0 to H7, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
+ * Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
  * follow its state: empty while waiting on import; attend rate empty until the state is ready.
  */
 export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
