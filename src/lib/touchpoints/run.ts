@@ -16,8 +16,11 @@
 //      reply (its rows are kind text_waiting_1h, left alone by steps 2 and 3), each with its drafted text in the
 //      conversation's reply box, and every newly waiting situation (followupItems), each with its link. Drafts are
 //      made before the post (followup.ts); nothing is ever sent by the run. A situation a funnel campaign covers
-//      (rules.COVERED_BY, hub-ops inbox 005) is neither drafted nor posted. org_settings 'hub_followup_modes' is read
-//      and only 'review' is honoured (rules.followupModes).
+//      (rules.COVERED_BY, hub-ops inbox 005) is neither drafted nor posted. hub-ops inbox 009: org_settings
+//      'hub_followup_modes' turns a type 'off' (neither drafted nor posted); a situation is posted only inside
+//      rules.POST_WINDOW and never when raised under the old board cards (rules.followupEligible); an email is posted
+//      only while the Inbox holds it in Needs review (drafts/review-state.ts), linked to that Inbox message; one line
+//      per person.
 // Until hub_245 is applied the table is missing and the run does nothing (it reports table_missing).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { detect, courseworkCleared, type Contact, type Found } from './detect'
@@ -30,9 +33,10 @@ import { conversationHref } from '@/lib/comms/conversation-link'
 import { isResolvedClear, liveResolutions, resolvedClearText } from '@/lib/resolve/check'
 import { altEmails, groupPeople, last10 } from '@/lib/contacts/same-person'
 import {
-  CLEARED, COVERED_BY, LOOKBACK_DAYS, NO_LONGER, SITUATIONS, campaignKey, digestDue, digestText, followupModes, severity, toRaise, waited, whyLine, type SituationKind,
+  CLEARED, COVERED_BY, LOOKBACK_DAYS, followupEligible, type FollowupMode, type FollowupType, NO_LONGER, SITUATIONS, campaignKey, digestDue, digestText, followupModes, severity, toRaise, waited, whyLine, type SituationKind,
 } from './rules'
 import type { PostItem } from './text-alerts'
+import { needsReviewOf } from '@/lib/drafts/review-state'
 
 export { REVIEW_COLUMN, TABLE, columnId }
 /** Cameron and Shane (Hub profiles): the daily suggestion goes to both. */
@@ -78,6 +82,8 @@ export interface RunOut {
   modes_ignored?: string[]
   /** hub-ops inbox 005: open situations a funnel campaign covers (not drafted, not posted) */
   covered?: number
+  /** hub-ops inbox 009: the follow-up types set 'off' (neither drafted nor posted) */
+  modes_off?: string[]
 }
 
 export type Excluded = 'staff' | 'duplicate'
@@ -317,17 +323,20 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   // hub-ops inbox 004 and 005: modes (only 'review' honoured), campaign coverage, then the drafts. Drafts only.
   const { modes, ignored } = followupModes(await readSetting(db, orgId, 'hub_followup_modes'))
   if (ignored.length) out.modes_ignored = ignored
-  void modes
+  const off = (Object.keys(modes) as FollowupType[]).filter((t) => modes[t] === 'off')
+  if (off.length) out.modes_off = off
   const covered = await coveredSituations(db, orgId)
   out.covered = covered.size
   await sweepClearedDrafts(db, orgId, now).catch(() => 0)
-  // the drafting step, once now (new situations) and again inside the alert right before its post (new text threads)
-  const draftNow = async () => { if (d.followups) out.followups = await d.followups.draft({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl, skip: covered }) }
+  // the drafting step, once now (new situations) and again inside the alert right before its post (new text threads);
+  // only what may be posted is drafted (rules.followupEligible)
+  const eligible = (r: { kind: string; task_id?: string | null; waiting_since: string }) => followupEligible(r, now, modes)
+  const draftNow = async () => { if (d.followups) out.followups = await d.followups.draft({ db, orgId, now, owner: d.owner, hubUrl: d.hubUrl, skip: covered, eligible }) }
   await draftNow()
 
   out.digest = await dailyDigest(d, out)
   if (d.slackChannel && d.lines) out.textAlert = await textAlerts({ db, orgId, now, hubUrl: d.hubUrl, slackChannel: d.slackChannel, lines: d.lines,
-    beforePost: draftNow, items: () => followupItems(db, orgId, now, d.hubUrl, names, covered) }, elig)
+    textsOff: modes.text === 'off', beforePost: draftNow, items: () => followupItems(db, orgId, now, d.hubUrl, names, covered, modes) }, elig)
   return out
 }
 
@@ -358,31 +367,47 @@ export async function coveredSituations(db: SupabaseClient, orgId: string): Prom
   return out
 }
 
-/** hub-ops inbox 004 step 5 and 6: the newly waiting situations for the one post, each with its link: the Inbox message
- *  holding its draft, or the text conversation whose reply box holds it. Listed once (New); one with no draft yet waits
- *  for the next run. Ids, names and the plain why line only: no message text. */
-export async function followupItems(db: SupabaseClient, orgId: string, now: number, hubUrl: string, names: Map<string, string>, covered: Set<string>): Promise<PostItem[]> {
+/** hub-ops inbox 004 step 5 and 6, reshaped by 009: the newly waiting situations for the one post, each with its link.
+ *  Only situations followupEligible accepts (type not off, inside rules.POST_WINDOW, not an old board card), not covered,
+ *  not posted before. An email (inbound_no_reply) is listed only while the Inbox holds its message in Needs review (the
+ *  Inbox's own rule, drafts/review-state.ts), linked to that message: "with the draft" when the Inbox has drafted it,
+ *  else "Open it in the Inbox". Any other kind is listed once it has its draft. Ids, names and the why line only. */
+export async function followupItems(db: SupabaseClient, orgId: string, now: number, hubUrl: string, names: Map<string, string>, covered: Set<string>,
+  modes: Record<FollowupType, FollowupMode> = followupModes(null).modes): Promise<PostItem[]> {
   const kinds = SITUATIONS.filter((k) => k !== 'text_no_reply')
-  const { data: open } = await db.from(TABLE).select('id, contact_id, kind, waiting_since, detail').eq('org_id', orgId).in('kind', kinds as unknown as string[]).is('cleared_at', null)
-  const rows = ((open ?? []) as any[]).filter((r) => !covered.has(r.id) && !r.detail?.alerted_at)
+  const { data: open } = await db.from(TABLE).select('id, contact_id, kind, waiting_since, detail, task_id').eq('org_id', orgId).in('kind', kinds as unknown as string[]).is('cleared_at', null)
+  const rows = ((open ?? []) as any[]).filter((r) => !covered.has(r.id) && !r.detail?.alerted_at && followupEligible(r, now, modes))
   if (!rows.length) return []
-  const { data: drafts } = await db.from('hub_drafts').select('source_id, channel, status').eq('source_table', TABLE).eq('kind', 'followup').in('source_id', rows.map((r) => r.id))
+  const mailIds = rows.filter((r) => r.kind === 'inbound_no_reply' && r.detail?.message_id).map((r) => String(r.detail.message_id))
+  const review = mailIds.length ? await needsReviewOf(db, { messageIds: mailIds }).catch(() => new Map<string, string>()) : new Map<string, string>()
+  const others = rows.filter((r) => r.kind !== 'inbound_no_reply')
+  const { data: drafts } = others.length
+    ? await db.from('hub_drafts').select('source_id, channel, status').eq('source_table', TABLE).eq('kind', 'followup').in('source_id', others.map((r) => r.id))
+    : { data: [] }
   const draftOf = new Map(((drafts ?? []) as any[]).map((x) => [x.source_id as string, x]))
   const items: PostItem[] = []
   for (const r of rows) {
     const who = names.get(r.contact_id) ?? 'Contact'
     const why = whyLine(r.kind, now - Date.parse(r.waiting_since))
-    const base = { situationId: r.id, who, why, waited: waited(now - Date.parse(r.waiting_since)), since: r.waiting_since }
-    if (r.detail?.inbox_message_id) { items.push({ ...base, href: `${hubUrl}/mail?message=${encodeURIComponent(r.detail.inbox_message_id)}`, label: 'Open it in the Inbox with the draft' }); continue }
+    const base = { situationId: r.id, contactId: r.contact_id, who, why, waited: waited(now - Date.parse(r.waiting_since)), since: r.waiting_since }
+    const mail = (id: string, drafted: boolean) => ({ ...base, drafted, href: `${hubUrl}/mail?message=${encodeURIComponent(id)}`, label: drafted ? 'Open it in the Inbox with the draft' : 'Open it in the Inbox' })
+    if (r.kind === 'inbound_no_reply') {
+      const id = r.detail?.message_id ? String(r.detail.message_id) : null
+      const st = id ? review.get(id) : undefined
+      if (id && st) items.push(mail(id, st === 'pending' || st === 'drafted'))
+      continue
+    }
+    if (r.detail?.inbox_message_id) { items.push(mail(String(r.detail.inbox_message_id), true)); continue }
     const dr = draftOf.get(r.id)
     if (!dr || (dr.status !== 'pending' && dr.status !== 'needs_person')) continue
+    const drafted = dr.status === 'pending'
     if (dr.channel === 'sms') {
       const { data: conv } = await db.from('conversations').select('id').eq('contact_id', r.contact_id).order('last_message_at', { ascending: false }).limit(1)
       const cid = ((conv ?? []) as any[])[0]?.id
-      if (cid) { items.push({ ...base, href: `${hubUrl}${conversationHref(cid)}`, label: 'Open the conversation with the draft' }); continue }
+      if (cid) { items.push({ ...base, drafted, href: `${hubUrl}${conversationHref(cid)}`, label: drafted ? 'Open the conversation with the draft' : 'Open the conversation' }); continue }
     }
-    // an email with no thread in that mailbox to hold the draft: the contact, where the draft is listed (013 names this)
-    items.push({ ...base, href: `${hubUrl}/crm/contacts?id=${encodeURIComponent(r.contact_id)}`, label: 'Open the contact (no email thread to hold the draft)' })
+    // an email to a person who never wrote to our mailboxes: the draft is held in the Hub; the contact is the link
+    items.push({ ...base, drafted, href: `${hubUrl}/crm/contacts?id=${encodeURIComponent(r.contact_id)}`, label: 'Open the contact (the draft is held in the Hub)' })
   }
   return items
 }

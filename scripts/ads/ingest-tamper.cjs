@@ -15,8 +15,9 @@
 //                 do_not_contact; never twice; the SMS reminders box is kind service under the built-in page; a contact
 //                 whose email consent was revoked (the 185 Klaviyo suppressions applied as revocations, Dec 4) gets no
 //                 email grant under either page version
-//   C_HOOK_AD     hookFromAdName reads H0 to H6 and W1 from NP_Live_<hook>_...; anything else is organic; adTags adds
-//                 warm:W1 for a W1 ad or ad set and gives hook:organic for an organic lead
+//   C_HOOK_AD     hookFromAdName reads H0 to H7 and W1 from NP_Live_<hook>_...; anything else (H8 too) is organic; adTags
+//                 adds warm:W1 for a W1 ad or ad set and gives hook:organic for an organic lead; the live H7 ad
+//                 NP_Live_H7_Overstimulated_US-CA_woodsvideo gives hook:H7 and no warm tag (inbox 012)
 //   C_ATTENDED    attended is joins summed (rejoins add up) at 10 minutes or more, 10 exactly included
 //   C_STAYED      stayed_to_end is any join with no leave_time or a leave_time at or after drawing_time (a late joiner too)
 //   K_MAPPING     Klaviyo headers match ignoring case, spaces and underscores; quoted commas, CR LF and a BOM parse;
@@ -32,7 +33,7 @@
 //                 grant (its channel, its page version or the profile's own text); the evidence holds list,
 //                 custom_source, page, line, box or notice, the under-button line with the privacy link, the page
 //                 version's effective_at and the ruling reference coordinator-inbox 033
-//   K_HOOK_UTM    hookFromUtm reads H0 to H6 or W1 from cyy_utm_content; W1 gives hook:W1 and warm:W1; sensorium_dec9
+//   K_HOOK_UTM    hookFromUtm reads H0 to H7 or W1 from cyy_utm_content (H7 from inbox 012, H8 is organic); W1 gives hook:W1 and warm:W1; sensorium_dec9
 //                 (whole value, trimmed, any case) is a hook, hook:sensorium_dec9, not organic and not warm; a code from
 //                 hub_cyy.extra_hook_codes is accepted, an unknown code is organic and listed with its count; a
 //                 malformed extra_hook_codes is a problem
@@ -198,7 +199,7 @@ const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
   'first-touch': [[KI, 'const first = f.hasAttribution ? [] : firstTouchTags(', 'const first = firstTouchTags(']],
   'consent-never-downgraded': [[KI, "    else if (revoked(f.emailMarketing) || revoked(f.emailService)) skipped.push('email:opted_out')\n", '']],
-  'hook-from-ad-name': [[CT, 'const AD_NAME_HOOK = /^NP_Live_(H[0-6]|W1)(?:_|$)/i', 'const AD_NAME_HOOK = /^NP_Live_(H[0-6])(?:_|$)/i']],
+  'hook-from-ad-name': [[CT, 'const AD_NAME_HOOK = /^NP_Live_(H[0-7]|W1)(?:_|$)/i', 'const AD_NAME_HOOK = /^NP_Live_(H[0-7])(?:_|$)/i']],
   'attended-threshold': [[CT, 'attended: minutes >= ATTENDED_MIN_MINUTES', 'attended: minutes > ATTENDED_MIN_MINUTES']],
   'stayed-to-end': [[CT, '    if (!r.leave_time || b >= draw) stayed = true', '    if (a <= draw && b >= draw) stayed = true']],
   'klaviyo-row-mapping': [[KI, ".replace(/[\\s_]+/g, '')", ".replace(/_+/g, '')"]],
@@ -423,14 +424,17 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   {
     const h = C.hookFromAdName
     const cases = [h('NP_Live_H3_cold_video') === 'hook:H3', h('np_live_h0_x') === 'hook:H0', h('NP_Live_W1_retarget_img') === 'hook:W1',
-      h('NP_Live_H3') === 'hook:H3', h('NP_Live_H7_x') === 'hook:organic', h(null) === 'hook:organic', h('Other ad') === 'hook:organic',
+      h('NP_Live_H3') === 'hook:H3', h('NP_Live_H7_x') === 'hook:H7', h('NP_Live_H8_x') === 'hook:organic', h(null) === 'hook:organic', h('Other ad') === 'hook:organic',
       eq(C.adTags({ ad_name: 'NP_Live_W1_x' }), ['hook:W1', 'warm:W1']), eq(C.adTags({ ad_name: 'NP_Live_H2_x', adset_name: 'CYY_W1_retarget' }), ['hook:H2', 'warm:W1']),
-      eq(C.adTags({ ad_name: 'NP_Live_H2_x', is_organic: true }), ['hook:organic']), eq(C.adTags({ ad_name: 'NP_Live_H2_x', adset_name: 'cold' }), ['hook:H2'])]
+      eq(C.adTags({ ad_name: 'NP_Live_H2_x', is_organic: true }), ['hook:organic']), eq(C.adTags({ ad_name: 'NP_Live_H2_x', adset_name: 'cold' }), ['hook:H2']),
+      // inbox 012: the live H7 ad (it replaced H4 on Dec 5) is its own hook, no warm tag
+      h('NP_Live_H7_Overstimulated_US-CA_woodsvideo') === 'hook:H7', eq(C.adTags({ ad_name: 'NP_Live_H7_Overstimulated_US-CA_woodsvideo' }), ['hook:H7'])]
     // inbox 010: a Meta lead's hook through the planner: is_organic true or no matching ad name is organic; W1 adds warm:W1
     const mh = (g) => { const p = mplan(g); return [p.hook, ...p.create.tags.filter((t) => /^(hook|warm):/.test(t))].join(',') }
     const meta = [mh({}) === 'hook:H3,hook:H3', mh({ is_organic: true }) === 'hook:organic,hook:organic', mh({ ad_name: 'Spring promo' }) === 'hook:organic,hook:organic',
       mh({ ad_name: null }) === 'hook:organic,hook:organic', mh({ ad_name: 'NP_Live_W1_retarget' }) === 'hook:W1,hook:W1,warm:W1',
-      mh({ ad_name: 'NP_Live_W1_retarget', is_organic: true }) === 'hook:organic,hook:organic']
+      mh({ ad_name: 'NP_Live_W1_retarget', is_organic: true }) === 'hook:organic,hook:organic',
+      mh({ ad_name: 'NP_Live_H7_Overstimulated_US-CA_woodsvideo' }) === 'hook:H7,hook:H7']
     check('C_HOOK_AD', cases.every(Boolean) && meta.every(Boolean), { cases: cases.map((x) => (x ? 1 : 0)).join(''), meta: meta.map((x) => (x ? 1 : 0)).join('') })
   }
 
@@ -546,7 +550,7 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   {
     const u = C.hookFromUtm
     const cases = [u('NP_Live_H3_cold') === 'H3', u('h5') === 'H5', u('W1') === 'W1', u('NP_Live_W1_x') === 'W1', u('') === 'organic', u(null) === 'organic',
-      u('H7') === 'organic', u('spring_sale') === 'organic', eq(C.hookTags('W1'), ['hook:W1', 'warm:W1']), eq(C.hookTags('H2'), ['hook:H2']), eq(C.hookTags('organic'), ['hook:organic']),
+      u('H7') === 'H7', u('NP_Live_H7_Overstimulated_US-CA_woodsvideo') === 'H7', eq(C.hookTags(u('H7')), ['hook:H7']), u('H8') === 'organic', u('spring_sale') === 'organic', eq(C.hookTags('W1'), ['hook:W1', 'warm:W1']), eq(C.hookTags('H2'), ['hook:H2']), eq(C.hookTags('organic'), ['hook:organic']),
       // inbox 009 section 4: the sensorium_dec9 code, extra codes from hub_cyy, unknown codes organic
       u('sensorium_dec9') === 'sensorium_dec9', u(' Sensorium_DEC9 ') === 'sensorium_dec9', eq(C.hookTags(u('sensorium_dec9')), ['hook:sensorium_dec9']),
       u('sensorium_dec9_extra') === 'organic', u('spring_dec10') === 'organic', u('Spring_Dec10', ['spring_dec10']) === 'spring_dec10',
@@ -567,9 +571,10 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const bev = B.planBookingEvent({ kind: 'booked', external_id: 'booking:BKH', email: 'u@x.com', at: '2026-12-05T10:00:00Z', utm_content: 'sensorium_dec9' }, ORG,
       { contact: null, attribution: null, card: null, booked: null, has: { held: false, enrolled: false }, routeKeys: [], stageIds: {} }, NOW)
     const viaEvents = bev.create && bev.create.tags.includes('hook:sensorium_dec9')
-    // inbox 011: the Dec 9 email's five batches keep their own hook, with or without hub_cyy.extra_hook_codes, never H0 to H6
-    const DEC9 = ['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6']
-    const adHooks = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1']
+    // inbox 011 and 012: the Dec 9 email's batches (h7 replaced h4, which stays) keep their own hook, with or without
+    // hub_cyy.extra_hook_codes, never H0 to H7
+    const DEC9 = ['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6', 'email_dec9_h7']
+    const adHooks = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1']
     const dec9 = DEC9.flatMap((v) => [u(v) === v, u(v, DEC9) === v, u(v.toUpperCase()) === v, !adHooks.includes(u(v)), eq(C.hookTags(u(v, DEC9)), [`hook:${v}`])])
     const dec9Row = K.planRow(kr('email_dec9_h0', 7), ORG, facts(), NOW, cfg)
     const dec9Ev = B.planBookingEvent({ kind: 'booked', external_id: 'booking:BKD', email: 'd9@x.com', at: '2026-12-10T10:00:00Z', utm_content: 'email_dec9_h4' }, ORG,
@@ -577,8 +582,11 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const dec9Paths = dec9Row.hook === 'email_dec9_h0' && dec9Row.create.tags.includes('hook:email_dec9_h0') && !dec9Row.create.tags.includes('hook:H0')
       && !dec9Row.create.tags.includes('warm:W1') && dec9Ev.create.tags.includes('hook:email_dec9_h4') && !dec9Ev.create.tags.includes('hook:H4')
       && u('email_dec9_h3') === 'H3' && u('h0') === 'H0'
+      && K.planRow(kr('email_dec9_h7', 8), ORG, facts(), NOW, cfg).create.tags.includes('hook:email_dec9_h7')
+      && !K.planRow(kr('email_dec9_h7', 8), ORG, facts(), NOW, cfg).create.tags.includes('hook:H7')
+      && K.planRow(kr('H7', 9), ORG, facts(), NOW, cfg).create.tags.includes('hook:H7')
     check('K_HOOK_UTM', cases.every(Boolean) && viaImport && viaEvents && dec9.every(Boolean) && dec9Paths,
-      { cases: cases.map((x) => (x ? 1 : 0)).join(''), viaImport, viaEvents, organic: sum.organicUtm, dec9: dec9.map((x) => (x ? 1 : 0)).join(''), dec9Paths, h0: u('email_dec9_h0') })
+      { cases: cases.map((x) => (x ? 1 : 0)).join(''), viaImport, viaEvents, organic: sum.organicUtm, dec9: dec9.map((x) => (x ? 1 : 0)).join(''), dec9Paths, h0: u('email_dec9_h0'), h7: u('email_dec9_h7'), H7: u('H7') })
   }
 
   // ── K_NO_ENROLL ──

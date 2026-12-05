@@ -1,6 +1,6 @@
 // /api/analytics/ads: the Ads dashboard's data (src/app/(dashboard)/analytics/ads). Platform superadmins only, the
 // same gate as the Growth Dashboard (withStaff plus isSuperadmin); anyone else gets 403.
-//   GET ?range=7|30|90 (default 30): hub_ads settings, hook rows H0 to H6 and W1 with totals, the baseline by
+//   GET ?range=7|30|90 (default 30): hub_ads settings, hook rows H0 to H7 and W1 with totals, the baseline by
 //     campaign_name, every campaign of the last 90 days with its spend and state (kept, not included, excluded), the
 //     spend the exclude list leaves out of the range (left_out), the import status
 //     and email health per send. Reads ad_spend_daily, org_settings, job_runs, message_sends, funnel_campaigns and

@@ -62,9 +62,28 @@ export interface TextAlertDeps {
   beforePost?: () => Promise<void>
   /** hub-ops inbox 004: the newly waiting follow-ups for the same post */
   items?: () => Promise<PostItem[]>
+  /** hub-ops inbox 009: the 'text' type is set 'off': no text is listed, and the text rows are left exactly as they are */
+  textsOff?: boolean
 }
 /** One newly waiting follow-up in the post: who, the plain why line, how long, and its link. No message text. */
-export interface PostItem { situationId: string; who: string; why: string; waited: string; since: string; href: string; label: string }
+export interface PostItem { situationId: string; contactId: string; who: string; why: string; waited: string; since: string; href: string; label: string
+  /** a draft is really there behind the link (hub-ops inbox 009: the header counts only these) */
+  drafted: boolean }
+
+/** Pure: one line per person (hub-ops inbox 009): their follow-ups joined, newest first, the longest wait, every
+ *  distinct link once. */
+export function followupLines(items: PostItem[]): { lines: string[]; drafted: number } {
+  const by = new Map<string, PostItem[]>()
+  for (const i of items) by.set(i.contactId, [...(by.get(i.contactId) ?? []), i])
+  const groups = Array.from(by.values()).map((g) => g.slice().sort((a, b) => Date.parse(b.since) - Date.parse(a.since)))
+  groups.sort((a, b) => Date.parse(b[0].since) - Date.parse(a[0].since))
+  const lines = groups.map((g) => {
+    const oldest = g.reduce((m, i) => (Date.parse(i.since) < Date.parse(m.since) ? i : m), g[0])
+    const links = Array.from(new Map(g.map((i) => [i.href, i])).values()).map((i) => `<${i.href}|${i.label}>`)
+    return `*New* · ${g[0].who} · ${g.map((i) => i.why).join('; ')} · waiting ${oldest.waited}\n${links.join(' · ')}`
+  })
+  return { lines, drafted: groups.filter((g) => g.some((i) => i.drafted)).length }
+}
 export interface TextPeople {
   contacts: Map<string, unknown>
   names: Map<string, string>
@@ -110,9 +129,9 @@ export function waitedFor(ms: number): string {
 /** The one Slack message, newest first; null when nothing is waiting. */
 export function alertText(list: Array<Waiting & { isNew: boolean }>, now: number, hubUrl: string, items: PostItem[] = []): string | null {
   if (!list.length && !items.length) return null
-  const follow = items.slice().sort((a, b) => Date.parse(b.since) - Date.parse(a.since))
-    .map((i) => `*New* · ${i.who} · ${i.why} · waiting ${i.waited}\n<${i.href}|${i.label}>`)
-  const followPart = follow.length ? [`${follow.length} follow-up${follow.length === 1 ? '' : 's'} waiting on us, each drafted`, ...follow] : []
+  const { lines: follow, drafted } = followupLines(items)
+  const head = `${follow.length} follow-up${follow.length === 1 ? '' : 's'} waiting on us${drafted ? `, ${drafted} with a draft ready` : ''}`
+  const followPart = follow.length ? [head, ...follow] : []
   if (!list.length) return followPart.join('\n\n')
   const sorted = list.slice().sort((a, b) => Date.parse(b.since) - Date.parse(a.since))
   const n = sorted.length
@@ -225,6 +244,7 @@ export async function textAlerts(d: TextAlertDeps, people: TextPeople): Promise<
   const out: TextAlertOut = { waiting: 0, new: 0, cleared: 0, posted: false, code: null, message: null }
   if (await readPause(db, orgId)) return { ...out, skipped: 'paused' }
   if (nyDayHour(now).hour < DIGEST_HOUR_ET) return { ...out, skipped: 'before_8am_et' }
+  if (d.textsOff) return postFollowupsOnly(d, out)
   // a contact marked No reply needed (text_waiting or all) is not listed, and its open row clears below
   const found = await findWaiting(d, people)
   const resolved = await liveResolutions(db, found.map((w) => w.contactId), 'text_waiting', now)
@@ -280,12 +300,7 @@ export async function textAlerts(d: TextAlertDeps, people: TextPeople): Promise<
   out.code = r.code
   if (!r.ok) { console.error(`[touchpoints] text alert post failed: ${r.code ?? 'unknown'}`); return out }
 
-  // 004: each follow-up is listed once
-  for (const it of items) {
-    const { data: row } = await db.from(TABLE).select('detail').eq('id', it.situationId).maybeSingle()
-    const { error: aErr } = await db.from(TABLE).update({ detail: { ...((row as any)?.detail ?? {}), alerted_at: iso(now) }, updated_at: iso(now) }).eq('id', it.situationId)
-    if (aErr) console.error(`[touchpoints] follow-up mark failed: ${aErr.code ?? 'unknown'}`)
-  }
+  await markListed(d, items)
   // first alert only: mark the row alerted and write the timeline entry (line and minutes, never the text)
   for (const w of list.filter((x) => x.isNew)) {
     const row = rowOf.get(w.key)
@@ -299,5 +314,31 @@ export async function textAlerts(d: TextAlertDeps, people: TextPeople): Promise<
     })
     if (tErr) console.error(`[touchpoints] text alert timeline failed: ${tErr.code ?? 'unknown'}`)
   }
+  return out
+}
+
+/** 004: each follow-up is listed once (detail.alerted_at, after Slack accepted the post). */
+async function markListed(d: TextAlertDeps, items: PostItem[]) {
+  const { db, now } = d
+  for (const it of items) {
+    const { data: row } = await db.from(TABLE).select('detail').eq('id', it.situationId).maybeSingle()
+    const { error: aErr } = await db.from(TABLE).update({ detail: { ...((row as any)?.detail ?? {}), alerted_at: iso(now) }, updated_at: iso(now) }).eq('id', it.situationId)
+    if (aErr) console.error(`[touchpoints] follow-up mark failed: ${aErr.code ?? 'unknown'}`)
+  }
+}
+
+/** hub-ops inbox 009: texts are 'off': the follow-ups alone are posted; no text is read, listed, written or cleared. */
+async function postFollowupsOnly(d: TextAlertDeps, out: TextAlertOut): Promise<TextAlertOut> {
+  if (!d.dry && d.beforePost) await d.beforePost()
+  const items = d.items ? await d.items() : []
+  const text = alertText([], d.now, d.hubUrl, items)
+  out.message = text
+  out.skipped = 'texts_off'
+  if (!text || d.dry) return out
+  const r = await d.slackChannel(d.orgId, FOLLOW_UPS_CHANNEL, text)
+  out.posted = r.ok
+  out.code = r.code
+  if (!r.ok) { console.error(`[touchpoints] follow-up post failed: ${r.code ?? 'unknown'}`); return out }
+  await markListed(d, items)
   return out
 }
