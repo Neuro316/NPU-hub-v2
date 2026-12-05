@@ -96,10 +96,10 @@
 //   N_NOLEADWHERE  a campaign that last spent Nov 17 is flagged (its row mark) with no banner on Dec 4; one that
 //                spent Dec 2 is in the banner
 //   Dec 9 hook test (hub-analytics inbox 008):
-//   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6", and each with " (nonprod)", maps to its own email_dec9 key
+//   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
-//   B_HOOKTEST   hand-written rows in mixed order give H0, H1, H4, H5, H6; click rate over delivered, sign-up rate
+//   B_HOOKTEST   hand-written rows in mixed order give H0, H1, H5, H6, H7 (an H4 row is left out); click rate over delivered, sign-up rate
 //                over sent; a dry run row is not used; a missing hook is a row of dashes; no real send, no summary
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
@@ -989,7 +989,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
   // ── Dec 9 hook test (inbox 008): names, keys and the summary rows ──
   {
     const { hookFor, hookTestRows, HOOK_TESTS } = bc
-    const five = [['H0', 'email_dec9_h0'], ['H1', 'email_dec9_h1'], ['H4', 'email_dec9_h4'], ['H5', 'email_dec9_h5'], ['H6', 'email_dec9_h6']]
+    const five = [['H0', 'email_dec9_h0'], ['H1', 'email_dec9_h1'], ['H4', 'email_dec9_h4'], ['H5', 'email_dec9_h5'], ['H6', 'email_dec9_h6'], ['H7', 'email_dec9_h7']]
     run('B_HOOKMAP', five.flatMap(([h, key]) => [
       [`CYY Dec 9 ${h}`, hookFor(`CYY Dec 9 ${h}`), key],
       [`CYY Dec 9 ${h} (nonprod)`, hookFor(`CYY Dec 9 ${h} (nonprod)`), key],
@@ -1011,17 +1011,17 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       clicked, click_rate: null, unsubscribed: 0, booked: 1, hook, signups, counter_differences: [], ...extra,
     })
     const T = HOOK_TESTS[0]
-    // mixed order, clicks chosen so a sort by clicks would give H1, H5, H4, H0, H6
+    // mixed order, clicks chosen so a sort by clicks would give H1, H5, H7, H0, H6; an H4 row is listed but not in the test
     const mixed = [
       brow('6', 'email_dec9_h6', 250, 240, 1, 2), brow('1', 'email_dec9_h1', 252, 250, 30, 5),
-      brow('4', 'email_dec9_h4', 252, 248, 10, 4), brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true, would_send: 252 }),
+      brow('7', 'email_dec9_h7', 252, 248, 10, 4), brow('4', 'email_dec9_h4', 252, 248, 40, 9), brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true, would_send: 252 }),
       brow('0', 'email_dec9_h0', 254, 200, 5, 3), brow('5', 'email_dec9_h5', 252, 210, 20, 6), brow('x', 'sensorium_dec9', 10, 10, 1, 1),
     ]
     const ht = hookTestRows(mixed, T) || []
     const h0 = ht[0] || {}
     const missing = hookTestRows([brow('1', 'email_dec9_h1', 252, 250, 'not tracked', 'waiting on import')], T) || []
     run('B_HOOKTEST', [
-      ['fixed order', ht.map((r) => r.hook_label), ['H0', 'H1', 'H4', 'H5', 'H6']],
+      ['fixed order, H4 not in the test', ht.map((r) => r.hook_label), ['H0', 'H1', 'H5', 'H6', 'H7']],
       ['the dry run row is not used', h0.sent, 254],
       ['click rate over delivered', h0.click_rate, 5 / 200],
       ['sign-up rate over sent', h0.signup_rate, 3 / 254],
