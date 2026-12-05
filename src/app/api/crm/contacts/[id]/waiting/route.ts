@@ -1,6 +1,7 @@
 // GET /api/crm/contacts/[id]/waiting
 // Contact card › "Waiting on us" (Running List q35, Part 1): this contact's open touchpoint situations (and those of
 // contacts merged into it), each with its one-line why and a link to its board card. Staff of the CONTACT's org only.
+// draft: true when its email follow-up draft is held in the Hub (hub-ops 017): the card shows it with Send and Not needed.
 // An email situation names the mailbox only when the viewer may see it (mailView, the Communications rule): its owner,
 // or a superadmin for a shared mailbox. Nothing but ids and times is stored, so nothing else can leak.
 import { NextRequest, NextResponse } from 'next/server'
@@ -9,6 +10,7 @@ import { subjectFor } from '@/lib/comms/history'
 import { mailView, MAILBOX_COLUMNS, type Mailbox } from '@/lib/comms/privacy'
 import { withAlso } from '@/lib/mail/access'
 import { SITUATIONS, whyLine, type SituationKind } from '@/lib/touchpoints/rules'
+import { heldEmailSituations } from '@/lib/touchpoints/held-email'
 
 export const dynamic = 'force-dynamic'
 
@@ -32,12 +34,15 @@ export const GET = withStaff<{ id: string }>(async (_req: NextRequest, ctx, para
       const { data: b } = await withAlso(MAILBOX_COLUMNS, (cols) => ctx.db.from('hub_mail_connections').select(cols).in('id', boxIds))
       for (const x of (b ?? []) as Mailbox[]) boxes.set(x.id, x)
     }
+    // hub-ops 017: an email follow-up held in the Hub (no Inbox thread can take it) is sent from here (draft: true; the
+    // card's FollowupDraft reads it through /api/touchpoints/followups/<id>, which applies the mailbox rule)
+    const held = await heldEmailSituations(ctx.db, rows.map((r) => r.id)).catch(() => new Set<string>())
     const viewer = { userId: ctx.userId, isSuperadmin: ctx.isSuperadmin }
     const now = Date.now()
     const waiting = rows.map((r) => {
       const box = boxes.get(r.detail?.mailbox_id)
       const mailbox = box && mailView(viewer, box, null) === 'full' ? box.email_address : null
-      return { id: r.id, kind: r.kind, severity: r.severity, why: whyLine(r.kind as SituationKind, now - Date.parse(r.waiting_since), mailbox), card: r.task_id ? `/tasks?task=${r.task_id}` : null }
+      return { id: r.id, kind: r.kind, severity: r.severity, why: whyLine(r.kind as SituationKind, now - Date.parse(r.waiting_since), mailbox), card: r.task_id ? `/tasks?task=${r.task_id}` : null, draft: held.has(r.id) }
     })
     return NextResponse.json({ waiting })
   } catch (e: any) {
