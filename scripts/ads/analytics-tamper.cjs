@@ -2,8 +2,8 @@
 // scripts/ads/analytics-tamper.cjs
 //
 // Ads dashboard v1 (src/lib/ads/roi.ts) and the Meta spend import (src/lib/ads/spend.ts). Checks:
-//   A_HOOK       the hook row is the first H0 to H6 token of the ad name, without regard to case; a bare H0 is H0;
-//                H7, H10 and W12 are not hooks
+//   A_HOOK       the hook row is the first H0 to H7 token of the ad name, without regard to case; a bare H0 is H0;
+//                H8, H10 and W12 are not hooks (H7 became a hook Dec 5 2026)
 //   A_W1         W1 wins over an H# token, from the ad name or from a W1 token in the ad set name; a bare W1 is W1
 //   A_BASELINE   a spend name with no hook ("OCT 10/20 webinar 1 - Copy") is baseline; a contact with no ad is organic
 //   A_INCLUDE    an empty include list keeps every campaign (a null name too); an entry keeps names containing it,
@@ -96,10 +96,13 @@
 //   N_NOLEADWHERE  a campaign that last spent Nov 17 is flagged (its row mark) with no banner on Dec 4; one that
 //                spent Dec 2 is in the banner
 //   Dec 9 hook test (hub-analytics inbox 008):
-//   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6", and each with " (nonprod)", maps to its own email_dec9 key
+//   H_H7ROW      H7 is a row between H6 and W1; NP_Live_H7_Overstimulated_US-CA_woodsvideo's spend lands in H7 in Spend by
+//                hook and webinar spend exactly as an H6 ad's lands in H6, never in baseline (compared with H6, so a
+//                break of the H token itself, rowparse, is not this check's defect)
+//   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
-//   B_HOOKTEST   hand-written rows in mixed order give H0, H1, H4, H5, H6; click rate over delivered, sign-up rate
+//   B_HOOKTEST   hand-written rows in mixed order give H0, H1, H5, H6, H7 (an H4 row is left out); click rate over delivered, sign-up rate
 //                over sent; a dry run row is not used; a missing hook is a row of dashes; no real send, no summary
 //
 //   rowparse    the H# token match is broken                           {A_HOOK}
@@ -154,6 +157,7 @@
 //   excdefault  an empty saved exclude list still gets the default     {X_EXCDEFAULT}
 //   nolead      the 3-day minimum and the 50-view boundary drop out    {N_NOLEAD}
 //   noleadwhere an old flagged campaign raises the banner             {N_NOLEADWHERE}
+//   h7row       H7 is dropped from HOOK_ROWS                           {H_H7ROW}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -169,9 +173,9 @@ const H = require('../agent/lib/harness.cjs')
 
 const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
-  rowparse: [[ROI, 'const H_TOKEN = /^H[0-6]$/', 'const H_TOKEN = /^h[0-6]$/']],
+  rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
-  w1first: [[ROI, "includes('W1')) return 'W1'\n", "includes('W1')) return (own.find((t) => /^H[0-6]$/.test(t)) ?? 'W1') as AdsRow\n"]],
+  w1first: [[ROI, "includes('W1')) return 'W1'\n", "includes('W1')) return (own.find((t) => /^H[0-7]$/.test(t)) ?? 'W1') as AdsRow\n"]],
   baseline: [[ROI, "  return kind === 'spend' ? 'baseline' : 'organic'\n", "  return 'organic'\n"]],
   include: [[ROI, '  if (!list.length) return true\n', '  if (!list.length) return false\n']],
   divzero: [[ROI, '  if (!Number.isFinite(n) || !Number.isFinite(d) || d === 0) return null\n  const r = n / d\n  return Number.isFinite(r) ? r : null\n', '  return n / d\n']],
@@ -228,6 +232,7 @@ const TAMPERS = {
     [ROI, '    if (!(views >= NOLEAD_VIEWS && leads === 0)) return\n', '    if (!(views > NOLEAD_VIEWS && leads === 0)) return\n'],
   ],
   noleadwhere: [[ROI, 'banner: lastSpend >= recentFrom', 'banner: true']],
+  h7row: [[ROI, "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const", "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const"]],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -248,7 +253,7 @@ const RED_OF = {
   bunsub: ['B_UNSUB'], bbooked: ['B_BOOKED'], bsignup: ['B_SIGNUP'], bcsv: ['B_CSV'],
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
-  bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
+  h7row: ['H_H7ROW'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -292,7 +297,8 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     ['ad name H3', rowOf('NP_Live_H3_cold_video', null, 'spend'), 'H3'],
     ['bare H0 (Klaviyo form)', rowOf('H0', null, 'contact'), 'H0'],
     ['lower case', rowOf('np_live_h5_warm_static', null, 'spend'), 'H5'],
-    ['H7 is not a hook', rowOf('NP_Live_H7_cold_video', null, 'contact'), 'organic'],
+    ['H7 (Dec 5 ads)', rowOf('NP_Live_H7_Overstimulated_US-CA_woodsvideo', null, 'spend'), 'H7'],
+    ['H8 is not a hook', rowOf('NP_Live_H8_cold_video', null, 'contact'), 'organic'],
     ['H10 is not a hook', rowOf('H10', null, 'contact'), 'organic'],
     ['W12 is not W1', rowOf('W12', null, 'contact'), 'organic'],
   ])
@@ -583,7 +589,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     const sum = (k) => card.hooks.reduce((n, h) => n + h[k], 0)
     const sumOut = (k) => card.hooks.reduce((n, h) => n + h.outside[k], 0)
     run('S_HOOKSUM', [
-      ['nine hook rows', card.hooks.length, 9],
+      ['one row per HOOK_ROWS entry plus organic', card.hooks.length, roi.HOOK_ROWS.length + 1],
       ...['registrants', 'attendees', 'qualified', 'booked', 'held', 'buyers'].map((k) => [`${k} add up`, sum(k), card.row[k]]),
       ...['booked', 'held', 'buyers'].map((k) => [`outside ${k} add up`, sumOut(k), card.row.outside[k]]),
     ])
@@ -989,7 +995,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
   // ── Dec 9 hook test (inbox 008): names, keys and the summary rows ──
   {
     const { hookFor, hookTestRows, HOOK_TESTS } = bc
-    const five = [['H0', 'email_dec9_h0'], ['H1', 'email_dec9_h1'], ['H4', 'email_dec9_h4'], ['H5', 'email_dec9_h5'], ['H6', 'email_dec9_h6']]
+    const five = [['H0', 'email_dec9_h0'], ['H1', 'email_dec9_h1'], ['H4', 'email_dec9_h4'], ['H5', 'email_dec9_h5'], ['H6', 'email_dec9_h6'], ['H7', 'email_dec9_h7']]
     run('B_HOOKMAP', five.flatMap(([h, key]) => [
       [`CYY Dec 9 ${h}`, hookFor(`CYY Dec 9 ${h}`), key],
       [`CYY Dec 9 ${h} (nonprod)`, hookFor(`CYY Dec 9 ${h} (nonprod)`), key],
@@ -1011,17 +1017,17 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       clicked, click_rate: null, unsubscribed: 0, booked: 1, hook, signups, counter_differences: [], ...extra,
     })
     const T = HOOK_TESTS[0]
-    // mixed order, clicks chosen so a sort by clicks would give H1, H5, H4, H0, H6
+    // mixed order, clicks chosen so a sort by clicks would give H1, H5, H7, H0, H6; an H4 row is listed but not in the test
     const mixed = [
       brow('6', 'email_dec9_h6', 250, 240, 1, 2), brow('1', 'email_dec9_h1', 252, 250, 30, 5),
-      brow('4', 'email_dec9_h4', 252, 248, 10, 4), brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true, would_send: 252 }),
+      brow('7', 'email_dec9_h7', 252, 248, 10, 4), brow('4', 'email_dec9_h4', 252, 248, 40, 9), brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true, would_send: 252 }),
       brow('0', 'email_dec9_h0', 254, 200, 5, 3), brow('5', 'email_dec9_h5', 252, 210, 20, 6), brow('x', 'sensorium_dec9', 10, 10, 1, 1),
     ]
     const ht = hookTestRows(mixed, T) || []
     const h0 = ht[0] || {}
     const missing = hookTestRows([brow('1', 'email_dec9_h1', 252, 250, 'not tracked', 'waiting on import')], T) || []
     run('B_HOOKTEST', [
-      ['fixed order', ht.map((r) => r.hook_label), ['H0', 'H1', 'H4', 'H5', 'H6']],
+      ['fixed order, H4 not in the test', ht.map((r) => r.hook_label), ['H0', 'H1', 'H5', 'H6', 'H7']],
       ['the dry run row is not used', h0.sent, 254],
       ['click rate over delivered', h0.click_rate, 5 / 200],
       ['sign-up rate over sent', h0.signup_rate, 3 / 254],
@@ -1029,6 +1035,23 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       ['not tracked stays words', missing[1] && [missing[1].clicked, missing[1].click_rate], ['not tracked', 'not tracked']],
       ['waiting stays words', missing[1] && [missing[1].signups, missing[1].signup_rate], ['waiting on import', 'waiting on import']],
       ['no real send, no summary', hookTestRows([brow('0d', 'email_dec9_h0', null, null, null, null, { dry_run: true })], T), null],
+    ])
+  }
+
+  // ── H7 hook row (inbox 009) ──
+  {
+    const { HOOK_ROWS, spendTables, webinarSpend } = roi
+    const sp = (ad_name, spend) => ({ date: '2026-12-05', campaign_name: 'NP CYY Dec 15', adset_name: 'CYY_cold', ad_name, spend, impressions: 100, clicks: 2, link_clicks: 1, leads_reported: 0 })
+    const h7rows = [sp('NP_Live_H6_cold_video', 10), sp('NP_Live_H7_Overstimulated_US-CA_woodsvideo', 7)]
+    const t = spendTables(h7rows, LISTS(['np cyy']))
+    const w = webinarSpend(h7rows, LISTS(['np cyy']), '2026-12-15')
+    const of = (row) => { const h = t.hooks.find((x) => x.row === row); return h ? h.spend : null }
+    const h6 = of('H6')
+    run('H_H7ROW', [
+      ['H7 sits between H6 and W1', HOOK_ROWS.slice(-3), ['H6', 'H7', 'W1']],
+      ['Spend by hook: H7 holds its spend as H6 does', of('H7') === null ? null : of('H7') * 10, h6 * 7],
+      ['never in baseline while H6 is not', t.baselineTotal.spend, h6 === 10 ? 0 : 17],
+      ['webinar spend: H7 as H6', w.byHook.H7 === undefined ? null : w.byHook.H7 * 10, w.byHook.H6 * 7],
     ])
   }
 
