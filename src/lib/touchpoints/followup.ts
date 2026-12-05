@@ -1,28 +1,19 @@
 // src/lib/touchpoints/followup.ts
-// q35 Part 2 (hub-ops inbox 001), reshaped by hub-ops inbox 004 and 005 (Shane 2026-12-04): every waiting person gets
-// a drafted reply BEFORE they are posted in #np-follow-ups, through the ONE drafting core (src/lib/drafts/compose.ts,
-// DRAFT_MODEL, Cameron's voice and every lesson). Server only (service role). Runs inside the touchpoint run.
+// q35 Part 2 (hub-ops inbox 001, Shane 2026-12-04): every Follow-ups to review card arrives with its follow-up already
+// drafted, through the ONE drafting core (src/lib/drafts/compose.ts, kind 'followup', DRAFT_MODEL, Cameron's voice and
+// every lesson). Server only (service role). Runs inside the touchpoint run, right after the cards are raised, so a
+// card is drafted when it is made; a card the run could not reach in its time budget is drafted on the next run.
 //
-//   a waiting text (text_waiting_1h, the alert's row)  a hub_drafts row, kind 'followup', channel sms, status pending:
-//                       the conversation's reply box shows it (/api/touchpoints/followups?contact_id=), and the
-//                       person sends it from Conversations (/api/sms/send closes it as sent, text-state.ts)
-//   inbound_no_reply (4 hours)  the INBOX drafting path (drafts/support.draftMessage), not a second one: a draft on
-//                       that message in the mailbox they wrote to; an existing Inbox draft is just linked. The
-//                       situation's detail.inbox_message_id names the message the Slack link opens
-//   booking, discovery, coursework  the channel last used (channel.ts). A text: as a waiting text. An email: on the
-//                       Inbox message they last sent us (the mailbox they wrote to), as that message's Inbox draft, when
-//                       it has none; with no such message, held in the Hub as a followup row (the 013 report names this)
-//   covered by a funnel campaign (rules.COVERED_BY, ctx.skip): nothing is drafted
-// NOTHING IS SENT HERE: no send function is reachable from this file.
+// One hub_drafts row per situation (hub_261): kind 'followup', source_table 'hub_touchpoint_situations', the channel
+// (channel.ts), and the text held in the Hub with status 'pending'. NOTHING IS SENT HERE: no send function is reachable
+// from this file. A person sends with Approve and send on the card (followup-send.ts).
 // A model failure leaves no row, so the next run tries again; a reply the core will not keep is 'needs_person'.
 // Text stays in memory and in hub_drafts.body only: nothing from a message or a draft is logged.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { ModelClient } from '@/lib/agent/model'
 import { compose, loadVoice } from '@/lib/drafts/compose'
-import { replySubject, shapeOf } from '@/lib/drafts/rules'
-import { draftMessage, draftsMode, orgEnv, screen, signerFor, MESSAGE_COLUMNS, type Mailbox } from '@/lib/drafts/support'
-import { lessonFrom } from '@/lib/drafts/learn'
-import { TEXT_WAIT_KIND } from './text-alerts'
+import { shapeOf } from '@/lib/drafts/rules'
+import { signerFor, type Mailbox } from '@/lib/drafts/support'
 import { subjectFor } from '@/lib/comms/history'
 import { TEXT_SENT } from '@/lib/touch/first-touch'
 import { linkUrl } from '@/lib/resources/links'
@@ -42,9 +33,7 @@ export interface FollowupDeps {
   budgetMs?: number
 }
 export interface FollowupRunOut { drafted: number; needs_person: number; failed: number; waiting: number; skipped?: string }
-export interface DraftCtx { db: SupabaseClient; orgId: string; now: number; owner: string; hubUrl: string
-  /** situations a funnel campaign covers (hub-ops inbox 005): never drafted */
-  skip?: Set<string> }
+export interface DraftCtx { db: SupabaseClient; orgId: string; now: number; owner: string; hubUrl: string }
 type Ctx = DraftCtx
 
 const iso = (t: number) => new Date(t).toISOString()
@@ -129,20 +118,12 @@ async function mailboxFor(db: SupabaseClient, ctx: Ctx, row: { kind: SituationKi
 
 /** Drafts ONE situation and records its hub_drafts row. Returns what happened. Throws only on a model or Gmail failure
  *  (no row is written then, so the next run tries again). */
-export async function draftOne(ctx: Ctx, f: FollowupDeps, raw: any): Promise<'drafted' | 'needs_person' | 'exists' | 'schema'> {
+export async function draftOne(ctx: Ctx, f: FollowupDeps, row: any): Promise<'drafted' | 'needs_person' | 'exists' | 'schema'> {
   const { db, orgId, now } = ctx
-  // a waiting text (the alert's row) is drafted as a text_no_reply: a text, quoting their text
-  const row = raw.kind === TEXT_WAIT_KIND ? { ...raw, kind: 'text_no_reply' } : raw
-  if (row.kind === 'inbound_no_reply') return inboxDraft(ctx, f, row)
   const { data: c } = await db.from('contacts').select('id, first_name, last_name, email').eq('id', row.contact_id).maybeSingle()
   const contact = (c ?? {}) as any
   const { channel } = await channelFor(db, orgId, row)
-  // an email goes on the Inbox message they last sent us, when that message has no draft yet (or is linked when it has
-  // a pending one); with none, it is held in the Hub below
-  const inboxMsg = channel === 'email' ? await lastInboxMessage(db, orgId, row.contact_id) : null
-  if (inboxMsg?.draft === 'pending') { await linkInbox(db, row, inboxMsg.m.id, now); return 'exists' }
-  const onInbox = inboxMsg && !inboxMsg.draft ? inboxMsg.m : null
-  const box = onInbox ? { id: onInbox.connection_id, owner_user_id: onInbox.owner_user_id } : channel === 'email' ? await mailboxFor(db, ctx, row) : null
+  const box = channel === 'email' ? await mailboxFor(db, ctx, row) : null
   const signer = await signerFor(db, orgId, box?.owner_user_id ?? ctx.owner)
   const why = whyLine(row.kind, now - t(row.waiting_since))
   let subject: string | null = null, quoted = '', threadId: string | null = null, toHeader: string | null = channel === 'email' ? (lower(contact.email) || null) : null
@@ -174,15 +155,6 @@ export async function draftOne(ctx: Ctx, f: FollowupDeps, raw: any): Promise<'dr
     fromName: [contact.first_name, contact.last_name].filter(Boolean).join(' ') || null, fromAddress: contact.email ?? null,
     subject, body, firstName: contact.first_name ?? null, signer, extra: extra.join('\n') || null, channel,
   }, await loadVoice(db, orgId))
-  if (onInbox && out.ok) {
-    // the Inbox's own draft for that message (kind support, held in the Hub until Approve saves it in Gmail)
-    const { error } = await db.from('hub_drafts').insert({ org_id: orgId, kind: 'support', source_table: 'hub_mail_messages', source_id: onInbox.id, contact_id: row.contact_id,
-      connection_id: onInbox.connection_id, gmail_thread_id: onInbox.gmail_thread_id, status: 'pending', subject: replySubject(out.draft.subject).slice(0, 998), body: out.draft.body,
-      to_header: toHeader, cc_header: null, draft_shape: shapeOf(out.draft.body, contact.first_name ?? null, signer), created_at: iso(now), updated_at: iso(now) })
-    if (error && error.code !== '23505') throw new Error(`hub_drafts write: ${error.code ?? 'unknown'}`)
-    await linkInbox(db, row, onInbox.id, now)
-    return error ? 'exists' : 'drafted'
-  }
   const base = {
     org_id: orgId, kind: 'followup', source_table: 'hub_touchpoint_situations', source_id: row.id, contact_id: row.contact_id, channel,
     connection_id: channel === 'email' ? box?.id ?? null : null, gmail_thread_id: channel === 'email' ? threadId : null,
@@ -198,64 +170,18 @@ export async function draftOne(ctx: Ctx, f: FollowupDeps, raw: any): Promise<'dr
   return out.ok ? 'drafted' : 'needs_person'
 }
 
-/** The Inbox message the Slack link opens, kept on the situation (ids only). */
-async function linkInbox(db: SupabaseClient, row: any, messageId: string, now: number) {
-  await db.from('hub_touchpoint_situations').update({ detail: { ...(row.detail ?? {}), inbox_message_id: messageId }, updated_at: iso(now) }).eq('id', row.id)
-}
-
-/** The latest message the person sent to one of the org's active mailboxes, and whether it has an Inbox draft. */
-async function lastInboxMessage(db: SupabaseClient, orgId: string, contactId: string): Promise<{ m: any; draft: 'pending' | 'other' | null } | null> {
-  const s = await subjectFor(db, contactId)
-  const emails = (s?.emails ?? []).map(lower).filter((e) => e.includes('@'))
-  if (!emails.length) return null
-  const { data: boxes } = await db.from('hub_mail_connections').select('id, owner_user_id').eq('org_id', orgId).eq('status', 'active')
-  const owners = new Map(((boxes ?? []) as any[]).map((b) => [b.id as string, b.owner_user_id ?? null]))
-  if (!owners.size) return null
-  const { data: msgs } = await db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, received_at').in('connection_id', Array.from(owners.keys()))
-    .in('from_address', emails).order('received_at', { ascending: false }).limit(1)
-  const m = ((msgs ?? []) as any[])[0]
-  if (!m) return null
-  const { data: d } = await db.from('hub_drafts').select('status').eq('source_table', 'hub_mail_messages').eq('source_id', m.id).limit(1)
-  const st = ((d ?? []) as any[])[0]?.status ?? null
-  return { m: { ...m, owner_user_id: owners.get(m.connection_id) ?? null }, draft: st === null ? null : st === 'pending' ? 'pending' : 'other' }
-}
-
-/** inbound_no_reply (hub-ops inbox 004 step 4): the Inbox drafting path for the waiting email itself (drafts/support,
- *  the same pipeline as the cron and Draft a reply). An existing Inbox draft is just linked; drafting off, a mailbox not
- *  connected, or a screen skip (our own sender, already replied) links the message with no draft. */
-async function inboxDraft(ctx: Ctx, f: FollowupDeps, row: any): Promise<'drafted' | 'exists'> {
-  const { db, orgId, now } = ctx
-  const id = row.detail?.message_id ? String(row.detail.message_id) : null
-  if (!id) return 'exists'
-  const { data: m } = await db.from('hub_mail_messages').select(MESSAGE_COLUMNS).eq('id', id).maybeSingle()
-  if (!m) return 'exists'
-  await linkInbox(db, row, id, now)
-  const { data: had } = await db.from('hub_drafts').select('id').eq('source_table', 'hub_mail_messages').eq('source_id', id).limit(1)
-  if (((had ?? []) as any[]).length) return 'exists'
-  if ((await draftsMode(db, orgId)) !== 'on') return 'exists'
-  const env = await orgEnv(db, orgId)
-  if (!env.boxes.has((m as any).connection_id) || await screen(db, m, env)) return 'exists'
-  const r = await draftMessage({ db, orgId, now, model: f.model, mailbox: f.mailbox }, m, env)
-  return r.status === 'pending' ? 'drafted' : 'exists'
-}
-
-/** The kinds drafted here: the raising situations (text_no_reply is retired) and the text alert's waiting row. */
-export const DRAFTED_KINDS = [...SITUATIONS.filter((k) => k !== 'text_no_reply'), TEXT_WAIT_KIND]
-
-/** Drafts every open situation and waiting text that has no draft yet, texts first, then newest, within the budget. */
+/** Drafts the open cards that have no follow-up draft yet, newest first, within the run's budget. */
 export async function draftFollowups(ctx: Ctx, f: FollowupDeps): Promise<FollowupRunOut> {
   const { db, orgId } = ctx
   const out: FollowupRunOut = { drafted: 0, needs_person: 0, failed: 0, waiting: 0 }
   const { data: open, error } = await db.from('hub_touchpoint_situations').select('id, contact_id, kind, waiting_since, detail, task_id, opened_at')
-    .eq('org_id', orgId).in('kind', DRAFTED_KINDS).is('cleared_at', null)
+    .eq('org_id', orgId).in('kind', SITUATIONS as unknown as string[]).is('cleared_at', null).not('task_id', 'is', null)
   if (error) return { ...out, skipped: `situations ${error.code ?? 'unknown'}` }
-  // a waiting text first (it is posted within the hour), then newest; never one a funnel campaign covers
-  const rows = ((open ?? []) as any[]).filter((r) => !ctx.skip?.has(r.id))
-    .sort((a, b) => Number(b.kind === TEXT_WAIT_KIND) - Number(a.kind === TEXT_WAIT_KIND) || t(b.opened_at) - t(a.opened_at))
+  const rows = ((open ?? []) as any[]).sort((a, b) => t(b.opened_at) - t(a.opened_at))
   if (!rows.length) return out
   const { data: have } = await db.from('hub_drafts').select('source_id').eq('source_table', 'hub_touchpoint_situations').eq('kind', 'followup').in('source_id', rows.map((r) => r.id))
   const drafted = new Set(((have ?? []) as any[]).map((r) => r.source_id))
-  const todo = rows.filter((r) => !drafted.has(r.id) && !r.detail?.inbox_message_id)
+  const todo = rows.filter((r) => !drafted.has(r.id))
   const list = todo.slice(0, MAX_DRAFTS_PER_RUN)
   out.waiting = todo.length - list.length
   const deadline = Date.now() + (f.budgetMs ?? DRAFT_BUDGET_MS)
@@ -277,22 +203,4 @@ export async function draftFollowups(ctx: Ctx, f: FollowupDeps): Promise<Followu
   }
   await Promise.all(Array.from({ length: DRAFT_CONCURRENCY }, worker))
   return out
-}
-
-/** hub-ops inbox 004 step 3: what a person sent from Conversations, compared with the drafted text, as ONE lesson
- *  (learn.lessonFrom, the shared learning). A sent text follow-up whose text was changed carries the sent message's id
- *  (text-state.ts); the sent text is read from crm_messages in memory only. At most 5 per run. */
-export async function learnSentTexts(ctx: Ctx, f: FollowupDeps): Promise<number> {
-  const { db, orgId, now } = ctx
-  const { data } = await db.from('hub_drafts').select('id, body, draft_shape, lesson').eq('org_id', orgId).eq('kind', 'followup').eq('channel', 'sms').eq('status', 'sent').is('lesson', null)
-  const todo = ((data ?? []) as any[]).filter((r) => r.draft_shape?.edited && r.draft_shape?.sent_message_id && !r.draft_shape?.learned).slice(0, 5)
-  let n = 0
-  for (const r of todo) {
-    const { data: m } = await db.from('crm_messages').select('body').eq('id', String(r.draft_shape.sent_message_id)).maybeSingle()
-    const sent = String((m as any)?.body ?? '')
-    const lesson = sent ? await lessonFrom(f.model, String(r.body ?? ''), r.draft_shape, sent).catch(() => null) : null
-    await db.from('hub_drafts').update({ lesson, draft_shape: { ...r.draft_shape, learned: true }, updated_at: iso(now) }).eq('id', r.id)
-    if (lesson) n++
-  }
-  return n
 }

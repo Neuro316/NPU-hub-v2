@@ -192,11 +192,6 @@ const META_WEBHOOK_FILES = new Set(['src/lib/supabase-middleware.ts'])
 // with the commit of that layout fix instead of its earlier pin.
 const RESOLVE_BASE = process.env.RESOLVE_BASE || '1771964'
 const RESOLVE_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx'])
-// The follow-ups redesign (hub-ops inbox 004, 8839c4a) put the drafted reply in the Conversations reply box and made
-// /api/sms/send close that draft as sent (and skip SMS consent only for a reply to their waiting text), on purpose, so
-// both are compared with that commit. No call path moved.
-const FOLLOWUPS_BASE = process.env.FOLLOWUPS_BASE || '8839c4a'
-const FOLLOWUPS_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx', 'src/app/api/sms/send/route.ts'])
 const base = (f, ref = BASE) => {
   if (MULTI_PIPELINE_FILES.has(f)) ref = MULTI_PIPELINE_BASE
   if (ORG_VAULT_FILES.has(f)) ref = ORG_VAULT_BASE
@@ -209,7 +204,6 @@ const base = (f, ref = BASE) => {
   if (EVENTS_FILES.has(f)) ref = EVENTS_BASE
   if (META_WEBHOOK_FILES.has(f)) ref = META_WEBHOOK_BASE
   if (RESOLVE_FILES.has(f)) ref = RESOLVE_BASE
-  if (FOLLOWUPS_FILES.has(f)) ref = FOLLOWUPS_BASE
   try { return norm(execFileSync('git', ['show', `${ref}:${f}`], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
   catch (e) { console.error(`git show ${ref}:${f} failed (is the history fetched?)`); process.exit(2) }
 }

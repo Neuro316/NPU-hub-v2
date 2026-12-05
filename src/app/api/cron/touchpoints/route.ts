@@ -1,10 +1,10 @@
 // GET /api/cron/touchpoints (Vercel cron, every 30 minutes)
 //
 // Touchpoint monitoring, Part 1 (Running List q35): for each org with a lifecycle setting (org_settings
-// 'hub_lifecycle'), find the people left waiting on us and raise each once (no board card since hub-ops inbox 004),
-// clear them when they clear on their own, and once a day after 8 AM ET DM the fix suggestions (src/lib/touchpoints).
-// Each waiting person gets a drafted reply (followup.ts), and from 8 AM ET ONE post in #np-follow-ups lists the waiting
-// texts and the newly waiting follow-ups, each with a link that opens its draft (text-alerts.ts). Nothing is sent.
+// 'hub_lifecycle'), find the people left waiting on us, raise each once as a card in "Follow-ups to review", move
+// cards to Done when the situation clears on its own, and once a day after 8 AM ET DM the fix suggestions
+// (src/lib/touchpoints). From 8 AM ET it also posts the unanswered text alert to #np-follow-ups (text-alerts.ts).
+// q35 Part 2: each open card without one gets its follow-up drafted (followup.ts); nothing is sent by this cron.
 // Does nothing until hub_245 is applied. Fails closed on CRON_SECRET.
 //
 // Two by-hand modes, same CRON_SECRET, run nothing else:
