@@ -3,9 +3,10 @@
 -- STATUS: PROPOSED 2026-12-04. Not applied anywhere. Apply on its own go: nonprod (cpasntagxhxitavivwlb) first, then
 -- production (htfrfaxlcuyawtlztxxm), unchanged. Rollback: 2026-12-04_cyy_dec9_hook_split.rollback.sql.
 --
--- PURPOSE: the Dec 9 Choose Your Year email goes out in five versions (hooks H0, H1, H4, H5, H6), one per fixed random
--- group (Reference/cyy-dec9-email-APPROVED-20261204.md, test design item 1). Smart lists cannot draw a random fifth,
--- so each contact in the group set gets one tag, and five smart lists (CYY Dec 9 H0 .. H6) pick the groups up:
+-- PURPOSE: the Dec 9 Choose Your Year email goes out in five versions (hooks H0, H1, H7, H5, H6), one per fixed random
+-- group (Reference, the approved Dec 9 email copy v3 of 2026-12-05, test design item 1). Smart lists cannot draw a
+-- random fifth, so each contact in the group set gets one tag, and five smart lists (CYY Dec 9 H0, H1, H7, H5, H6)
+-- pick the groups up:
 --   tags any [SNW]; has_email is true; tags any [email_dec9_hX].
 --
 -- GROUP SET: Neuro Progeny org (slug neuro-progeny, name Neuro Progeny, exactly one), contacts not merged
@@ -17,7 +18,7 @@
 -- group and can never get two versions:
 --   k = md5(lower(btrim(email)))                          32 hex characters
 --   n = ('x' || left(k, 8))::bit(32)::bigint              the first 8 hex characters as an unsigned number, 0 .. 4294967295
---   group = n % 5                                         0 h0, 1 h1, 2 h4, 3 h5, 4 h6
+--   group = n % 5                                         0 h0, 1 h1, 2 h7, 3 h5, 4 h6
 -- 'x' || hex is Postgres's bit-string literal; bit(32) to bigint pads on the left with zeros, so n is never negative.
 -- md5 of text hashes its UTF-8 bytes, so the same address gives the same group on any Postgres. The one locale
 -- dependency is lower() on non-ASCII letters; an all-ASCII address (every address the gate treats as valid in
@@ -25,7 +26,7 @@
 -- anything is written: the expected groups were computed outside Postgres (Node crypto md5, parseInt(hex8, 16) % 5).
 --
 -- WRITES: exactly one tag appended to contacts.tags for each contact in the group set: email_dec9_h0, email_dec9_h1,
--- email_dec9_h4, email_dec9_h5 or email_dec9_h6. No other tag, no other column. (Not the hook: prefix, which is
+-- email_dec9_h7, email_dec9_h5 or email_dec9_h6. No other tag, no other column. (Not the hook: prefix, which is
 -- Ingest's attribution tag.) No email address and no contact id appears in this file.
 --
 -- SENDS AND ENROLS NOTHING. app.suppress_enrollment_trigger is set for this transaction. Both tag triggers honour it:
@@ -41,8 +42,8 @@
 -- watermark for contacts.
 --
 -- GUARDS (each raises, so nothing is written): the org is not exactly one; the known-answer check fails; an enabled
--- UPDATE trigger on contacts is not one of the five named above; an active campaign route listens for an
--- email_dec9 tag; any contact in the org already carries an email_dec9_ tag (tags or auto_tags); any contact would
+-- UPDATE trigger on contacts is not one of the six the guard lists (named above); an active campaign route listens
+-- for an email_dec9 tag; any contact in the org already carries an email_dec9_ tag (tags or auto_tags); any contact would
 -- get other than exactly one tag; after the write, any group-set contact has other than exactly one email_dec9_ tag,
 -- any contact outside the set has one, or any entry_events row was queued by this transaction.
 -- NOTICE before commit: contacts per group and the total.
@@ -59,7 +60,7 @@ select set_config('app.suppress_enrollment_trigger', 'on', true);
 do $$
 declare
   v_org uuid; n int; v_bad text;
-  v_total int; v_h0 int; v_h1 int; v_h4 int; v_h5 int; v_h6 int;
+  v_total int; v_h0 int; v_h1 int; v_h7 int; v_h5 int; v_h6 int;
 begin
   -- the org, exactly one, as hub_253 resolves it
   select count(*) into n from public.organizations o where o.slug = 'neuro-progeny' and o.name = 'Neuro Progeny';
@@ -94,7 +95,7 @@ begin
   -- the group set and each contact's one tag
   create temp table cyy_split on commit drop as
     select c.id,
-           (array['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6'])
+           (array['email_dec9_h0', 'email_dec9_h1', 'email_dec9_h7', 'email_dec9_h5', 'email_dec9_h6'])
              [1 + (('x' || left(md5(lower(btrim(c.email))), 8))::bit(32)::bigint % 5)::int] as tag
       from public.contacts c
      where c.org_id = v_org and c.merged_into_id is null and c.archived_at is null
@@ -124,10 +125,10 @@ begin
   if n <> 0 then raise exception 'cyy_dec9_hook_split: % entry_events row(s) were queued by this transaction', n; end if;
 
   select count(*), count(*) filter (where tag = 'email_dec9_h0'), count(*) filter (where tag = 'email_dec9_h1'),
-         count(*) filter (where tag = 'email_dec9_h4'), count(*) filter (where tag = 'email_dec9_h5'),
+         count(*) filter (where tag = 'email_dec9_h7'), count(*) filter (where tag = 'email_dec9_h5'),
          count(*) filter (where tag = 'email_dec9_h6')
-    into v_total, v_h0, v_h1, v_h4, v_h5, v_h6 from cyy_split;
-  raise notice 'cyy_dec9_hook_split: h0 %, h1 %, h4 %, h5 %, h6 %, total % contacts tagged', v_h0, v_h1, v_h4, v_h5, v_h6, v_total;
+    into v_total, v_h0, v_h1, v_h7, v_h5, v_h6 from cyy_split;
+  raise notice 'cyy_dec9_hook_split: h0 %, h1 %, h7 %, h5 %, h6 %, total % contacts tagged', v_h0, v_h1, v_h7, v_h5, v_h6, v_total;
 end $$;
 
 commit;
