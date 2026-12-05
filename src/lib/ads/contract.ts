@@ -173,8 +173,12 @@ export type PipelineStageName = (typeof PIPELINE_STAGES)[number]['name']
 
 // ─── Tags (free text on contacts.tags; no registry, nothing has to exist before it is assigned) ──────────────────
 
-/** H0 to H6 are hooks; W1 is both a hook row and an audience (it gives hook:W1 and warm:W1). */
-export const HOOKS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const
+/**
+ * H0 to H7 are hooks; W1 is both a hook row and an audience (it gives hook:W1 and warm:W1). H7 replaced H4 in the live
+ * ads on Dec 5 2026 (coordinator-inbox 045, ad NP_Live_H7_Overstimulated_US-CA_woodsvideo, utm_content H7); H2, H3 and
+ * H4 stay for history.
+ */
+export const HOOKS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const
 export type Hook = (typeof HOOKS)[number]
 export type HookTag = `hook:${Hook}` | 'hook:organic'
 
@@ -194,11 +198,11 @@ export const HOOK_TAGS: readonly HookTag[] = [...HOOKS.map((h) => `hook:${h}` as
 export const FLAG_TAGS = [TAGS.noShow, TAGS.giveawayEligible, TAGS.giveawayWinnerPhase1,
   TAGS.existingClient, TAGS.doNotCall] as const
 
-const AD_NAME_HOOK = /^NP_Live_(H[0-6]|W1)(?:_|$)/i
+const AD_NAME_HOOK = /^NP_Live_(H[0-7]|W1)(?:_|$)/i
 
 /**
  * Ad names follow NP_Live_H#_<audience>_<format>, or NP_Live_W1_... for the W1 row; the hook is parsed from ad_name
- * (there is no hook field). hook:H0 to hook:H6, hook:W1, or hook:organic when there is no ad or the name does not match.
+ * (there is no hook field). hook:H0 to hook:H7, hook:W1, or hook:organic when there is no ad or the name does not match.
  */
 export function hookFromAdName(adName: string | null | undefined): HookTag {
   const m = AD_NAME_HOOK.exec(String(adName ?? '').trim())
@@ -207,14 +211,16 @@ export function hookFromAdName(adName: string | null | undefined): HookTag {
 
 /**
  * Hook codes that are not an ad hook: the utm_content of a link in an email or a post, matched as the WHOLE value
- * (trimmed, case ignored) and kept in lower case, BEFORE the H0 to H6 token rule. sensorium_dec9: the Dec 9 Sensorium
+ * (trimmed, case ignored) and kept in lower case, BEFORE the H0 to H7 token rule. sensorium_dec9: the Dec 9 Sensorium
  * email's sign-up link (hub-ingest-chat-inbox 012 item 4). email_dec9_h0, _h1, _h4, _h5, _h6: the Dec 9 email's five
- * batches, one per hook (coordinator-inbox 040, Dec 4 2026, relayed in hub-ingest inbox 011). Built in because the
+ * batches, one per hook (coordinator-inbox 040, Dec 4 2026, relayed in hub-ingest inbox 011); email_dec9_h7: the H4 batch
+ * became H7 (coordinator-inbox 045 item 3, Dec 5 2026), and email_dec9_h4 stays for history. Built in because the
  * token rule would otherwise read "h0" in email_dec9_h0 as the paid ad hook H0. Not W1, no warm tag.
  * hub_cyy.extra_hook_codes adds more with no code change.
  */
-export const HOOK_CODES = ['sensorium_dec9', 'email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6'] as const
-/** An ad hook (H0 to H6, W1), a hook code in lower case, or 'organic'. */
+export const HOOK_CODES = ['sensorium_dec9', 'email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6',
+  'email_dec9_h7'] as const
+/** An ad hook (H0 to H7, W1), a hook code in lower case, or 'organic'. */
 export type HookValue = Hook | string
 
 const normCode = (s: unknown) => String(s ?? '').trim().toLowerCase()
@@ -240,7 +246,7 @@ export function hookCodes(extra?: unknown): string[] {
 /**
  * THE hook from a utm_content value, for every reader (the Klaviyo import, the University events route): a known hook
  * code (HOOK_CODES or `extraCodes`), matched as the whole value, trimmed and case ignored, comes back in lower case.
- * Otherwise the first token (split on anything not a letter or digit) that is H0 to H6 or W1. Else 'organic'.
+ * Otherwise the first token (split on anything not a letter or digit) that is H0 to H7 or W1. Else 'organic'.
  * Reads an ad name (NP_Live_H3_...) or a bare value (h3, W1) alike.
  */
 export function hookFromUtm(utmContent: string | null | undefined, extraCodes: readonly string[] = []): HookValue | 'organic' {
