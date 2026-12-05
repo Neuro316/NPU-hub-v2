@@ -19,14 +19,15 @@ import { getOrgTwilioConfig, sendOrgSms, CLIENT_STAGES } from '@/lib/twilio-org'
 import { loadPositions } from '@/lib/pipelines/positions'
 import { getOrCreateConversation, logActivity, updateLastContacted } from '@/lib/crm-server'
 import type { SendDeps } from './followup-send'
-import { draftFollowups, type DraftCtx, type FollowupRunOut } from './followup'
+import { draftFollowups, learnSentTexts, type DraftCtx, type FollowupRunOut } from './followup'
 
 class SendFailed extends Error { constructor(public publicMessage: string) { super(publicMessage) } }
 
 /** The drafting step the touchpoint run is given (RunDeps.followups). Server routes only. */
 export function followupDeps(db: SupabaseClient): { draft: (ctx: DraftCtx) => Promise<FollowupRunOut> } {
   const deps = { model: liveClient(), mailbox: liveMailboxes(db) }
-  return { draft: (ctx) => draftFollowups(ctx, deps) }
+  // the drafts, then the lessons from texts a person changed before sending them from Conversations (hub-ops inbox 004)
+  return { draft: async (ctx) => { const r = await draftFollowups(ctx, deps); await learnSentTexts(ctx, deps).catch(() => 0); return r } }
 }
 
 export function liveSmsSender(db: SupabaseClient): SendDeps['sendSms'] {

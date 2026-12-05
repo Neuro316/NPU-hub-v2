@@ -2,7 +2,9 @@
 // q35 Part 2: the follow-up draft on a Follow-ups to review card, and the three things a person can do with it:
 //   Approve and send   THE ONLY SEND. The gates first, exactly those of the one-to-one send paths (decision 4, no
 //                      marketing cap): do not contact (contact flag or the org's list), then for a text a phone and SMS
-//                      consent (/api/sms/send), for an email an address, email consent and a mailbox the person may use
+//                      consent (/api/sms/send), for an email an address, email consent and a mailbox the person may use.
+//                      A reply to someone who wrote to us (text_no_reply by text, inbound_no_reply by email) skips the
+//                      consent check only (REPLY_CHANNEL, hub-ops inbox 003); do not contact and the rest still apply
 //                      under the mailbox rule, active and connected with send access (Send resources). A refused gate
 //                      says why and changes nothing; there is no fallback to the other channel (decision 3). Then the row
 //                      is claimed (pending -> sent, so two presses never send twice), the message goes out through the
@@ -17,6 +19,7 @@ import type { ModelClient } from '@/lib/agent/model'
 import { lessonFrom } from '@/lib/drafts/learn'
 import { shapeOf, TEXT_MAX } from '@/lib/drafts/rules'
 import { clearSituation, columnId, FOLLOWUP_SENT, FOLLOWUP_SKIPPED, TABLE } from './run'
+import { textSent } from './text-state'
 
 export const DRAFT_COLS = 'id, org_id, contact_id, source_id, channel, status, reason, subject, body, to_header, connection_id, gmail_thread_id, draft_shape'
 export interface Mailbox { id: string; email_address: string; status: string; scopes: string[] }
@@ -48,19 +51,27 @@ async function load(d: SendDeps, situationId: string) {
   return { sit: sit as any, row: row as any, box, hidden }
 }
 
-/** Why Approve and send is refused for this draft, or null when it may go. */
-export async function sendBlock(d: SendDeps, row: any, box: Mailbox | null): Promise<string | null> {
+/** The card kinds where the person wrote to us first, and the channel they wrote on. A reply on that same channel needs
+ *  no marketing consent (Shane, 2026-12-04, hub-ops inbox 003: "If they texted us, then of course we have permission to
+ *  text them back. If they emailed us, then of course we have permission to email them back."). Do not contact still
+ *  blocks, and a phone, an address and the mailbox rule still apply. Every other kind keeps every gate (decision 3). */
+export const REPLY_CHANNEL: Record<string, 'sms' | 'email'> = { text_no_reply: 'sms', inbound_no_reply: 'email' }
+export const isReplyToThem = (kind: string | null | undefined, channel: string) => !!kind && REPLY_CHANNEL[kind] === channel
+
+/** Why Approve and send is refused for this draft, or null when it may go. kind is the situation's kind. */
+export async function sendBlock(d: SendDeps, row: any, box: Mailbox | null, kind: string | null): Promise<string | null> {
+  const reply = isReplyToThem(kind, row.channel)
   const { data: c } = await d.db.from('contacts').select('id, email, phone, do_not_contact, sms_consent, email_consent').eq('id', row.contact_id).maybeSingle()
   if (!c) return 'The contact is no longer in the Hub.'
   const contact = c as any
   if (await d.isDnc(row.org_id, contact)) return 'This contact is on the do not contact list. Nothing can be sent.'
   if (row.channel === 'sms') {
     if (!contact.phone) return 'This contact has no phone number, so the text cannot be sent.'
-    if (!contact.sms_consent) return 'This contact has not given SMS consent, so the text cannot be sent.'
+    if (!reply && !contact.sms_consent) return 'This contact has not given SMS consent, so the text cannot be sent.'
     return null
   }
   if (!row.to_header && !contact.email) return 'This contact has no email address, so the email cannot be sent.'
-  if (!contact.email_consent) return 'This contact has not given email consent, so the email cannot be sent.'
+  if (!reply && !contact.email_consent) return 'This contact has not given email consent, so the email cannot be sent.'
   if (!row.connection_id) return 'No mailbox is connected for the card owner. Connect one in Settings, Mailboxes.'
   if (!box) return 'You cannot send from the mailbox this email goes out from.'
   if (box.status !== 'active') return `${box.email_address} needs reconnecting in Settings, Mailboxes.`
@@ -75,7 +86,7 @@ export async function viewFollowup(d: SendDeps, situationId: string): Promise<Re
   if (!l.row) return { status: 200, body: { draft: null } }
   const r = l.row
   if (l.hidden) return { status: 200, body: { draft: { id: r.id, channel: r.channel, status: r.status, hidden: true } } }
-  const block = r.status === 'pending' ? await sendBlock(d, r, l.box) : null
+  const block = r.status === 'pending' ? await sendBlock(d, r, l.box, l.sit.kind) : null
   return { status: 200, body: { draft: {
     id: r.id, channel: r.channel, status: r.status, subject: r.channel === 'email' ? r.subject ?? '' : null, text: r.body ?? '',
     to: r.channel === 'email' ? r.to_header ?? null : null, from: l.box?.email_address ?? null, needs_person: r.status === 'needs_person', block,
@@ -125,7 +136,7 @@ export async function actFollowup(d: SendDeps, situationId: string, action: Foll
   // ── Approve and send ──
   if (r.status !== 'pending') return { status: 409, body: { error: r.status === 'needs_person' ? 'There is no draft to send yet. Edit it first.' : `This follow-up is already ${r.status}.` } }
   if (!String(r.body ?? '').trim()) return { status: 409, body: { error: 'There is no text to send. Edit it first.' } }
-  const block = await sendBlock(d, r, l.box)
+  const block = await sendBlock(d, r, l.box, l.sit.kind)
   if (block) return { status: 403, body: { error: block } }
   // claim first: a second press finds it sent and sends nothing
   const { data: claimed, error: cErr } = await db.from('hub_drafts').update({ status: 'sent', sent_at: at, ...reviewed }).eq('id', r.id).eq('status', 'pending').select('id')
@@ -146,6 +157,8 @@ export async function actFollowup(d: SendDeps, situationId: string, action: Foll
     return { status: 502, body: { error: msg } }
   }
   await clear(FOLLOWUP_SENT)
+  // a text sent from a card left from before also answers their waiting text (its row clears, another open text draft closes)
+  if (r.channel === 'sms') await textSent(db, l.sit.org_id, l.sit.contact_id, now.getTime(), { messageId: null, text: '' })
   // an edited draft leaves one lesson sentence (texts in memory only); a failure here never fails the send
   if (r.draft_shape?.edited && d.model) {
     try {

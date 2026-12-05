@@ -20,7 +20,8 @@ import { priorityWhy } from '@/lib/mail/priority'
 import { OUTCOME_COLUMNS, noReplyCounts, outcomePill } from '@/lib/mail/outcome'
 import { getDraft } from './gmail-drafts'
 import { draftsMode, type Mailbox } from './support'
-import { REVIEW_STATUSES, STOP_TEXT, badgeOf, draftUrl, whyLine, type Badge, type StopClass } from './rules'
+import { needsReviewOf } from './review-state'
+import { STOP_TEXT, badgeOf, draftUrl, whyLine, type Badge, type StopClass } from './rules'
 
 export interface InboxViewer { db: SupabaseClient; userId: string; isSuperadmin: boolean; orgIds: string[]; orgRoles?: Record<string, string> }
 
@@ -34,15 +35,8 @@ export async function reviewQueue(v: InboxViewer, connectionIds?: string[]): Pro
   const boxes = (await listVisible(ctxOf(v))) ?? []
   const ids = boxes.map((b) => b.id).filter((id) => !connectionIds || connectionIds.includes(id))
   if (!ids.length) return { count: 0, messageIds: [] }
-  const { data, error } = await v.db.from('hub_drafts').select('source_id, connection_id, status')
-    .in('connection_id', ids).eq('source_table', 'hub_mail_messages').in('status', REVIEW_STATUSES).limit(500)
-  if (error) throw new Error(`hub_drafts read: ${error.code ?? 'unknown'}`)
-  const drafted = Array.from(new Set(((data ?? []) as any[]).filter((r) => ids.includes(r.connection_id)).map((r) => r.source_id as string)))
-  if (!drafted.length) return { count: 0, messageIds: [] }
-  // a message marked Handled leaves Needs review; its draft row is not touched here (that is build 2's)
-  const { data: open, error: oErr } = await v.db.from('hub_mail_messages').select('id').in('id', drafted).neq('status', 'done')
-  if (oErr) throw new Error(`hub_mail_messages read: ${oErr.code ?? 'unknown'}`)
-  const messageIds = ((open ?? []) as any[]).map((r) => r.id as string)
+  // the one Needs review rule (review-state.ts), shared with the #np-follow-ups post
+  const messageIds = Array.from((await needsReviewOf(v.db, { connectionIds: ids })).keys())
   return { count: messageIds.length, messageIds }
 }
 

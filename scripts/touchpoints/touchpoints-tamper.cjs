@@ -5,12 +5,13 @@
 // lifecycle activity reader) against an in-memory database that stores rows and applies filters but enforces NO
 // unique constraint, so the code's own once-only rules are what is tested. Now is Friday 2026-11-20, 10:00 AM ET.
 // Checks, from intent:
-//   S_BOOK     a booking link shared 3 days ago with no booking since raises booking_link_not_booked, with a card
-//   S_MAIL     an email received 2 days ago with no reply from that mailbox raises inbound_no_reply, with a card
-//   S_TEXT     a last inbound text 2 days old with no outbound since raises text_no_reply, with a card
+//   S_BOOK     a booking link shared 3 days ago with no booking since raises booking_link_not_booked
+//   S_MAIL     an email received 2 days ago with no reply from that mailbox raises inbound_no_reply
+//   S_NOCARD   no board card for any situation (hub-ops inbox 004), and a waiting text raises no text_no_reply situation
+//              (the text alert's text_waiting_1h row is the one text state)
 //   S_COURSE   an Enrolled client (stage not Completed) with no lesson or practice for 10 days raises coursework_quiet
 //   S_DISC     a discovery booking that ended 3 days ago with no touch since raises discovery_no_followup
-//              (each detection check: one situation row for that contact and kind, and its card in Follow-ups to review)
+//              (each detection check: one situation row for that contact and kind)
 //   S_ONCE     a key raised before (already cleared) is never raised again, and a second run raises nothing new
 //   S_CLEAR    an open inbound_no_reply clears when we reply: cleared_at and the reason set, its card in Done with
 //              "Cleared on its own: we replied"
@@ -25,12 +26,12 @@
 //              recently active contact (its own when it has one), with the other's id in detail.duplicate_of
 //   S_CLEARSTAFF an open situation whose contact turns out to be staff is cleared as staff_or_duplicate, with that note
 //   S_OTHERORG a platform admin of ANOTHER org (a client running their own University org) is not staff: still eligible
-//   S_REOPEN   a situation cleared as staff_or_duplicate reopens, the same row and a new card, once its contact is no
+//   S_REOPEN   a situation cleared as staff_or_duplicate reopens, the same row, once its contact is no
 //              longer excluded (the key is unique per org, so it is the same row, not a second one)
 //
 //   bookskip     the booking-link wait is 100 times longer                 {S_BOOK}
 //   mailskip     the email wait is 100 times longer                        {S_MAIL}
-//   textskip     the text wait is 100 times longer                         {S_TEXT}
+//   cardback     a raised situation makes a board card again               {S_NOCARD}
 //   courseskip   quiet time is measured from now                           {S_COURSE}
 //   discskip     the discovery wait is 100 times longer                    {S_DISC}
 //   twice        a key raised before may be raised again                   {S_ONCE}
@@ -68,12 +69,60 @@
 //                  (here the string "false") still posts
 //
 //   pauseignored      the pause setting is not read                      {S_TXT_PAUSED}
-// TAMPER=1 reddens the sum (24).
+//   S_TXT_MAIL_AFTER     hub-ops inbox 008: an email we sent the person one-to-one from a connected mailbox AFTER their
+//                        text answers it (to their alternate address, by the same-person rule): the row clears, not listed
+//   S_TXT_MAIL_BEFORE    an email we sent BEFORE their text does not answer it: still listed
+//   S_TXT_MAIL_BROADCAST an email to more than ONE_TO_ONE_MAX recipients (a broadcast) after their text does not: still listed
+//   mailnoreply       our mailbox emails are not read                    {S_TXT_MAIL_AFTER}
+//   mailanytime       any email we ever sent them counts                 {S_TXT_MAIL_BEFORE}
+//   mailbroadcast     a broadcast counts as a reply                      {S_TXT_MAIL_BROADCAST}
+//
+// The follow-ups in the same post, campaign coverage, modes and clocks (hub-ops inbox 004 and 005):
+//   S_FOLLOW_POST  ONE post carries the waiting texts and the newly waiting follow-ups: a drafted text follow-up links to
+//                  the person's conversation, an email one to its Inbox message (/mail?message=); a follow-up is listed
+//                  once (the next run lists the texts only)
+//   S_COVERED      a situation is covered only by an ACTIVE, unfinished enrollment in a funnel campaign named for its
+//                  kind (rules.COVERED_BY; case and spacing of the name aside): a finished, ended or other-kind one does not
+//   S_MODES        org_settings hub_followup_modes: every type runs as review; a reserved or unknown value is named in
+//                  the run detail (modes_ignored), and the post still goes
+//   S_CLOCKS       the text clock is one hour (the alert reads rules.THRESHOLDS.text_no_reply); emails wait 4 hours
+//
+//   itemsagain        a follow-up is listed on every run                 {S_FOLLOW_POST}
+//   nocover           Drop-off nudge covers nothing                      {S_COVERED}
+//   modessilent       an ignored mode is not reported                    {S_MODES}
+//   emailday          emails wait 24 hours                               {S_CLOCKS}
+//
+// The email flood fix (hub-ops inbox 009, after the first run posted 19 old emails):
+//   S_OFF_TYPE     a type set 'off' in hub_followup_modes is neither drafted nor posted: inbound_no_reply off lists no
+//                  email while a booking follow-up still posts; text off lists no text and writes no text row
+//   S_BACKLOG      only a situation inside its POST_WINDOW is posted: a booking follow-up waiting 10 days (window 7) is
+//                  not, nor one raised under the old board cards (task_id set); a fresh one is
+//   S_TRIAGE       an email is posted only while the Inbox holds it in Needs review: no review draft, or a message
+//                  marked done, is never posted
+//   S_THREAD_LINK  an email in Needs review links its own Inbox message (/mail?message=<the waiting message>), never
+//                  "no email thread"; "with the draft" only when the Inbox drafted it, else "Open it in the Inbox"
+//   S_HEADER_COUNT the header counts only people with a draft really there ("2 follow-ups waiting on us, 1 with a
+//                  draft ready"); with none, no draft count at all
+//   S_ONE_LINE     one person under two kinds is ONE line naming both, with the longest wait
+//
+//   offignored        'off' is read as review                            {S_OFF_TYPE}
+//   nowindow          the post window is not checked                     {S_BACKLOG}
+//   anyemail          an email marked done (Handled) still counts as Needs review  {S_TRIAGE}
+//   nolink            the email is linked only through a draft the run placed  {S_THREAD_LINK}
+//   allcounted        every line counts as drafted                       {S_HEADER_COUNT}
+//   perkind           one line per situation                             {S_ONE_LINE}
+// TAMPER=1 reddens the sum (37).
 const H = require('../agent/lib/harness.cjs')
 
 const D = 'lib/touchpoints/detect.ts', RUN = 'lib/touchpoints/run.ts', RU = 'lib/touchpoints/rules.ts', TA = 'lib/touchpoints/text-alerts.ts'
 const TAMPERS = {
-  txtpostempty: [[TA, '  if (!list.length) return null\n', '']],
+  offignored: [[RU, "    modes[t] = v === 'off' ? 'off' : 'review'", "    modes[t] = 'review'"]],
+  nowindow: [[RU, '  return !!w && waitedMs >= w[0] && waitedMs <= w[1]', '  return true']],
+  anyemail: [['lib/drafts/review-state.ts', ".in('id', drafted).neq('status', 'done')", ".in('id', drafted)"]],
+  nolink: [[RUN, "      const id = r.detail?.message_id ? String(r.detail.message_id) : null", "      const id = r.detail?.inbox_message_id ? String(r.detail.inbox_message_id) : null"]],
+  allcounted: [[TA, '  return { lines, drafted: groups.filter((g) => g.some((i) => i.drafted)).length }', '  return { lines, drafted: groups.length }']],
+  perkind: [[TA, '  for (const i of items) by.set(i.contactId, [...(by.get(i.contactId) ?? []), i])', '  for (const i of items) by.set(i.situationId, [i])']],
+  txtpostempty: [[TA, '  if (!list.length && !items.length) return null\n', "  if (!list.length && !items.length) return 'nothing waiting'\n"]],
   allnew: [[TA, "const label = w.isNew ? 'New' : 'Still waiting'", "const label = 'New'"]],
   callnoclear: [[TA, ".filter((t) => t.kind === 'text' || t.kind === 'call')", ".filter((t) => t.kind === 'text')"]],
   oldclock: [[TA, '    const first = after[0]\n', '    const first = sorted[0]\n']],
@@ -81,9 +130,17 @@ const TAMPERS = {
   textletin: [[TA, 'const mine = ((convs ?? []) as any[]).filter((c) => people.contacts.has(c.contact_id))', 'const mine = ((convs ?? []) as any[]).filter(() => true)']],
   timelineeveryrun: [[TA, '  for (const w of list.filter((x) => x.isNew)) {', '  for (const w of list) {']],
   pauseignored: [[TA, "  if (await readPause(db, orgId)) return { ...out, skipped: 'paused' }\n", '']],
+  mailnoreply: [[TA, '  for (const [p, at] of Array.from((await mailboxReplies(db, orgId, leads, person, from, now)).entries())) lastReply.set(p, Math.max(lastReply.get(p) ?? 0, at))\n', '']],
+  mailanytime: [[TA, '    out.set(p, Math.max(out.get(p) ?? 0, at))', '    out.set(p, now)']],
+  mailbroadcast: [[TA, '> ONE_TO_ONE_MAX) continue', '> 1000) continue']],
   bookskip: [[D, 'if (now - Date.parse(l.created_at) < THRESHOLDS.booking_link_not_booked) continue', 'if (now - Date.parse(l.created_at) < THRESHOLDS.booking_link_not_booked * 100) continue']],
   mailskip: [[D, 'now - Date.parse(waiting.received_at) < THRESHOLDS.inbound_no_reply)', 'now - Date.parse(waiting.received_at) < THRESHOLDS.inbound_no_reply * 100)']],
-  textskip: [[D, 'now - Date.parse(last.created_at) < THRESHOLDS.text_no_reply)', 'now - Date.parse(last.created_at) < THRESHOLDS.text_no_reply * 100)']],
+  cardback: [[RUN, '  // no board card (hub-ops inbox 004): the situation is posted in #np-follow-ups with its link instead\n  return true',
+    "  await db.from('kanban_tasks').insert({ org_id: orgId, title: s.kind, custom_fields: { contact_id: s.contactId } })\n  return true"]],
+  itemsagain: [[RUN, '.filter((r) => !covered.has(r.id) && !r.detail?.alerted_at && followupEligible(r, now, modes))', '.filter((r) => !covered.has(r.id) && followupEligible(r, now, modes))']],
+  nocover: [[RU, "  coursework_quiet: ['Drop-off nudge'],", '  coursework_quiet: [],']],
+  modessilent: [[RU, "    if (v !== undefined && v !== 'review' && v !== 'off') ignored.push(", '    if (false) ignored.push(']],
+  emailday: [[RU, '  inbound_no_reply: 4 * HOUR,', '  inbound_no_reply: 24 * HOUR,']],
   courseskip: [[D, 'const last = Math.max(Date.parse(pos.moved_at) || 0, ...times)', 'const last = Math.max(now, Date.parse(pos.moved_at) || 0, ...times)']],
   discskip: [[D, 'if (now - Date.parse(h.at) < THRESHOLDS.discovery_no_followup) continue', 'if (now - Date.parse(h.at) < THRESHOLDS.discovery_no_followup * 100) continue']],
   twice: [[RU, '    if (knownKeys.has(s.key)) continue\n', '']],
@@ -98,16 +155,19 @@ const TAMPERS = {
   readsubject: [[D, "export const INBOUND_COLUMNS = 'id, connection_id, gmail_thread_id, from_address, received_at'", "export const INBOUND_COLUMNS = 'id, connection_id, gmail_thread_id, from_address, received_at, subject'"]],
   dailyagain: [[RU, '  return claimedDays.includes(day) ? null : day', '  return day']],
 }
-const RED_OF = { bookskip: ['S_BOOK'], mailskip: ['S_MAIL'], textskip: ['S_TEXT'], courseskip: ['S_COURSE'], discskip: ['S_DISC'], twice: ['S_ONCE'],
+const RED_OF_009 = { offignored: ['S_OFF_TYPE'], nowindow: ['S_BACKLOG'], anyemail: ['S_TRIAGE'], nolink: ['S_THREAD_LINK'], allcounted: ['S_HEADER_COUNT'], perkind: ['S_ONE_LINE'] }
+const RED_OF = { ...RED_OF_009, bookskip: ['S_BOOK'], mailskip: ['S_MAIL'], cardback: ['S_NOCARD'], itemsagain: ['S_FOLLOW_POST'], nocover: ['S_COVERED'], modessilent: ['S_MODES'], emailday: ['S_CLOCKS'], courseskip: ['S_COURSE'], discskip: ['S_DISC'], twice: ['S_ONCE'],
   noclearmove: ['S_CLEAR'], letin: ['S_EXCLUDE'], readsubject: ['S_NOCONTENT'], dailyagain: ['S_DIGEST'],
   staff_second_email: ['S_STAFF2'], staff_mailbox_address: ['S_MAILBOX'], duplicate_pair: ['S_DUP'], clear_on_staff: ['S_CLEARSTAFF'],
   other_org_admin: ['S_OTHERORG'], reopen_after_clear: ['S_REOPEN'],
   txtpostempty: ['S_TXT_NONE'], allnew: ['S_TXT_ONE'], callnoclear: ['S_TXT_CLEAR'], oldclock: ['S_TXT_RESTART'], beforeeight: ['S_TXT_8AM'],
-  textletin: ['S_TXT_EXCLUDE'], timelineeveryrun: ['S_TXT_TIMELINE'], pauseignored: ['S_TXT_PAUSED'] }
+  textletin: ['S_TXT_EXCLUDE'], timelineeveryrun: ['S_TXT_TIMELINE'], pauseignored: ['S_TXT_PAUSED'],
+  mailnoreply: ['S_TXT_MAIL_AFTER'], mailanytime: ['S_TXT_MAIL_BEFORE'], mailbroadcast: ['S_TXT_MAIL_BROADCAST'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-touchpoints')
 const load = H.install(out)
 const run = load(RUN)
+const txa = load(TA)
 
 const ORG = 'org-1', OWNER = 'owner-1', STAFF_USER = 'staff-1'
 const NOW = Date.parse('2026-11-20T15:00:00Z') // 10:00 AM ET
@@ -217,13 +277,19 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
   // ── detection, one world ──
   const W = world()
   await run.runTouchpoints(deps(W))
-  for (const [id, c, kind] of [['S_BOOK', 'cbook', 'booking_link_not_booked'], ['S_MAIL', 'cmail', 'inbound_no_reply'], ['S_TEXT', 'ctext', 'text_no_reply'],
+  for (const [id, c, kind] of [['S_BOOK', 'cbook', 'booking_link_not_booked'], ['S_MAIL', 'cmail', 'inbound_no_reply'],
     ['S_COURSE', 'ccourse', 'coursework_quiet'], ['S_DISC', 'cdisc', 'discovery_no_followup']]) {
     const s = situ(W, c, kind)
-    const card = s[0] && W.kanban_tasks.find((t) => t.id === s[0].task_id)
-    const col = reviewCol(W)
-    check(id, s.length === 1 && card && col && card.column_id === col.id && card.title === `${c}: ${require(`${out}/lib/touchpoints/rules.js`).PLAIN[kind]}`
-      && col.sort_order === 1 && W.kanban_columns.find((x) => x.title === 'Action Steps').sort_order === 2, { rows: s.length, card: card?.title })
+    check(id, s.length === 1 && !s[0].cleared_at, { rows: s.length })
+  }
+  {
+    // the raise step itself (independent of the detectors), then the whole run's world
+    const T = world()
+    const f = { contactId: 'cbook', kind: 'booking_link_not_booked', key: 'cbook:booking_link_not_booked:z', triggerId: 'z', since: ago(72), detail: {} }
+    const n = await run.raiseCandidates(deps(T), [f], new Set())
+    check('S_NOCARD', n === 1 && T.kanban_tasks.length === 0 && !reviewCol(T) && T.hub_touchpoint_situations.every((x) => !x.task_id)
+      && W.kanban_tasks.length === 0 && !reviewCol(W) && situ(W, 'ctext', 'text_no_reply').length === 0,
+      { n, cards: T.kanban_tasks.length + W.kanban_tasks.length, text: situ(W, 'ctext', 'text_no_reply').length })
   }
 
   // ── S_ONCE: a cleared key is never raised again; a second run raises nothing new ──
@@ -329,8 +395,8 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     const n = await run.raiseCandidates(deps(T), [f], new Set(), new Map([['cother', 'Other Admin']]))
     const rowsFor = T.hub_touchpoint_situations.filter((x) => x.situation_key === f.key)
     const card = T.kanban_tasks.find((t) => t.id === rowsFor[0]?.task_id)
-    check('S_REOPEN', n === 1 && rowsFor.length === 1 && rowsFor[0].id === 'was' && rowsFor[0].cleared_at === null && rowsFor[0].cleared_reason === null
-      && card && card.id !== 'card-old' && card.column_id === reviewCol(T)?.id, { n, rows: rowsFor.map((r) => ({ id: r.id, cleared: r.cleared_at, task: r.task_id })) })
+    check('S_REOPEN', n === 1 && rowsFor.length === 1 && rowsFor[0].id === 'was' && rowsFor[0].cleared_at === null && rowsFor[0].cleared_reason === null,
+      { n, rows: rowsFor.map((r) => ({ id: r.id, cleared: r.cleared_at, task: r.task_id })), card: card?.id ?? null })
   }
 
   // ── the unanswered text alert ──
@@ -459,6 +525,153 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     await run.runTouchpoints(tdeps(T2, NOW, posts2))
     check('S_TXT_PAUSED', posts.length === 0 && textRows(T).length === 0 && T.contact_timeline.length === 0 && r.textAlert?.skipped === 'paused' && posts2.length === 1,
       { posts: posts.length, rows: textRows(T).length, alert: r.textAlert, on: posts2.length })
+  }
+  // hub-ops inbox 008: our one-to-one mailbox email answers a text
+  {
+    const T = textWorld(), posts = []
+    threeWaiting(T)   // ta texted 2 h ago, tb 3 h ago, tc 1.5 h ago
+    T.contacts.find((c) => c.id === 'ta').custom_fields = { alt_emails: ['ta.work@example.com'] }
+    T.hub_mail_connections.push({ id: 'box-cam', org_id: ORG, email_address: 'cameron@neuroprogeny.com', owner_user_id: OWNER, visibility: 'private' })
+    const sent = (msg, to, h) => ({ connection_id: 'box-cam', gmail_message_id: msg, gmail_thread_id: `th-${msg}`, to_address: to, sent_at: ago(h) })
+    // ta: answered by email 26 minutes after the text, to the alternate address; tb: our email came BEFORE the text;
+    // tc: a broadcast (five recipients) after the text
+    T.hub_mail_sent.push(sent('g1', 'ta.work@example.com', 2 - 26 / 60), sent('g2', 'tb@example.com', 4),
+      ...['tc@example.com', 'x1@example.com', 'x2@example.com', 'x3@example.com', 'x4@example.com'].map((to) => sent('g3', to, 1)))
+    await run.runTouchpoints(tdeps(T, NOW, posts))
+    const text = posts[0]?.text ?? ''
+    check('S_TXT_MAIL_AFTER', posts.length === 1 && !/ ta · /.test(text) && !textRows(T).some((r) => r.contact_id === 'ta'), { text })
+    // the rule itself, called directly too, so a tamper that stops the run reading mail cannot hide these two
+    const direct = await txa.mailboxReplies(deps(T).db, ORG, ['tb', 'tc'], (id) => id, ago(14 * 24), NOW)
+    const tbText = Date.parse(T.crm_messages.find((m) => m.id === 'mb').created_at)
+    check('S_TXT_MAIL_BEFORE', / tb · /.test(text) && textRows(T).some((r) => r.contact_id === 'tb') && direct.get('tb') < tbText, { text, tb: direct.get('tb') })
+    check('S_TXT_MAIL_BROADCAST', / tc · /.test(text) && textRows(T).some((r) => r.contact_id === 'tc') && !direct.has('tc'), { text, tc: direct.get('tc') })
+  }
+
+
+  // ── the follow-ups in the same post (hub-ops inbox 004) ──
+  {
+    const T = textWorld(), posts = []
+    threeWaiting(T)
+    const sit = (id, c, kind, key, h, detail = {}) => ({ id, org_id: ORG, contact_id: c, kind, situation_key: key, waiting_since: ago(h), opened_at: ago(1), cleared_at: null, cleared_reason: null, severity: 'low', detail, task_id: null })
+    T.hub_touchpoint_situations.push(sit('sit-b', 'cbook', 'booking_link_not_booked', 'cbook:booking_link_not_booked:link1', 72, { link_id: 'link1' }),
+      sit('sit-m', 'cmail', 'inbound_no_reply', 'cmail:inbound_no_reply:mm1', 48, { message_id: 'mm1', mailbox_id: 'box1', inbox_message_id: 'mm1' }))
+    T.hub_drafts = [{ id: 'dr-b', org_id: ORG, kind: 'followup', source_table: 'hub_touchpoint_situations', source_id: 'sit-b', contact_id: 'cbook', channel: 'sms', status: 'pending' },
+      // the Inbox drafted the waiting email itself, so it sits in Needs review
+      { id: 'dr-m', org_id: ORG, kind: 'support', source_table: 'hub_mail_messages', source_id: 'mm1', connection_id: 'box1', status: 'pending' }]
+    T.conversations.push({ id: 'cv-book', org_id: ORG, contact_id: 'cbook', line_e164: PRIMARY, last_message_at: ago(30) })
+    // the alert itself with the run's followupItems (the detectors are left out, so this tests the post, not detection)
+    const TAm = require(`${out}/lib/touchpoints/text-alerts.js`)
+    const d0 = tdeps(T, NOW, posts)
+    const people = await run.eligibleContacts(d0)
+    for (const now of [NOW, NOW + 30 * 60_000]) {
+      const d = tdeps(T, now, posts)
+      await TAm.textAlerts({ db: d.db, orgId: ORG, now, hubUrl: d.hubUrl, slackChannel: d.slackChannel, lines: d.lines,
+        items: () => run.followupItems(d.db, ORG, now, d.hubUrl, people.names, new Set()) }, people)
+    }
+    const [p1, p2] = [posts[0]?.text ?? '', posts[1]?.text ?? '']
+    check('S_FOLLOW_POST', posts.length === 2 && count(p1, /\|Open the thread>/g) === 3 && /2 follow-ups waiting on us, 2 with a draft ready/.test(p1)
+      && p1.includes('<https://hub.example/crm/conversations?id=cv-book|Open the conversation with the draft>') && p1.includes('<https://hub.example/mail?message=mm1|Open it in the Inbox with the draft>')
+      && /cbook · Booking link shared 3 days ago/.test(p1) && count(p2, /\|Open the thread>/g) === 3 && !/follow-up/.test(p2) && !/cbook|cmail/.test(p2), { p1, p2 })
+  }
+  {
+    const T = world()
+    const sit = (id, c, kind) => ({ id, org_id: ORG, contact_id: c, kind, situation_key: id, waiting_since: ago(80), opened_at: ago(1), cleared_at: null, detail: {} })
+    T.hub_touchpoint_situations.push(sit('s1', 'ccourse', 'coursework_quiet'), sit('s2', 'cdisc', 'discovery_no_followup'), sit('s3', 'cbook', 'booking_link_not_booked'), sit('s4', 'cmail', 'inbound_no_reply'))
+    T.funnel_campaigns = [{ id: 'fc1', org_id: ORG, name: 'Drop-off  NUDGE' }, { id: 'fc2', org_id: ORG, name: 'Post-discovery follow-up' }]
+    const en = (c, camp, status, ended = null) => ({ org_id: ORG, contact_id: c, campaign_id: camp, status, ended_at: ended })
+    T.campaign_enrollments = [en('ccourse', 'fc1', 'active'), en('cdisc', 'fc2', 'completed', ago(2)), en('cbook', 'fc2', 'active', ago(1)), en('cmail', 'fc1', 'active')]
+    const cov = await run.coveredSituations(memDb(T), ORG)
+    T.campaign_enrollments.push(en('cbook', 'fc2', 'active'))
+    const cov2 = await run.coveredSituations(memDb(T), ORG)
+    check('S_COVERED', Array.from(cov).join(',') === 's1' && Array.from(cov2).sort().join(',') === 's1,s3', { cov: Array.from(cov), cov2: Array.from(cov2) })
+  }
+  {
+    const RUL = require(`${out}/lib/touchpoints/rules.js`)
+    const m = RUL.followupModes({ text: 'auto', inbound_no_reply: 'review', coursework_quiet: 'buttons' })
+    const none = RUL.followupModes(null)
+    const T = textWorld(), posts = []
+    threeWaiting(T)
+    T.org_settings = [{ org_id: ORG, setting_key: 'hub_followup_modes', setting_value: { text: 'auto' } }]
+    const r = await run.runTouchpoints(tdeps(T, NOW, posts))
+    check('S_MODES', Object.values(m.modes).every((v) => v === 'review') && Object.keys(m.modes).length === 5 && m.ignored.length === 2
+      && /^text: 'auto'/.test(m.ignored[0]) && /coursework_quiet: 'buttons'/.test(m.ignored[1]) && none.ignored.length === 0
+      && (r.modes_ignored ?? []).length === 1 && posts.length === 1, { m, ri: r.modes_ignored, posts: posts.length })
+  }
+  {
+    const RUL = require(`${out}/lib/touchpoints/rules.js`), TAm = require(`${out}/lib/touchpoints/text-alerts.js`)
+    check('S_CLOCKS', TAm.TEXT_WAIT_MS === 3_600_000 && RUL.THRESHOLDS.text_no_reply === 3_600_000 && RUL.THRESHOLDS.inbound_no_reply === 4 * 3_600_000,
+      { text: TAm.TEXT_WAIT_MS, email: RUL.THRESHOLDS.inbound_no_reply })
+  }
+
+  // ── hub-ops inbox 009: the email flood fix ──
+  {
+    const RUL = require(`${out}/lib/touchpoints/rules.js`), TAm = require(`${out}/lib/touchpoints/text-alerts.js`)
+    const sit = (id, c, kind, h, detail = {}, task_id = null) => ({ id, org_id: ORG, contact_id: c, kind, situation_key: id, waiting_since: ago(h), opened_at: ago(1), cleared_at: null, cleared_reason: null, severity: 'low', detail, task_id })
+    const smsDraft = (sid, c, status = 'pending') => ({ id: `d-${sid}`, org_id: ORG, kind: 'followup', source_table: 'hub_touchpoint_situations', source_id: sid, contact_id: c, channel: 'sms', status })
+    const review = (mid, status = 'pending') => ({ id: `r-${mid}`, org_id: ORG, kind: 'support', source_table: 'hub_mail_messages', source_id: mid, connection_id: 'box1', status })
+    const mailMsg = (id, from, status = 'new') => ({ id, connection_id: 'box1', gmail_thread_id: `t-${id}`, from_address: from, received_at: ago(10), status })
+    const names = new Map([['ca', 'Ann'], ['cb', 'Bea'], ['cc', 'Cy'], ['cd', 'Di'], ['ce', 'Ed']])
+    const items = (T, modes) => run.followupItems(memDb(T), ORG, NOW, 'https://hub.example', names, new Set(), modes)
+    const base = () => ({ ...world(), conversations: ['ca', 'cb', 'cc', 'cd', 'ce'].map((c) => ({ id: `cv-${c}`, org_id: ORG, contact_id: c, last_message_at: ago(5) })) })
+
+    // S_OFF_TYPE: inbound off (an email in Needs review is not listed; a booking one still is); text off (no text row)
+    {
+      const T = base()
+      T.hub_touchpoint_situations = [sit('o-mail', 'ca', 'inbound_no_reply', 10, { message_id: 'om1', inbox_message_id: 'om1' }), sit('o-book', 'cb', 'booking_link_not_booked', 72)]
+      T.hub_mail_messages.push(mailMsg('om1', 'ca@example.com'))
+      T.hub_drafts = [review('om1'), smsDraft('o-book', 'cb')]
+      const got = await items(T, RUL.followupModes({ inbound_no_reply: 'off' }).modes)
+      const on = await items(T, RUL.followupModes(null).modes)
+      const T2 = textWorld(), posts = []
+      threeWaiting(T2)
+      T2.org_settings = [{ org_id: ORG, setting_key: 'hub_followup_modes', setting_value: { text: 'off' } }]
+      const r = await run.runTouchpoints(tdeps(T2, NOW, posts))
+      check('S_OFF_TYPE', got.map((i) => i.situationId).join(',') === 'o-book' && on.length === 2 && !posts.some((p) => /Open the thread/.test(p.text))
+        && textRows(T2).length === 0 && r.textAlert?.skipped === 'texts_off' && (r.modes_off ?? []).join(',') === 'text', { got: got.map((i) => i.situationId), on: on.length, posts, alert: r.textAlert })
+    }
+    // S_BACKLOG: booking follow-ups, each drafted: 10 days (outside 7), an old card (task_id), a fresh one
+    {
+      const T = base()
+      T.hub_touchpoint_situations = [sit('b-old', 'ca', 'booking_link_not_booked', 240), sit('b-card', 'cb', 'booking_link_not_booked', 72, {}, 'task-1'), sit('b-new', 'cc', 'booking_link_not_booked', 72)]
+      T.hub_drafts = ['b-old', 'b-card', 'b-new'].map((s, i) => smsDraft(s, ['ca', 'cb', 'cc'][i]))
+      const got = await items(T, RUL.followupModes(null).modes)
+      const pure = [RUL.followupEligible({ kind: 'coursework_quiet', waiting_since: ago(24 * 15) }, NOW, RUL.followupModes(null).modes),
+        RUL.followupEligible({ kind: 'inbound_no_reply', waiting_since: ago(24 * 4) }, NOW, RUL.followupModes(null).modes)]
+      check('S_BACKLOG', got.map((i) => i.situationId).join(',') === 'b-new' && pure.every((x) => x === false), { got: got.map((i) => i.situationId), pure })
+    }
+    // S_TRIAGE: emails in the window: no review draft; reviewed but the message is done (Handled): neither is posted
+    {
+      const T = base()
+      T.hub_touchpoint_situations = [sit('t-none', 'ca', 'inbound_no_reply', 10, { message_id: 'tm1', inbox_message_id: 'tm1' }), sit('t-done', 'cb', 'inbound_no_reply', 10, { message_id: 'tm2', inbox_message_id: 'tm2' })]
+      T.hub_mail_messages.push(mailMsg('tm1', 'ca@example.com'), mailMsg('tm2', 'cb@example.com', 'done'))
+      T.hub_drafts = [review('tm2')]
+      const got = await items(T, RUL.followupModes(null).modes)
+      check('S_TRIAGE', got.length === 0, { got })
+    }
+    // S_THREAD_LINK: emails the run never drafted (no inbox_message_id): linked to their own message
+    {
+      const T = base()
+      T.hub_touchpoint_situations = [sit('l-drafted', 'ca', 'inbound_no_reply', 10, { message_id: 'lm1' }), sit('l-person', 'cb', 'inbound_no_reply', 8, { message_id: 'lm2' })]
+      T.hub_mail_messages.push(mailMsg('lm1', 'ca@example.com'), mailMsg('lm2', 'cb@example.com'))
+      T.hub_drafts = [review('lm1', 'pending'), review('lm2', 'needs_person')]
+      const got = await items(T, RUL.followupModes(null).modes)
+      const of = (id) => got.find((i) => i.situationId === id)
+      check('S_THREAD_LINK', got.length === 2 && of('l-drafted')?.href === 'https://hub.example/mail?message=lm1' && of('l-drafted')?.label === 'Open it in the Inbox with the draft' && of('l-drafted')?.drafted === true
+        && of('l-person')?.href === 'https://hub.example/mail?message=lm2' && of('l-person')?.label === 'Open it in the Inbox' && of('l-person')?.drafted === false
+        && !got.some((i) => /no email thread/.test(i.label)), { got })
+    }
+    // S_HEADER_COUNT and S_ONE_LINE: the post itself (pure)
+    {
+      const it = (sid, c, who, why, h, drafted, href) => ({ situationId: sid, contactId: c, who, why, waited: `${h} hours`, since: ago(h), href, label: drafted ? 'with the draft' : 'Open it', drafted })
+      const two = TAm.alertText([], NOW, 'https://hub.example', [it('h1', 'ca', 'Ann', 'Emailed us', 5, true, 'https://x/1'), it('h2', 'cb', 'Bea', 'Emailed us', 6, false, 'https://x/2')])
+      const none = TAm.alertText([], NOW, 'https://hub.example', [it('h3', 'cc', 'Cy', 'Emailed us', 5, false, 'https://x/3')])
+      check('S_HEADER_COUNT', /^2 follow-ups waiting on us, 1 with a draft ready\n/.test(two) && /^1 follow-up waiting on us\n/.test(none), { two, none })
+      const one = TAm.alertText([], NOW, 'https://hub.example', [it('m1', 'cd', 'Di', 'Emailed one of our mailboxes 5 hours ago, no reply', 5, true, 'https://x/m'),
+        it('m2', 'cd', 'Di', 'Booking link shared 3 days ago, no call booked', 72, true, 'https://x/b')])
+      check('S_ONE_LINE', count(one, /\*New\*/g) === 1 && /^1 follow-up waiting on us, 1 with a draft ready/.test(one)
+        && /Di · Emailed one of our mailboxes 5 hours ago, no reply; Booking link shared 3 days ago, no call booked · waiting 72 hours/.test(one)
+        && one.includes('<https://x/m|with the draft> · <https://x/b|with the draft>'), { one })
+    }
   }
 
   H.report(rows, active, RED_OF)
