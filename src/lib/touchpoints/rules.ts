@@ -127,19 +127,21 @@ export function digestText(counts: Partial<Record<SituationKind, number>>): stri
 /** The follow-up types a mode is read for: the text alert ('text') and the situations that still raise. */
 export const FOLLOWUP_TYPES = ['text', 'inbound_no_reply', 'booking_link_not_booked', 'discovery_no_followup', 'coursework_quiet'] as const
 export type FollowupType = (typeof FOLLOWUP_TYPES)[number]
-/** 'review' (the Slack link flow) is the only mode honoured now; 'buttons' and 'auto' are reserved for later. */
-export type FollowupMode = 'review'
+/** 'review' (the Slack link flow, the default) and 'off' (hub-ops inbox 009: neither drafted nor posted) are honoured;
+ *  'buttons' and 'auto' are reserved for later. */
+export type FollowupMode = 'review' | 'off'
 export const RESERVED_MODES = ['buttons', 'auto']
-/** org_settings 'hub_followup_modes' (a JSON object of type to mode): every type is 'review'. Any other value, reserved
- *  or unknown, is noted in the run detail and treated as 'review'. */
+/** org_settings 'hub_followup_modes' (a JSON object of type to mode): 'off' turns a type off, every other type is
+ *  'review'. Any other value, reserved or unknown, is noted in the run detail and treated as 'review'. The master pause
+ *  stays org_settings 'hub_text_alerts' (text-alerts.ts). */
 export function followupModes(raw: unknown): { modes: Record<FollowupType, FollowupMode>; ignored: string[] } {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
   const modes = {} as Record<FollowupType, FollowupMode>
   const ignored: string[] = []
   for (const t of FOLLOWUP_TYPES) {
-    modes[t] = 'review'
     const v = obj[t]
-    if (v !== undefined && v !== 'review') ignored.push(`${t}: '${String(v).slice(0, 20)}' is not honoured yet, so review`)
+    modes[t] = v === 'off' ? 'off' : 'review'
+    if (v !== undefined && v !== 'review' && v !== 'off') ignored.push(`${t}: '${String(v).slice(0, 20)}' is not honoured yet, so review`)
   }
   return { modes, ignored }
 }
@@ -153,3 +155,30 @@ export const COVERED_BY: Partial<Record<SituationKind, string[]>> = {
   booking_link_not_booked: ['Post-discovery follow-up'],
 }
 export const campaignKey = (name: unknown) => String(name ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+
+/** hub-ops inbox 009: the follow-up type a situation kind belongs to (the text alert's rows are 'text'). */
+export function typeOf(kind: string): FollowupType | null {
+  if (kind === 'text_waiting_1h') return 'text'
+  return (FOLLOWUP_TYPES as readonly string[]).includes(kind) ? kind as FollowupType : null
+}
+
+/** hub-ops inbox 009, no backlog dump: a situation is posted only while its wait is inside this window, from the
+ *  threshold to a short limit. Older ones are never posted as New. */
+export const POST_WINDOW: Partial<Record<SituationKind, readonly [number, number]>> = {
+  inbound_no_reply: [4 * HOUR, 3 * DAY],
+  booking_link_not_booked: [48 * HOUR, 7 * DAY],
+  discovery_no_followup: [48 * HOUR, 7 * DAY],
+  coursework_quiet: [7 * DAY, 14 * DAY],
+}
+
+/** Pure: may this open situation be drafted and posted? Its type is not 'off', it was not raised under the old board
+ *  cards (task_id set), and its wait is inside POST_WINDOW. The text alert's own rows follow only the off switch. */
+export function followupEligible(row: { kind: string; task_id?: string | null; waiting_since: string }, now: number, modes: Record<FollowupType, FollowupMode>): boolean {
+  const t = typeOf(row.kind)
+  if (!t || modes[t] === 'off') return false
+  if (t === 'text') return true
+  if (row.task_id) return false
+  const w = POST_WINDOW[row.kind as SituationKind]
+  const waitedMs = now - Date.parse(row.waiting_since)
+  return !!w && waitedMs >= w[0] && waitedMs <= w[1]
+}
