@@ -119,8 +119,6 @@ export const HEADER_ALIASES: Record<Field, readonly string[]> = {
   cyy_consent_version: ['cyy_consent_version'],
   cyy_email_notice: ['cyy_email_notice'],
   cyy_sms_text: ['cyy_sms_text'],
-  cyy_has_question: ['cyy_has_question'],
-  cyy_question: ['cyy_question'],
 }
 export const REQUIRED_FIELDS: readonly Field[] = ['email']
 /** Expected on this list; the preview names any not in this export as information ("treated as empty"), never as an error. */
@@ -201,16 +199,6 @@ export interface ReadResult {
 }
 
 /** Pure: the CSV as rows. Line numbers are the file's (the header is line 1). */
-/**
- * Pure: cyy_question (page v6, coordinator-inbox 045 item 1): trimmed and cut to 1,000 characters, or null. It goes only
- * into contact_attribution.qualifiers.question; never a tag, never logged, never sent to Meta.
- */
-export const QUESTION_MAX = 1000
-export function questionOf(v: string | undefined | null): string | null {
-  const t = String(v ?? '').trim().slice(0, QUESTION_MAX).trim()
-  return t || null
-}
-
 export function readRows(text: string): ReadResult {
   const grid = parseCsv(text)
   const headers = mapHeaders(grid[0] ?? [])
@@ -245,7 +233,6 @@ export function readRows(text: string): ReadResult {
         cyy_referrer: str(r, 'cyy_referrer'), cyy_registered_at: str(r, 'cyy_registered_at'), cyy_signup_page: str(r, 'cyy_signup_page'),
         profile_id: str(r, 'profile_id'), email_state,
         cyy_consent_version: str(r, 'cyy_consent_version'), cyy_email_notice: str(r, 'cyy_email_notice'), cyy_sms_text: str(r, 'cyy_sms_text'),
-        cyy_has_question: parseBool(cell(r, 'cyy_has_question')), cyy_question: questionOf(cell(r, 'cyy_question')),
       },
     })
   }
@@ -467,8 +454,7 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
   }
   const attribution = f.hasAttribution ? null : {
     org_id: orgId, source: IMPORT_SOURCE, platform: null, ...utm, q1, q2,
-    qualifiers: { q1: r.cyy_q1 ?? null, q1_slug: r.cyy_q1_slug ?? null, q2: r.cyy_q2 ?? null, q2_slug: r.cyy_q2_slug ?? null,
-      ...(r.cyy_question ? { question: r.cyy_question } : {}) },
+    qualifiers: { q1: r.cyy_q1 ?? null, q1_slug: r.cyy_q1_slug ?? null, q2: r.cyy_q2 ?? null, q2_slug: r.cyy_q2_slug ?? null },
     first_touch_at: at, landed_via: r.cyy_signup_page ?? null,
   }
   const c = decideConsent(r, f.consent, cfg.versions)
