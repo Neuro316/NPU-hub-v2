@@ -1,8 +1,7 @@
 'use client'
 
 // Contact card › "Waiting on us" (Running List q35, Part 1): one small line per open touchpoint situation, at the top
-// of the card, with the why and a link to its board card in Follow-ups to review. An email follow-up drafted with no
-// Inbox thread to sit in shows its draft under its line, with Send, Edit and Not needed (hub-ops 017). Reads GET
+// of the card, with the why and a link to its board card in Follow-ups to review. Reads GET
 // /api/crm/contacts/[id]/waiting (the route applies the mailbox privacy rule) and, in the same go, the live No reply
 // needed resolution for everything (GET /api/resolve?scope=all). The block shows when either exists (waitingMode):
 // resolved, it reads "Resolved by <name>, <reason>, <time>" with Reopen in place of the waiting lines; after Reopen the
@@ -12,9 +11,8 @@ import Link from 'next/link'
 import { Hourglass } from 'lucide-react'
 import { ResolveButton } from '@/components/resolve/resolve-button'
 import { pickLive, waitingMode, type LiveResolution } from '@/lib/resolve/view'
-import { FollowupDraft } from '@/components/tasks/followup-draft'
 
-interface Waiting { id: string; kind: string; severity: string; why: string; card: string | null; draft?: boolean }
+interface Waiting { id: string; kind: string; severity: string; why: string; card: string | null }
 
 export function WaitingOnUs({ contactId }: { contactId: string | null | undefined }) {
   const [rows, setRows] = useState<Waiting[]>([])
@@ -57,16 +55,12 @@ export function WaitingOnUs({ contactId }: { contactId: string | null | undefine
         <ResolveButton contactId={contactId} scope="all" initial={live} onChange={changed} />
       </div>
       {mode === 'waiting' && rows.map(w => (
-        <div key={w.id}>
-          <p className="flex items-center gap-1.5 text-[11px] text-amber-800">
-            <Hourglass className="w-3 h-3 flex-shrink-0" />
-            <span className="font-semibold">Waiting on us:</span>
-            <span className="truncate" title={w.why}>{w.why}</span>
-            {w.card && <Link href={w.card} className="ml-auto flex-shrink-0 text-np-blue hover:underline">Open card</Link>}
-          </p>
-          {/* hub-ops 017: an email follow-up with no Inbox thread to sit in is reviewed and sent here */}
-          {w.draft && <div className="mt-1"><FollowupDraft situationId={w.id} onCleared={() => { if (contactId) loadRows(contactId).then(setRows) }} /></div>}
-        </div>
+        <p key={w.id} className="flex items-center gap-1.5 text-[11px] text-amber-800">
+          <Hourglass className="w-3 h-3 flex-shrink-0" />
+          <span className="font-semibold">Waiting on us:</span>
+          <span className="truncate" title={w.why}>{w.why}</span>
+          {w.card && <Link href={w.card} className="ml-auto flex-shrink-0 text-np-blue hover:underline">Open card</Link>}
+        </p>
       ))}
     </div>
   )
