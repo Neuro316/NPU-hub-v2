@@ -32,7 +32,7 @@ import {
 import {
   parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
   type SpendLike, type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
-  type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed, type WorkbookDownloads,
+  type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed, type WorkbookDownloads, type WorkbookContact,
 } from '@/lib/ads/roi'
 
 export const dynamic = 'force-dynamic'
@@ -191,10 +191,11 @@ async function loadWorkbook(db: SupabaseClient, since: string): Promise<Workbook
       .eq('org_id', NP_ORG).eq('event_type', WORKBOOK_TIMELINE_EVENT).eq('metadata->>source', WORKBOOK_SOURCE_ID)
       .gte('occurred_at', `${since}T00:00:00Z`).order('id').range(a, b))
     const ids = Array.from(new Set(reqs.rows.map((r) => r.contact_id).filter(Boolean)))
-    const contacts: ScoreContact[] = [], attribution: ScoreAttribution[] = []
+    const contacts: WorkbookContact[] = [], attribution: ScoreAttribution[] = []
     for (const ch of chunked(ids)) {
+      // archived_at and merged_into_id come back so workbookDownloads leaves those contacts out
       const [c, at] = await Promise.all([
-        readAll<ScoreContact>((x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
+        readAll<WorkbookContact>((x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags, archived_at, merged_into_id').in('id', ch).order('id').range(x, y)),
         readAll<ScoreAttribution>((x, y) => db.from('contact_attribution')
           .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content').in('contact_id', ch).order('contact_id').range(x, y)),
       ])

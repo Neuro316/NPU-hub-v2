@@ -102,7 +102,8 @@
 //   W_WORKBOOK   workbook downloads count persons with a np-cyy-workbook request: two cards of one person count once,
 //                a person who had a lead row before (an ad first touch) counts under that hook, a repeat request
 //                counts once, another source (holiday-checklist) is not counted; a first touch with a utm_content that
-//                is not a hook is "other", none is "organic" (4 people: W1 2, other 1, organic 1)
+//                is not a hook is "other", none is "organic"; an archived contact and a merged contact that
+//                requested are left out (4 people: W1 2, other 1, organic 1)
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -162,7 +163,7 @@
 //   nolead      the 3-day minimum and the 50-view boundary drop out    {N_NOLEAD}
 //   noleadwhere an old flagged campaign raises the banner             {N_NOLEADWHERE}
 //   h7row       H7 is dropped from HOOK_ROWS                           {H_H7ROW}
-//   workbook    grouping is skipped and "other" is folded into organic {W_WORKBOOK}
+//   workbook    grouping is skipped, "other" is folded into organic, and archived and merged contacts count  {W_WORKBOOK}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -241,6 +242,7 @@ const TAMPERS = {
   workbook: [
     [ROI, '  for (const person of groupPeople(cards.slice())) {\n', '  for (const person of cards.map((c) => [c])) {\n'],
     [ROI, "    byHook[hook !== 'organic' ? hook : named ? 'other' : 'organic']++\n", "    byHook[hook !== 'organic' ? hook : 'organic']++\n"],
+    [ROI, '    .filter((c) => c.archived_at == null && c.merged_into_id == null)\n', ''],
   ],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
@@ -1071,10 +1073,13 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     const req = (contact_id, source = SRC) => ({ contact_id, source })
     const at = (contact_id, first_touch_at, extra = {}) => ({ contact_id, first_touch_at, ad_name: null, adset_name: null, utm_content: null, ...extra })
     const wb = workbookDownloads(
-      [req('a1'), req('a2'), req('b1'), req('c1'), req('d1'), req('d1'), req('e1', 'holiday-checklist')],
+      [req('a1'), req('a2'), req('b1'), req('c1'), req('d1'), req('d1'), req('e1', 'holiday-checklist'), req('f1'), req('g1')],
       SRC,
       [{ id: 'a1', email: 'ann@example.com' }, { id: 'a2', email: 'ann@example.com' }, { id: 'b1', email: 'bo@example.com' },
-        { id: 'c1', email: 'cy@example.com' }, { id: 'd1', email: 'di@example.com' }, { id: 'e1', email: 'ed@example.com' }],
+        { id: 'c1', email: 'cy@example.com' }, { id: 'd1', email: 'di@example.com' }, { id: 'e1', email: 'ed@example.com' },
+        // a test download on a contact archived afterwards, and a card merged into another: neither counts
+        { id: 'f1', email: 'test@example.com', archived_at: '2026-12-05T19:30:00.000Z', merged_into_id: null },
+        { id: 'g1', email: 'gus@example.com', archived_at: null, merged_into_id: 'g2' }],
       [
         // ann: two cards; the earlier first touch (W1) wins over the later workbook one
         at('a1', '2026-11-20T12:00:00.000Z', { utm_content: 'W1' }), at('a2', '2026-12-05T12:00:00.000Z', { utm_content: 'newsletter' }),
@@ -1085,7 +1090,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
         // cy: no attribution row at all
       ])
     run('W_WORKBOOK', [
-      ['people', wb.total, 4],
+      ['people (archived and merged left out)', wb.total, 4],
       ['W1 (ann once, di once)', wb.byHook.W1, 2],
       ['other', wb.byHook.other, 1],
       ['organic', wb.byHook.organic, 1],

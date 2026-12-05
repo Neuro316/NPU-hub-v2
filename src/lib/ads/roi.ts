@@ -786,6 +786,8 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
 // metadata.source is np-cyy-workbook in the range. That row is written on EVERY request. The workbook lead row
 // (workbook:<email>) and the website_workbook first touch are written only for a contact that had none, so counting
 // either would lose everyone who registered or came from an ad first. A person who downloads twice counts once.
+// Only live contacts count: archived_at and merged_into_id both null, the person rule used elsewhere on the page (a
+// test download on a contact that was then archived is left out; so is a request recorded on a card later merged).
 // The hook is the person's first touch (earliest contact_attribution row on any of their cards, any source): an H0 to
 // H7 or W1 hook as rowOf reads it; "other" when the first touch carries an ad name or utm_content that is not a hook;
 // "organic" when it carries neither or the person has no attribution row.
@@ -794,14 +796,14 @@ export type WorkbookBucket = HookRow | 'organic' | 'other'
 export interface WorkbookRequest { contact_id: string; source: string | null }
 export interface WorkbookDownloads { total: number; byHook: Record<WorkbookBucket, number> }
 
-export function workbookDownloads(requests: readonly WorkbookRequest[], sourceId: string, contacts: readonly ScoreContact[],
+export type WorkbookContact = ScoreContact & { archived_at?: string | null; merged_into_id?: string | null }
+
+export function workbookDownloads(requests: readonly WorkbookRequest[], sourceId: string, contacts: readonly WorkbookContact[],
   attribution: readonly Pick<ScoreAttribution, 'contact_id' | 'first_touch_at' | 'ad_name' | 'adset_name' | 'utm_content'>[]): WorkbookDownloads {
   const byHook = Object.fromEntries([...HOOK_ROWS, 'organic', 'other'].map((h) => [h, 0])) as Record<WorkbookBucket, number>
   const asked = new Set(requests.filter((r) => String(r.source ?? '').trim() === sourceId).map((r) => r.contact_id))
   const cards = contacts.filter((c) => asked.has(c.id))
-  // a requester whose contact row was not read still counts, as a person of their own
-  const seen = new Set(cards.map((c) => c.id))
-  for (const id of Array.from(asked)) if (!seen.has(id)) cards.push({ id })
+    .filter((c) => c.archived_at == null && c.merged_into_id == null)
   const touches = new Map<string, (typeof attribution)[number][]>()
   for (const a of attribution) { const l = touches.get(a.contact_id) ?? []; l.push(a); touches.set(a.contact_id, l) }
   let total = 0
