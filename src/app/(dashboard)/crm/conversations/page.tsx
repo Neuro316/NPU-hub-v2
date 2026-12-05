@@ -72,6 +72,10 @@ function ConversationsPageInner() {
   // — sendSms checked only data.success, never res.ok — so the Send button just
   // did nothing and the operator could not tell "blocked" from "broken".
   const [sendError, setSendError] = useState('')
+  // hub-ops inbox 004: the drafted reply for this person (a text they sent us waited an hour), placed in the reply box
+  const [draftNote, setDraftNote] = useState('')
+  const newMessageRef = useRef('')
+  newMessageRef.current = newMessage
   // Same reason as sendError, for the thread rather than the composer: clearing
   // the unread badge is a WRITE, and it was previously assumed to succeed.
   const [threadError, setThreadError] = useState('')
@@ -269,6 +273,25 @@ function ConversationsPageInner() {
     }, 1200)   // let "Call ended" register before the panel disappears
   }, [])
 
+  // The drafted reply, if any, fills an EMPTY reply box once per thread opened; what is typed is never replaced.
+  const draftContact = selectedThread?.contact_id ?? null
+  useEffect(() => {
+    setDraftNote('')
+    if (!draftContact) return
+    let live = true
+    fetch(`/api/touchpoints/text-draft?contact_id=${encodeURIComponent(draftContact)}`, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => {
+        const text = j?.draft?.text
+        if (!live || typeof text !== 'string' || !text.trim()) return
+        if (newMessageRef.current.trim()) return
+        setNewMessage(text)
+        setDraftNote('Drafted reply. Send it as is, or edit it first.')
+      })
+      .catch(() => {})
+    return () => { live = false }
+  }, [draftContact])
+
   // Opening a thread clears its unread badge (staff UPDATE, 067 WITH CHECK).
   async function openThread(thread: ThreadItem) {
     setSelectedThread(thread)
@@ -326,6 +349,7 @@ function ConversationsPageInner() {
       }
 
       setNewMessage('')
+      setDraftNote('')
       inputRef.current?.focus()
       loadTimeline(selectedThread)
       // A pinned send moved the thread onto that line; keep the card in step.
@@ -581,6 +605,9 @@ function ConversationsPageInner() {
               <div className="p-3 border-t border-gray-100">
                 {sendError && (
                   <p role="alert" className="text-[10px] text-red-600 mb-1.5 px-1">{sendError}</p>
+                )}
+                {draftNote && !sendError && (
+                  <p className="text-[10px] text-np-blue mb-1.5 px-1">{draftNote}</p>
                 )}
                 <div className="flex items-end gap-2">
                   <textarea ref={inputRef} value={newMessage} onChange={e => setNewMessage(e.target.value)}

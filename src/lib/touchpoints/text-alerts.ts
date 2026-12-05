@@ -20,16 +20,22 @@
 //   pause     org_settings 'hub_text_alerts' = {"enabled": false} pauses the alert: nothing posted, nothing written,
 //             skipped 'paused'. Missing, or any other value, means on.
 //   timeline  on a thread's first alert, one contact_timeline entry text_waiting_alert (line, waited minutes; no text).
+// hub-ops inbox 004 (Shane 2026-12-04): this ONE post also carries the follow-ups. Right before it is composed, the run
+// drafts a reply for every newly listed thread (beforePost: a pending hub_drafts row, kind followup, channel sms), so the
+// thread's link opens the conversation with that draft in the reply box. The post also lists every newly waiting
+// touchpoint situation (items, from run.followupItems), once, each with its link; they are marked alerted after Slack
+// accepts the post. The clock is THRESHOLDS.text_no_reply (one hour), the only text rule (text_no_reply is retired).
 // The message text is read ONLY to build the 120 character preview in the Slack post. It is never stored or logged.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { loadTouches } from '@/lib/touch/first-touch'
 import { conversationHref } from '@/lib/comms/conversation-link'
 import { altEmails } from '@/lib/contacts/same-person'
-import { DIGEST_HOUR_ET, LOOKBACK_DAYS, nyDayHour, waited } from './rules'
+import { DIGEST_HOUR_ET, LOOKBACK_DAYS, THRESHOLDS, nyDayHour, waited } from './rules'
 import { liveResolutions } from '@/lib/resolve/check'
 
 export const TEXT_WAIT_KIND = 'text_waiting_1h'
-export const TEXT_WAIT_MS = 60 * 60_000
+/** THE text clock (one hour), in one place: rules.THRESHOLDS.text_no_reply */
+export const TEXT_WAIT_MS = THRESHOLDS.text_no_reply
 /** #np-follow-ups (private). */
 export const FOLLOW_UPS_CHANNEL = 'C0CM32JD6BS'
 export const PREVIEW_MAX = 120
@@ -52,7 +58,13 @@ export interface TextAlertDeps {
   lines: (orgId: string) => Promise<Line[]>
   /** compute the message only: no post, no writes */
   dry?: boolean
+  /** hub-ops inbox 004: runs after the waiting rows are written and before the post is composed (the run's drafting) */
+  beforePost?: () => Promise<void>
+  /** hub-ops inbox 004: the newly waiting follow-ups for the same post */
+  items?: () => Promise<PostItem[]>
 }
+/** One newly waiting follow-up in the post: who, the plain why line, how long, and its link. No message text. */
+export interface PostItem { situationId: string; who: string; why: string; waited: string; since: string; href: string; label: string }
 export interface TextPeople {
   contacts: Map<string, unknown>
   names: Map<string, string>
@@ -96,8 +108,12 @@ export function waitedFor(ms: number): string {
 }
 
 /** The one Slack message, newest first; null when nothing is waiting. */
-export function alertText(list: Array<Waiting & { isNew: boolean }>, now: number, hubUrl: string): string | null {
-  if (!list.length) return null
+export function alertText(list: Array<Waiting & { isNew: boolean }>, now: number, hubUrl: string, items: PostItem[] = []): string | null {
+  if (!list.length && !items.length) return null
+  const follow = items.slice().sort((a, b) => Date.parse(b.since) - Date.parse(a.since))
+    .map((i) => `*New* · ${i.who} · ${i.why} · waiting ${i.waited}\n<${i.href}|${i.label}>`)
+  const followPart = follow.length ? [`${follow.length} follow-up${follow.length === 1 ? '' : 's'} waiting on us, each drafted`, ...follow] : []
+  if (!list.length) return followPart.join('\n\n')
   const sorted = list.slice().sort((a, b) => Date.parse(b.since) - Date.parse(a.since))
   const n = sorted.length
   const lines = sorted.map((w) => {
@@ -105,7 +121,7 @@ export function alertText(list: Array<Waiting & { isNew: boolean }>, now: number
     const href = `${hubUrl}${conversationHref(w.conversationId)}`
     return `*${label}* · ${w.who} · ${w.line} · waiting ${waitedFor(now - Date.parse(w.since))}\n> ${w.preview || '(no text)'}\n<${href}|Open the thread> · <${href}&resolve=1|No reply needed>`
   })
-  return [`${n} text${n === 1 ? '' : 's'} waiting on a reply for an hour or more`, ...lines].join('\n\n')
+  return [`${n} text${n === 1 ? '' : 's'} waiting on a reply for an hour or more`, ...lines, ...followPart].join('\n\n')
 }
 
 /** Every thread waiting 60 minutes or more on a reply, one per person (on the primary contact). Reads only. */
@@ -252,7 +268,10 @@ export async function textAlerts(d: TextAlertDeps, people: TextPeople): Promise<
   }
   const list = waiting.map((w) => ({ ...w, isNew: !rowOf.get(w.key)?.detail?.alerted_at }))
   out.new = list.filter((w) => w.isNew).length
-  const text = alertText(list, now, d.hubUrl)
+  // 004: the replies are drafted now, so every link opens with its draft; then the follow-ups for the same post
+  if (!d.dry && d.beforePost) await d.beforePost()
+  const items = d.items ? await d.items() : []
+  const text = alertText(list, now, d.hubUrl, items)
   out.message = text
   if (!text || d.dry) return out
 
@@ -261,6 +280,12 @@ export async function textAlerts(d: TextAlertDeps, people: TextPeople): Promise<
   out.code = r.code
   if (!r.ok) { console.error(`[touchpoints] text alert post failed: ${r.code ?? 'unknown'}`); return out }
 
+  // 004: each follow-up is listed once
+  for (const it of items) {
+    const { data: row } = await db.from(TABLE).select('detail').eq('id', it.situationId).maybeSingle()
+    const { error: aErr } = await db.from(TABLE).update({ detail: { ...((row as any)?.detail ?? {}), alerted_at: iso(now) }, updated_at: iso(now) }).eq('id', it.situationId)
+    if (aErr) console.error(`[touchpoints] follow-up mark failed: ${aErr.code ?? 'unknown'}`)
+  }
   // first alert only: mark the row alerted and write the timeline entry (line and minutes, never the text)
   for (const w of list.filter((x) => x.isNew)) {
     const row = rowOf.get(w.key)
