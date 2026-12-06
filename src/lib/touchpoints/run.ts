@@ -38,6 +38,7 @@ import {
 import type { PostItem } from './text-alerts'
 import { needsReviewOf } from '@/lib/drafts/review-state'
 import { heldItems } from '@/lib/marketing/held'
+import { rehomeHeldEmails, type RehomeOut } from './held-email'
 
 export { REVIEW_COLUMN, TABLE, columnId }
 /** Cameron and Shane (Hub profiles): the daily suggestion goes to both. */
@@ -85,6 +86,8 @@ export interface RunOut {
   covered?: number
   /** hub-ops inbox 009: the follow-up types set 'off' (neither drafted nor posted) */
   modes_off?: string[]
+  /** hub-ops 017: held email follow-up drafts moved into the Inbox's Needs review (or found already there) */
+  rehomed?: RehomeOut
 }
 
 export type Excluded = 'staff' | 'duplicate'
@@ -329,6 +332,9 @@ export async function runTouchpoints(d: RunDeps): Promise<RunOut> {
   const covered = await coveredSituations(db, orgId)
   out.covered = covered.size
   await sweepClearedDrafts(db, orgId, now).catch(() => 0)
+  // hub-ops 017: a held email follow-up whose person now has an Inbox thread that can take it moves to Needs review
+  // (a type switched off is retired instead, never moved, shown or posted)
+  out.rehomed = await rehomeHeldEmails(db, orgId, now, modes).catch(() => undefined)
   // the drafting step, once now (new situations) and again inside the alert right before its post (new text threads);
   // only what may be posted is drafted (rules.followupEligible)
   const eligible = (r: { kind: string; task_id?: string | null; waiting_since: string }) => followupEligible(r, now, modes)
@@ -408,8 +414,8 @@ export async function followupItems(db: SupabaseClient, orgId: string, now: numb
       const cid = ((conv ?? []) as any[])[0]?.id
       if (cid) { items.push({ ...base, drafted, href: `${hubUrl}${conversationHref(cid)}`, label: drafted ? 'Open the conversation with the draft' : 'Open the conversation' }); continue }
     }
-    // an email to a person who never wrote to our mailboxes: the draft is held in the Hub; the contact is the link
-    items.push({ ...base, drafted, href: `${hubUrl}/crm/contacts?id=${encodeURIComponent(r.contact_id)}`, label: 'Open the contact (the draft is held in the Hub)' })
+    // an email with no Inbox thread that can take it: the draft is held in the Hub, sent from the contact's page (held-email.ts)
+    items.push({ ...base, drafted, href: `${hubUrl}/crm/contacts?id=${encodeURIComponent(r.contact_id)}`, label: 'Open the contact to send it' })
   }
   return [...items, ...(await campaign())]
 }

@@ -11,7 +11,9 @@
 //                       (drafts/review-state.ts) and links that Inbox message
 //   booking, discovery, coursework  the channel last used (channel.ts). A text: as a waiting text. An email: on the
 //                       Inbox message they last sent us (the mailbox they wrote to), as that message's Inbox draft, when
-//                       it has none; with no such message, held in the Hub as a followup row (the 013 report names this)
+//                       it has none and is open; with no such message, held in the Hub as a followup row, shown with Send
+//                       and Not needed on the contact's page (held-email.ts, hub-ops 017, which also moves a held one
+//                       into Needs review once its thread can take it)
 //   covered by a funnel campaign (rules.COVERED_BY, ctx.skip), a type set 'off', a wait outside rules.POST_WINDOW, or
 //   a situation raised under the old board cards (ctx.eligible, rules.followupEligible): nothing is drafted
 // NOTHING IS SENT HERE: no send function is reachable from this file.
@@ -29,6 +31,7 @@ import { TEXT_SENT } from '@/lib/touch/first-touch'
 import { linkUrl } from '@/lib/resources/links'
 import { SITUATIONS, whyLine, type SituationKind } from './rules'
 import { linkChannel, resolveChannel, LINK_SEND_WINDOW_MS, type Channel, type ChannelTouch } from './channel'
+import { lastInboxMessage, placeOf } from './held-email'
 
 export const MAX_DRAFTS_PER_RUN = 10
 export const DRAFT_BUDGET_MS = 50_000
@@ -141,9 +144,11 @@ export async function draftOne(ctx: Ctx, f: FollowupDeps, raw: any): Promise<'dr
   const { channel } = await channelFor(db, orgId, row)
   // an email goes on the Inbox message they last sent us, when that message has no draft yet (or is linked when it has
   // a pending one); with none, it is held in the Hub below
-  const inboxMsg = channel === 'email' ? await lastInboxMessage(db, orgId, row.contact_id) : null
-  if (inboxMsg?.draft === 'pending') { await linkInbox(db, row, inboxMsg.m.id, now); return 'exists' }
-  const onInbox = inboxMsg && !inboxMsg.draft ? inboxMsg.m : null
+  // hub-ops 017: the same placement rehomeHeldEmails uses (held-email.placeOf): a thread whose message is open and has no
+  // Inbox draft gets the draft there; one already in Needs review is linked; otherwise it is held for the contact's page
+  const place = channel === 'email' ? placeOf(await lastInboxMessage(db, orgId, row.contact_id)) : null
+  if (place?.to === 'covered') { await linkInbox(db, row, place.m.id, now); return 'exists' }
+  const onInbox = place?.to === 'inbox' ? place.m : null
   const box = onInbox ? { id: onInbox.connection_id, owner_user_id: onInbox.owner_user_id } : channel === 'email' ? await mailboxFor(db, ctx, row) : null
   const signer = await signerFor(db, orgId, box?.owner_user_id ?? ctx.owner)
   const why = whyLine(row.kind, now - t(row.waiting_since))
@@ -203,23 +208,6 @@ export async function draftOne(ctx: Ctx, f: FollowupDeps, raw: any): Promise<'dr
 /** The Inbox message the Slack link opens, kept on the situation (ids only). */
 async function linkInbox(db: SupabaseClient, row: any, messageId: string, now: number) {
   await db.from('hub_touchpoint_situations').update({ detail: { ...(row.detail ?? {}), inbox_message_id: messageId }, updated_at: iso(now) }).eq('id', row.id)
-}
-
-/** The latest message the person sent to one of the org's active mailboxes, and whether it has an Inbox draft. */
-async function lastInboxMessage(db: SupabaseClient, orgId: string, contactId: string): Promise<{ m: any; draft: 'pending' | 'other' | null } | null> {
-  const s = await subjectFor(db, contactId)
-  const emails = (s?.emails ?? []).map(lower).filter((e) => e.includes('@'))
-  if (!emails.length) return null
-  const { data: boxes } = await db.from('hub_mail_connections').select('id, owner_user_id').eq('org_id', orgId).eq('status', 'active')
-  const owners = new Map(((boxes ?? []) as any[]).map((b) => [b.id as string, b.owner_user_id ?? null]))
-  if (!owners.size) return null
-  const { data: msgs } = await db.from('hub_mail_messages').select('id, connection_id, gmail_thread_id, received_at').in('connection_id', Array.from(owners.keys()))
-    .in('from_address', emails).order('received_at', { ascending: false }).limit(1)
-  const m = ((msgs ?? []) as any[])[0]
-  if (!m) return null
-  const { data: d } = await db.from('hub_drafts').select('status').eq('source_table', 'hub_mail_messages').eq('source_id', m.id).limit(1)
-  const st = ((d ?? []) as any[])[0]?.status ?? null
-  return { m: { ...m, owner_user_id: owners.get(m.connection_id) ?? null }, draft: st === null ? null : st === 'pending' ? 'pending' : 'other' }
 }
 
 /** The kinds drafted here: the raising situations (text_no_reply is retired; inbound_no_reply is the Inbox's, 009) and
