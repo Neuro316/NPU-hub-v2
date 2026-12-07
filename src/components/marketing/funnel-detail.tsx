@@ -9,7 +9,6 @@ import { describeSource, sourceGapText } from '@/lib/marketing/ui-logic'
 import { SequenceEditor } from './sequence-editor'
 import { SourcePicker } from './source-picker'
 import { TestDriveResult } from './test-drive-result'
-import { HeldSteps } from './held-steps'
 import { Help, HowItWorks } from './help'
 import type { CampaignTask, FunnelCampaign, Overview } from './types'
 import { AiChip, approveDraft, needsReview } from './agent/ai-chip'
@@ -138,10 +137,6 @@ export function FunnelDetail({ orgId, data, campaign, reload, onGuided, tasks = 
             : c.live_enabled ? 'This campaign sends for real to people who have agreed to hear from you.'
             : 'Only the test contacts on the allowlist receive real messages. Everyone else gets a dry run.'}
         </p>
-        <p className="mt-1 text-xs text-gray-500">
-          {c.send_mode === 'auto' ? 'Automatic: a live step goes out without review.'
-            : 'Review: each live step waits here for a person to send it or mark it not needed. A text can also be sent from Conversations.'}
-        </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center"><button type="button" data-help-id="funnel.test-drive" onClick={testDrive} className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-xs font-medium hover:bg-gray-50"><Play className="h-3.5 w-3.5" aria-hidden />Test drive with my test contact</button><Help topic="Test drive" k="testDrive" /></span>
           {driveActive && data.can_go_live && <button type="button" onClick={stopTestDrive} className="inline-flex items-center gap-1 rounded-lg border border-gold/40 px-3 py-1.5 text-xs font-medium text-np-dark hover:bg-gold-light"><Square className="h-3.5 w-3.5" aria-hidden />Stop test drive</button>}
@@ -153,7 +148,6 @@ export function FunnelDetail({ orgId, data, campaign, reload, onGuided, tasks = 
         </div>
         {c.status !== 'active' && <p className="mt-1 text-[11px] text-gray-500">A test drive only runs on an active campaign. Set the status to Active and save first.</p>}
         {!data.can_go_live && <p className="mt-1 text-right text-[11px] text-gray-400">Only a platform superadmin can switch live sending on.</p>}
-        <HeldSteps campaignId={c.id} />
         <TestDriveResult campaignId={c.id} startedAt={drive?.at ?? null} enrollResult={drive?.result ?? null} onActive={setDriveActive} />
       </div>
       <CampaignTasks orgId={orgId} tasks={tasks} reload={reload} />

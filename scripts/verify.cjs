@@ -58,7 +58,6 @@ const HARNESSES = [
   { file: 'scripts/mail/priority-tamper.cjs', selectors: ['badvalue', 'nochange', 'crossconn', 'agentwrite', 'handledfx', 'panereject', 'threadall', '1'] },
   { file: 'scripts/mail/mail-token-tamper.cjs', selectors: ['vaultblip', 'transientbroken', 'grantignored', 'skiperror', 'wrongreason', 'emptytoken', 'recheck_once_per_day', '1'] },
   { file: 'scripts/marketing/test-drive-tamper.cjs', selectors: ['exitfortest', 'delayfortest', 'realskip', 'skipgate', 'norecord', 'hideended', '1'] },
-  { file: 'scripts/marketing/send-mode-tamper.cjs', selectors: ['nohold', 'autodefault', 'noadvance', 'nogate', 'noexit', 'nolesson', 'noclose', 'consentfree', 'keepended', 'relist', '1'] },
   { file: 'scripts/marketing/gate-cap-tamper.cjs', selectors: ['capall', 'livetoo', 'anyone', 'otherchange', 'badrollback', '1'] },
   { file: 'scripts/marketing/gate-exempt-tamper.cjs', selectors: ['noexempt', 'exemptall', 'otherorg', 'defaulttrue', 'broadcastexempt', 'otherchange', 'badrollback', '1'] },
   { file: 'scripts/crm/contact-fixes-tamper.cjs', selectors: ['olderwins', 'rawquery', 'oldcounts', 'countprivate', 'noswitch', 'ignoreid', '1'] },

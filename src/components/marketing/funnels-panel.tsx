@@ -33,8 +33,6 @@ export function FunnelsPanel() {
     catch (e: any) { setError(e.message) }
   }, [currentOrg])
   useEffect(() => { load() }, [load])
-  // ?campaign=<id> opens that campaign (the #np-follow-ups link to a held step, hub-ops 005 Part B)
-  useEffect(() => { const id = new URLSearchParams(window.location.search).get('campaign'); if (id) setSel(id) }, [])
   // a Build in the shell's panel: reload so the new draft is listed, then open it
   useEffect(() => {
     if (!shell.state.builtAt) return
