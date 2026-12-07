@@ -104,9 +104,6 @@ export function describeSource(key: string, forms: Array<{ source_key: string; n
 // ── send decisions in plain language ──
 const REASONS: Record<string, string> = {
   passed: 'Every check passed.',
-  held_for_review: 'This campaign is in review, so the step waits for a person to send it or mark it not needed.',
-  not_needed: 'A person marked this step as not needed, so nothing was sent.',
-  sent_by_person: 'A person sent this step from Conversations.',
   engine_off: 'The campaign engine is switched off for this organization, so nothing runs. A superadmin can turn it on in CRM Settings, Campaign Sending.',
   no_valid_email: 'This person has no usable email address on file.',
   no_valid_e164_phone: 'This person has no usable mobile number on file. Numbers need the full international form, like +18285550100.',
