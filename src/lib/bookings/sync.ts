@@ -16,6 +16,9 @@
 //                it is blank, never overwrite
 //   old rows     a row recorded as other_pipeline (before multi-pipeline placement) is placed
 //                once more in the route's pipeline
+//   attribution  a confirmed discovery booking (a lead route in 'hub_booking_type_routes') stores its ad source
+//                from nr_bookings.attribution on the contact (src/lib/ads/booking-attribution.ts, inbox 013 and
+//                014): first touch only when the contact has no row, the latest touch only from a newer booking
 // Platform tables are read only. Logs and run details carry ids, counts and codes, never
 // names, addresses or answers.
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -24,6 +27,9 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 import { answerFill, answerList, bookingComplete, completedStageFor, placementOf, routeStage, type Pipeline, type Placement } from './placement'
 import { parseConfig, parseTypeRoutes } from '@/lib/lifecycle/rules'
+import {
+  BOOKING_ATTRIBUTION_SOURCE, LATEST_SELECT, discoveryTypeIds, planBookingTouch, readBookingTouch, writeBookingTouch,
+} from '@/lib/ads/booking-attribution'
 
 /** Bookings changed within this window are looked at on each run. */
 const LOOKBACK_DAYS = 30
@@ -182,10 +188,32 @@ async function hubRoutes(db: SupabaseClient): Promise<Map<string, { kind: 'lead'
 export interface SyncCounts {
   routes: number; seen: number; created_contacts: number; matched_contacts: number
   synced: number; rescheduled: number; cancelled: number; completed: number; replaced: number; skipped: number; failed: number
+  /** attribution rows written (insert, latest or fill) */
+  attributed: number
+}
+
+/** Discovery appointment type ids by org: the lead routes of every org's 'hub_booking_type_routes', whatever its mode. */
+async function discoveryTypesByOrg(db: SupabaseClient): Promise<Map<string, Set<string>>> {
+  const { data, error } = await db.from('org_settings').select('org_id, setting_value').eq('setting_key', 'hub_booking_type_routes')
+  if (error) throw new Error(`discovery types ${error.code ?? 'unknown'}`)
+  return new Map(((data ?? []) as Array<{ org_id: string; setting_value: unknown }>).map(r => [r.org_id, discoveryTypeIds(r.setting_value)]))
+}
+
+/**
+ * nr_bookings.attribution and created_at for these bookings, read apart from the main read so a project whose
+ * nr_bookings has no attribution column yet still syncs (attribution is then skipped, with one line naming the code).
+ */
+async function bookingTouches(db: SupabaseClient, ids: string[]): Promise<Map<string, { attribution: unknown; created_at: string | null }>> {
+  const out = new Map<string, { attribution: unknown; created_at: string | null }>()
+  if (!ids.length) return out
+  const { data, error } = await db.from('nr_bookings').select('id, attribution, created_at').in('id', ids)
+  if (error) { console.warn(`[booking-sync] attribution unreadable, skipped this run: ${error.code ?? 'unknown'}`); return out }
+  for (const r of (data ?? []) as any[]) out.set(String(r.id), { attribution: r.attribution ?? null, created_at: r.created_at ?? null })
+  return out
 }
 
 export async function runBookingSync(db: SupabaseClient, deadline: number): Promise<SyncCounts> {
-  const counts: SyncCounts = { routes: 0, seen: 0, created_contacts: 0, matched_contacts: 0, synced: 0, rescheduled: 0, cancelled: 0, completed: 0, replaced: 0, skipped: 0, failed: 0 }
+  const counts: SyncCounts = { routes: 0, seen: 0, created_contacts: 0, matched_contacts: 0, synced: 0, rescheduled: 0, cancelled: 0, completed: 0, replaced: 0, skipped: 0, failed: 0, attributed: 0 }
 
   const { data: routes, error: rErr } = await db.from('nr_booking_pipeline_routes')
     .select('id, appointment_type_id, org_id, pipeline_id, pipeline_name, stage_name, move_earlier_stages_only, create_contact_if_missing')
@@ -217,6 +245,26 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
     .select('booking_id, contact_id, starts_at, status, placement').in('booking_id', bookings.map(b => b.id))
   if (sErr) throw new Error(`syncs ${sErr.code ?? 'unknown'}`)
   const syncById = new Map((syncs ?? []).map((s: any) => [s.booking_id, s]))
+
+  // ad attribution: only discovery types (by id), read once per run
+  const discoveryByOrg = await discoveryTypesByOrg(db)
+  const touches = await bookingTouches(db, (bookings as Booking[]).filter(b => discoveryByOrg.get(b.org_id)?.has(b.appointment_type_id.toLowerCase())).map(b => b.id))
+  /** Stores the booking's ad source on the contact. A failure is counted and logged by code; the sync goes on. */
+  const attribute = async (b: Booking, contactId: string) => {
+    const t = touches.get(b.id)
+    const types = discoveryByOrg.get(b.org_id)
+    if (!t || !types) return
+    const { data: existing, error } = await db.from('contact_attribution').select(LATEST_SELECT).eq('contact_id', contactId).maybeSingle()
+    if (error) { console.error(`[booking-sync] attribution read failed: ${error.code ?? 'unknown'}`); return }
+    const bookedAt = t.created_at ?? b.starts_at
+    const plan = planBookingTouch({
+      typeId: b.appointment_type_id, discoveryTypes: types, status: b.status, bookingId: b.id, bookedAt,
+      touch: readBookingTouch(t.attribution), existing: (existing as any) ?? null,
+    })
+    const r = await writeBookingTouch(db, plan, { contact_id: contactId, org_id: b.org_id, source: BOOKING_ATTRIBUTION_SOURCE, first_touch_at: bookedAt })
+    if (r.code) console.error(`[booking-sync] attribution write failed: ${r.code}`)
+    else if (r.wrote) counts.attributed++
+  }
 
   const pipelinesByOrg = new Map<string, Pipeline[]>()
   const pipelinesFor = async (orgId: string) => {
@@ -250,6 +298,9 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
         const moved = new Date(prior.starts_at).getTime() !== new Date(b.starts_at).getTime()
         const cancelledNow = b.status === 'cancelled' && prior.status !== 'cancelled'
         const contactId = prior.contact_id ? await liveContact(db, prior.contact_id) : null
+        // a booking synced before attribution shipped, or one the events route reported first: the planner writes
+        // only what is new, so a repeat run writes nothing
+        if (contactId && b.status !== 'cancelled') await attribute(b, contactId)
 
         // a row from before multi-pipeline placement: place it once in the route's pipeline
         if (prior.placement === 'other_pipeline' && contactId && b.status !== 'cancelled') {
@@ -325,6 +376,7 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
       }
 
       const filled = await fillBlanks(db, contact.id, type.intake_questions, b.intake_answers)
+      await attribute(b, contact.id)
 
       const target = routeStage(await pipelinesFor(b.org_id), route)
       let placement: Placement = 'none'

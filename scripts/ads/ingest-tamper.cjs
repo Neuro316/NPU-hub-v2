@@ -139,6 +139,32 @@
 //                 and the page URL, received time and ruling as evidence; a consent text in the request body is ignored;
 //                 a malformed value records nothing (notice_malformed) and still writes the contact and attribution;
 //                 a revocation, a suppression, do_not_contact or a grant already in force blocks it
+//   BA_FIRST      booking attribution (inbox 013, 014): a contact with an attribution row never gets a first-touch value
+//                 written (the planner plans no insert and no first-touch column; the sync, run end to end on an
+//                 in-memory database, inserts nothing for a contact with a row and keeps its first touch; the events
+//                 route plans no attribution row for a contact with one); a contact with none gets one row whose first
+//                 and latest touch are the same booking
+//   BA_LATEST     a newer confirmed discovery booking overwrites latest_* (the sync writes the newer booking's source,
+//                 content, booking id and booked time, and clears a click id the newer one lacks); the same booking seen
+//                 again only fills empty latest values; a second sync run writes no attribution
+//   BA_NOT_OLDER  an older booking never overwrites a newer latest touch (the planner plans nothing; the sync leaves the
+//                 stored latest touch as it was); the write is guarded in the statement (lt latest_booked_at)
+//   BA_TYPE       only the discovery types (the lead routes of hub_booking_type_routes, by id) write attribution: an
+//                 activity type, another University type, and a cancelled or released booking write nothing
+//   R_WNW_ROUTE   with the routes the 2026-11-16 setup wrote and the wnw entry the routing fix proposes (PROPOSED_WNW;
+//                 when the uncommitted fix file is in the tree, its SQL is modelled and must give exactly that entry), a
+//                 wnw-discovery-call booking is placed in the WNW pipeline at that stage and never in the Sales Pipeline
+//   R_NP_ROUTE    a discovery-call booking is placed in the Sales Pipeline at Discovery call Scheduled and never in the
+//                 WNW pipeline; the fix (when in the tree) changes no entry but the wnw one
+//   R_FORWARD     every placement the sync makes is forward only (p_only_forward true): a contact already further on in
+//                 the WNW pipeline stays where it is
+//   R_ONE_CONTACT the same email booking twice (another case, spaces) gives one contact, both bookings on it
+//   R_PARTICIPANT no path a non-staff person can reach (login, signup, pending, policies, /a/, /r/, the public API
+//                 routes, the lead capture, the SMS and email senders) names a hub_263 column; the events route answers
+//                 { ok, outcome } only
+//   R_CLICK_HIDDEN the staff route never selects a click id value (only has_click_id, latest_has_click_id); the card
+//                 component and the board never name click_ids; a sync run logs no click id, puts none in a tag, a
+//                 contact field or the timeline
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
@@ -186,7 +212,17 @@
 //   meta-field-map             an unknown question is read as q1                              {M_FIELD_MAP}
 //   workbook-source            attribution is written even when the contact has one           {W_SOURCE}
 //   workbook-consent           notice absent: the grant is recorded with a stock text         {W_CONSENT}
-// TAMPER=1 reddens the sum (43).
+//   first-touch-overwritten    a latest-touch update also writes the first-touch columns      {BA_FIRST}
+//   latest-touch-not-updated   the latest-touch update is never written                       {BA_LATEST}
+//   latest-not-older           an older booking passes the booked-time comparison             {BA_NOT_OLDER}
+//   other-type-ignored         every appointment type counts as a discovery call              {BA_TYPE}
+//   wnw-in-np-pipeline         the sync sends a wnw route to the Sales Pipeline               {R_WNW_ROUTE}
+//   np-in-wnw-pipeline         the route lookup sends the Sales booked stage to WNW's         {R_NP_ROUTE}
+//   backwards-move             the Hub routes place with only_forward false                   {R_FORWARD}
+//   duplicate-contact          the sync matches the email exactly (case and spaces count)     {R_ONE_CONTACT}
+//   participant-reads-attribution  the events route answers with latest_content              {R_PARTICIPANT}
+//   click-id-never-shown       the card route selects latest_click_ids                        {R_CLICK_HIDDEN}
+// TAMPER=1 reddens the sum (53).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -194,7 +230,14 @@ const H = require('../agent/lib/harness.cjs')
 const CT = 'lib/ads/contract.ts', KI = 'lib/ads/klaviyo-import.ts', LS = 'lib/pipelines/live-show.ts', ZI = 'lib/ads/zoom-import.ts'
 const BE = 'lib/ads/booking-events.ts', CTK = 'lib/ads/call-tasks.ts', MG = 'lib/ads/meta.ts', ML = 'lib/ads/meta-leads.ts'
 const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
-const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
+const BA = 'lib/ads/booking-attribution.ts', BS = 'lib/bookings/sync.ts'
+const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
+  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts']
+// text files read (not compiled), from the repo root; tampers name them the same way
+const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
+const EV_ROUTE = 'src/app/api/intake/events/route.ts', AD_CARD = 'src/components/crm/ad-source.tsx', BOARD = 'src/app/(dashboard)/crm/pipelines/page.tsx'
+// the routing fix stays uncommitted until it is applied (inbox 014 section 2 item 4): read when present, else noted
+const TEXTS = [DFIX, ATTR_ROUTE, EV_ROUTE, AD_CARD, BOARD, 'supabase/data-fixes/2026-11-16_lifecycle_setup.sql']
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
   'first-touch': [[KI, 'const first = f.hasAttribution ? [] : firstTouchTags(', 'const first = firstTouchTags(']],
@@ -242,6 +285,17 @@ const TAMPERS = {
   'meta-consent-shown': [[ML, 'text: form.notice.text, ref: form.notice.id', "text: 'I agree to receive emails.', ref: form.notice.id"]],
   'meta-field-map': [[ML, '    if (!field) { qualifiers[k] = v; unknown.push(k); continue }', '    if (!field) { if (!got.q1) got.q1 = v; else qualifiers[k] = v; unknown.push(k); continue }']],
   'workbook-source': [[WB, '  const attribution = f.hasAttribution ? null : {', '  const attribution = {']],
+  'first-touch-overwritten': [[BA, "  return { write: true, kind: 'latest', latest, olderThan:", "  return { write: true, kind: 'latest', latest: { ...firstTouchColumns(i.touch), ...latest } as any, olderThan:"]],
+  'latest-touch-not-updated': [[BA, "    let q = db.from('contact_attribution').update({ ...plan.latest })", "    if (1) return { wrote: null, code: null }\n    let q = db.from('contact_attribution').update({ ...plan.latest })"]],
+  'latest-not-older': [[BA, '  if (Number.isFinite(was) && at <= was) return', '  if (Number.isFinite(was) && at < 0) return']],
+  'other-type-ignored': [[BA, "  if (i.typeId !== null && !i.discoveryTypes.has(i.typeId.toLowerCase())) return { write: false, reason: 'other_type' }\n", '']],
+  'wnw-in-np-pipeline': [[BS, 'org_id: life.org_id, pipeline_id: r.pipeline!,', "org_id: life.org_id, pipeline_id: r.brand === 'wnw' ? 'default' : r.pipeline!,"]],
+  'np-in-wnw-pipeline': [['lib/bookings/placement.ts', '  const pipeline = pipelines.find(p => p.id === route.pipeline_id)',
+    "  if (route.stage_name === 'Discovery call Scheduled') route = { pipeline_id: 'pipeline-1790143608575', stage_name: 'Scheduled discovery call' }\n  const pipeline = pipelines.find(p => p.id === route.pipeline_id)"]],
+  'backwards-move': [[BS, 'stage_name: r.stage!, move_earlier_stages_only: true,', 'stage_name: r.stage!, move_earlier_stages_only: false,']],
+  'duplicate-contact': [[BS, ".eq('org_id', orgId).ilike('email', escapeLike(email.trim())).is('merged_into_id', null)", ".eq('org_id', orgId).eq('email', email).is('merged_into_id', null)"]],
+  'participant-reads-attribution': [[EV_ROUTE, "return NextResponse.json({ ok: true, outcome: r.outcome })", "return NextResponse.json({ ok: true, outcome: r.outcome, latest_content: null })"]],
+  'click-id-never-shown': [[ATTR_ROUTE, "latest_landing_page, latest_has_click_id, latest_booked_at'", "latest_landing_page, latest_has_click_id, latest_click_ids, latest_booked_at'"]],
   'workbook-consent': [[WB, "  if (!n.text) return { grant: null, skipped: 'notice_not_set', problem: null }",
     "  if (!n.text) return { grant: { channel: 'email', kind: EMAIL_CONSENT_KIND, text: 'I agree to receive emails.' }, skipped: null, problem: null }"]],
 }
@@ -260,6 +314,9 @@ const RED_OF = {
   'meta-verify': ['M_VERIFY'], 'meta-signature': ['M_SIGNATURE'], 'meta-page-filter': ['M_PAGE_FILTER'], 'meta-idempotent': ['M_IDEMPOTENT'],
   'meta-form-campaign': ['M_FORM_CAMPAIGN'], 'meta-consent-shown': ['M_CONSENT_SHOWN'], 'meta-field-map': ['M_FIELD_MAP'],
   'workbook-source': ['W_SOURCE'], 'workbook-consent': ['W_CONSENT'],
+  'first-touch-overwritten': ['BA_FIRST'], 'latest-touch-not-updated': ['BA_LATEST'], 'latest-not-older': ['BA_NOT_OLDER'], 'other-type-ignored': ['BA_TYPE'],
+  'wnw-in-np-pipeline': ['R_WNW_ROUTE'], 'np-in-wnw-pipeline': ['R_NP_ROUTE'], 'backwards-move': ['R_FORWARD'], 'duplicate-contact': ['R_ONE_CONTACT'],
+  'participant-reads-attribution': ['R_PARTICIPANT'], 'click-id-never-shown': ['R_CLICK_HIDDEN'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -278,8 +335,20 @@ for (const rel of FILES) {
   fs.mkdirSync(path.dirname(dest), { recursive: true })
   fs.writeFileSync(dest, js)
 }
-const load = H.install(out)
+const TEXT = {}
+for (const rel of TEXTS) {
+  if (rel === DFIX && !fs.existsSync(path.join(H.ROOT, rel))) { console.log(`note: ${DFIX} not in the tree (uncommitted until applied); its SQL model is skipped`); continue }
+  let src = fs.readFileSync(path.join(H.ROOT, rel), 'utf8').replace(/\r\n/g, '\n')
+  for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
+    if (file !== rel) continue
+    if (!src.includes(from)) { console.error(`dead anchor: ${t} in ${file}`); process.exit(2) }
+    src = src.split(from).join(to)
+  }
+  TEXT[rel] = src
+}
+const load = H.install(out, { '@/lib/crm-server': { findContactByPhoneNormalized: async () => null } })
 const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK), MGc = load(MG), M = load(ML)
+const BAm = load(BA), BSm = load(BS)
 const W = load(WB), LC = load(LCF)
 
 
@@ -880,7 +949,9 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   // ── B_MAP ──
   {
     const ev = (p) => p.inserts.map((r) => `${r.event}${r.metadata.inferred ? '*' : ''}`).join(',')
-    const booked = plan({}, {}), again = plan({}, { booked: BOOKED, card: 'Discovery Booked' })
+    const booked = plan({}, {}), again = plan({}, { booked: BOOKED, card: 'Discovery Booked',
+      // the row as the first booked event left it: its latest touch is this booking (inbox 014)
+      attribution: { booking_answers: null, latest_booking_id: 'BK1', latest_booked_at: NOW, latest_source: null } })
     const resched = plan({ kind: 'rescheduled', scheduled_for: '2026-12-19T15:00:00.000Z' }, { booked: BOOKED, card: 'Discovery Booked' })
     const reschedAgain = plan({ kind: 'rescheduled', scheduled_for: '2026-12-19T15:00:00.000Z' },
       { booked: { id: 'R-B', metadata: { ...BOOKED.metadata, rescheduled_to: '2026-12-19T15:00:00.000Z', reschedules: 1 } }, card: 'Discovery Booked' })
@@ -1406,6 +1477,285 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const pure = W.decideWorkbookConsent({ contact: null, hasAttribution: false, anyLead: false, emailMarketing: null, emailService: null, suppressedEmail: false, doNotContact: false }, undefined)
     check('W_CONSENT', setOk && absentOk && badOk && blockedOk && pure.grant === null && pure.skipped === 'notice_not_set',
       { setOk, absentOk, badOk, blockedOk, pure, args: a, notes: blocked.map((x) => x.r.note) })
+  }
+
+  // ════ Booking attribution and WNW routing (inbox 013, 014) ════════════════════════════════════════════════════════
+  {
+    const NPT = 'e93799e2-4340-494c-881a-94b8792d0ee5', WNWT = 'eeeb4aac-4991-4785-a505-0c40a930c366', OTHERT = 'aaaaaaaa-0000-4000-8000-000000000009'
+    const WNW_ID = 'befd90ed-f791-4c7d-a065-e2765a065029', WNW_KEY = 'pipeline-1790143608575'
+    const SECRET1 = 'GCLID-SECRET-111', SECRET2 = 'GBRAID-SECRET-222'
+
+    // the routes as the 2026-11-16 setup wrote them, then the fix modelled from its own SQL text
+    const setup = TEXT['supabase/data-fixes/2026-11-16_lifecycle_setup.sql']
+    const OLD_ROUTES = JSON.parse(setup.slice(setup.indexOf('$routes$') + 8, setup.indexOf('}$routes$') + 1).replace(/,\s*}$/, '}'))
+    const PROPOSED_WNW = { kind: 'lead', brand: 'wnw', pipeline: WNW_KEY, stage: 'Scheduled discovery call' }
+    const fixText = TEXT[DFIX] || ''
+    const pick = (re) => (fixText.match(re) || [])[1]
+    const fixStage = pick(/c_wnw_stage\s+constant text\s+:= '([^']+)'/), fixType = pick(/c_type\s+constant text\s+:= '([^']+)'/)
+    const fixKey = pick(/c_wnw_key\s+constant text\s+:= '([^']+)'/), fixPrev = JSON.parse(pick(/c_previous\s+constant jsonb := '([^']+)'/) || 'null')
+    function applyFix(old) {
+      if (!eq(old[fixType], fixPrev)) return { value: old, aborted: 'previous' }
+      const lines = fixText.split('\n').filter((l) => /^\s*v_new := jsonb_set\(/.test(l))
+      let v = { ...old }
+      const val = (x) => (x === 'c_wnw_key' ? fixKey : x === 'c_wnw_stage' ? fixStage : x === 'c_type' ? fixType : x.replace(/^'|'$/g, ''))
+      for (const l of lines) {
+        const m = l.match(/array\[([^\]]+)\], jsonb_build_object\('kind', '([^']+)', 'brand', '([^']+)', 'pipeline', ([^,]+), 'stage', ([^)]+)\)/)
+        if (!m) return { value: old, aborted: 'unparsed' }
+        v[val(m[1])] = { kind: m[2], brand: m[3], pipeline: val(m[4].trim()), stage: val(m[5].trim()) }
+      }
+      const guard = fixText.includes("if (v_new - c_type) is distinct from (v_old - c_type) then raise exception")
+      const others = Object.keys({ ...old, ...v }).filter((k) => k !== fixType && !eq(old[k], v[k]))
+      if (guard && others.length) return { value: old, aborted: 'guard' }
+      return { value: v, aborted: null }
+    }
+    const MODEL = fixText ? applyFix(OLD_ROUTES) : null
+    const FIXED = { value: { ...OLD_ROUTES, [WNWT]: PROPOSED_WNW }, aborted: null }
+    // when the fix is in the tree its SQL must give exactly the proposed routes
+    const fixOk = !MODEL || (!MODEL.aborted && eq(MODEL.value, FIXED.value))
+
+    // an in-memory database for the real booking sync
+    function memDb(seed) {
+      const T0 = JSON.parse(JSON.stringify(seed)), calls = [], logs = []
+      const PK = { contact_attribution: 'contact_id', hub_booking_syncs: 'booking_id' }
+      const unesc = (x) => String(x).replace(/\\([\\%_])/g, '$1')
+      const keep = (r, ops) => ops.every(([m, a]) => {
+        if (m === 'eq') return r[a[0]] === a[1]
+        if (m === 'neq') return r[a[0]] !== a[1]
+        if (m === 'is') return (r[a[0]] ?? null) === a[1]
+        if (m === 'in') return a[1].includes(r[a[0]])
+        if (m === 'ilike') return String(r[a[0]] ?? '').toLowerCase() === unesc(a[1]).toLowerCase()
+        if (m === 'gte') return String(r[a[0]] ?? '') >= String(a[1])
+        if (m === 'lt') return r[a[0]] != null && Date.parse(r[a[0]]) < Date.parse(a[1])
+        return true
+      })
+      const db = {
+        T: T0, calls, logs,
+        rpc(name, args) {
+          calls.push({ rpc: name, args })
+          if (name !== 'hub_pipeline_place') return Promise.resolve({ data: null, error: null })
+          const st = (T0.pipeline_stages || []).find((x) => x.id === args.p_stage)
+          const pos = (T0.contact_pipeline_positions = T0.contact_pipeline_positions || [])
+          const cur = pos.find((x) => x.contact_id === args.p_contact && x.pipeline_id === st.pipeline_id)
+          const curSt = cur && T0.pipeline_stages.find((x) => x.id === cur.stage_id)
+          if (cur && cur.stage_id === st.id) return Promise.resolve({ data: { placed: false, reason: 'already_there' }, error: null })
+          if (cur && args.p_only_forward && curSt.position >= st.position) return Promise.resolve({ data: { placed: false, reason: 'already_further' }, error: null })
+          if (cur) cur.stage_id = st.id; else pos.push({ contact_id: args.p_contact, pipeline_id: st.pipeline_id, stage_id: st.id })
+          return Promise.resolve({ data: { placed: true, moved: !!cur }, error: null })
+        },
+        from(table) {
+          const ops = [], b = {}
+          for (const m of ['select', 'eq', 'neq', 'is', 'not', 'in', 'gte', 'gt', 'lte', 'lt', 'like', 'ilike', 'or', 'order', 'insert', 'update', 'upsert', 'delete', 'limit', 'range']) b[m] = (...a) => { ops.push([m, a]); return b }
+          const run = (mode) => {
+            calls.push({ table, ops, mode })
+            const rows = (T0[table] = T0[table] || [])
+            const w = ops.find((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))
+            const one = (list) => (mode === 'single' || mode === 'maybeSingle' ? { data: list[0] ?? null, error: null } : { data: list, error: null })
+            if (w && (w[0] === 'insert' || w[0] === 'upsert')) {
+              const list = (Array.isArray(w[1][0]) ? w[1][0] : [w[1][0]]).map((r) => ({ ...r }))
+              for (const r of list) {
+                const pk = PK[table]
+                if (pk && w[0] === 'insert' && rows.some((x) => x[pk] === r[pk])) return { data: null, error: { code: '23505' } }
+                if (!r.id && !pk) r.id = `${table}-${rows.length + 1}`
+                rows.push(r)
+              }
+              return one(list)
+            }
+            const hit = rows.filter((r) => keep(r, ops))
+            if (w && w[0] === 'update') { for (const r of hit) Object.assign(r, w[1][0]); return one(hit) }
+            if (w) return { error: null }
+            const lim = ops.find((o) => o[0] === 'limit')
+            return one(lim ? hit.slice(0, lim[1][0]) : hit)
+          }
+          b.maybeSingle = () => ({ then: (res, rej) => Promise.resolve(run('maybeSingle')).then(res, rej) })
+          b.single = () => ({ then: (res, rej) => Promise.resolve(run('single')).then(res, rej) })
+          b.then = (res, rej) => Promise.resolve(run('many')).then(res, rej)
+          return b
+        },
+      }
+      return db
+    }
+    const ago = (h) => new Date(Date.now() - h * 3_600_000).toISOString()
+    const stagesOf = (pid, names) => names.map((n, i) => ({ id: `${pid}-S${i}`, pipeline_id: pid, org_id: ORG, legacy_key: `${pid}-k${i}`, name: n, position: i, archived_at: null }))
+    const SALES_STAGES = stagesOf('P-SALES', ['New Lead', 'Discovery call Scheduled', 'Discovery Call'])
+    const WNW_STAGES = stagesOf(WNW_ID, ['New Lead', 'Contacted', 'Requested online resource', 'Scheduled discovery call', 'Scheduled Assessment'])
+    const bk = (id, type, lead, createdH, attribution, o = {}) => ({ id, org_id: ORG, appointment_type_id: type, participant_id: null, lead_id: lead,
+      starts_at: ago(-48), ends_at: ago(-49), status: 'confirmed', timezone_booked: 'America/New_York', intake_answers: null,
+      updated_at: ago(100 - createdH), created_at: ago(createdH), attribution, ...o })
+    const seed = (routes) => ({
+      org_settings: [{ org_id: ORG, setting_key: 'hub_lifecycle', setting_value: { mode: 'live' } }, { org_id: ORG, setting_key: 'hub_booking_type_routes', setting_value: routes }],
+      nr_booking_pipeline_routes: [
+        { id: 'U-NP', appointment_type_id: NPT, org_id: ORG, pipeline_id: 'default', pipeline_name: 'Sales', stage_name: 'Discovery call Scheduled', move_earlier_stages_only: true, create_contact_if_missing: true },
+        { id: 'U-WNW', appointment_type_id: WNWT, org_id: ORG, pipeline_id: 'default', pipeline_name: 'Sales', stage_name: 'Discovery call Scheduled', move_earlier_stages_only: true, create_contact_if_missing: true },
+        { id: 'U-OTHER', appointment_type_id: OTHERT, org_id: ORG, pipeline_id: 'default', pipeline_name: 'Sales', stage_name: 'New Lead', move_earlier_stages_only: true, create_contact_if_missing: true },
+      ],
+      nr_appointment_types: [{ id: NPT, org_id: ORG, name: 'Discovery Call', intake_questions: [] }, { id: WNWT, org_id: ORG, name: 'WNW Discovery Call', intake_questions: [] },
+        { id: OTHERT, org_id: ORG, name: 'Interesting meeting', intake_questions: [] }],
+      nr_booking_leads: [['L-ANA', 'ana@x.com'], ['L-ANA2', '  ANA@X.com '], ['L-BO', 'bo@x.com'], ['L-CY', 'cy@x.com'], ['L-DEE', 'dee@x.com'], ['L-ED', 'ed@x.com'], ['L-ED2', 'ed@x.com'],
+        ['L-FAY', 'fay@x.com']].map(([id, email]) => ({ id, name: 'Guest Person', email, phone: null, linked_participant_id: null })),
+      nr_bookings: [
+        bk('B1', NPT, 'L-ANA', 50, { utm_source: 'google', utm_content: 'np_ad_1', gclid: SECRET1, np_page: '/discovery', cid: 'x' }),
+        bk('B2', WNWT, 'L-BO', 49, { utm_source: 'google', utm_content: 'wnw_ad', gbraid: SECRET2 }),
+        bk('B3', NPT, 'L-ANA2', 48, { utm_source: 'facebook', utm_content: 'np_ad_2' }),
+        bk('B4', WNWT, 'L-CY', 47, { utm_source: 'bing', utm_content: 'old_ad' }),
+        bk('B5', OTHERT, 'L-DEE', 46, { utm_source: 'google', utm_content: 'other_ad' }),
+        bk('B6', NPT, 'L-ED', 45, { utm_source: 'google', utm_content: 'ed_first', gclid: SECRET1 }),
+        bk('B7', NPT, 'L-ED2', 44, { utm_source: 'newsletter', utm_content: 'ed_second' }),
+        bk('B8', NPT, 'L-FAY', 43, { utm_source: 'google', utm_content: 'fay_ad' }, { status: 'cancelled' }),
+      ],
+      contacts: [{ id: 'C-CY', org_id: ORG, email: 'cy@x.com', phone: null, merged_into_id: null, how_heard_about_us: null, created_at: ago(500), tags: [] }],
+      contact_attribution: [{ contact_id: 'C-CY', org_id: ORG, source: 'meta_lead_form', utm_source: 'fb', utm_content: 'H3', landing_page: null, has_click_id: false, click_ids: null,
+        latest_source: 'fb', latest_content: 'H3', latest_medium: null, latest_campaign: null, latest_term: null, latest_landing_page: null, latest_click_ids: null,
+        latest_has_click_id: false, latest_booked_at: ago(1), latest_booking_id: 'B-NEWER' }],
+      pipelines: [{ id: 'P-SALES', org_id: ORG, legacy_key: 'default', name: 'Sales Pipeline', position: 0, archived_at: null },
+        { id: WNW_ID, org_id: ORG, legacy_key: WNW_KEY, name: 'Waynesville Neuro Wellness', position: 1, archived_at: null }],
+      pipeline_stages: [...SALES_STAGES, ...WNW_STAGES],
+      contact_pipeline_positions: [{ contact_id: 'C-CY', pipeline_id: WNW_ID, stage_id: `${WNW_ID}-S4` }],
+      hub_booking_syncs: [],
+    })
+    async function runSync(routes) {
+      const db = memDb(seed(routes))
+      const orig = { log: console.log, info: console.info, warn: console.warn, error: console.error }
+      for (const k of Object.keys(orig)) console[k] = (...a) => db.logs.push(a.map(String).join(' '))
+      let counts, err = null
+      try { counts = await BSm.runBookingSync(db, Date.now() + 60_000) } catch (e) { err = String(e && e.message) } finally { Object.assign(console, orig) }
+      const counts2 = err ? null : await (async () => {
+        for (const k of Object.keys(orig)) console[k] = (...a) => db.logs.push(a.map(String).join(' '))
+        try { return await BSm.runBookingSync(db, Date.now() + 60_000) } finally { Object.assign(console, orig) }
+      })()
+      const contactOf = (bid) => (db.T.hub_booking_syncs.find((x) => x.booking_id === bid) || {}).contact_id
+      const places = db.calls.filter((c) => c.rpc === 'hub_pipeline_place').map((c) => ({ ...c.args, pipeline: db.T.pipeline_stages.find((x) => x.id === c.args.p_stage).pipeline_id,
+        stage: db.T.pipeline_stages.find((x) => x.id === c.args.p_stage).name }))
+      const attrWrites = (n) => db.calls.filter((c) => c.table === 'contact_attribution' && c.ops.some((o) => ['insert', 'update', 'upsert'].includes(o[0])))
+      return { db, counts, counts2, err, contactOf, places, attrWrites, row: (cid) => db.T.contact_attribution.find((r) => r.contact_id === cid) }
+    }
+    const S = await runSync(FIXED.value)
+    const FIRST_KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'landing_page', 'has_click_id', 'click_ids']
+    const D = new Set([NPT, WNWT])
+    const touch = BAm.readBookingTouch
+    const ex = (o = {}) => ({ latest_booked_at: '2026-12-05T10:00:00.000Z', latest_booking_id: 'OLD', latest_source: 'fb', latest_medium: null, latest_campaign: null,
+      latest_content: 'H3', latest_term: null, latest_landing_page: null, latest_click_ids: null, latest_has_click_id: false, ...o })
+    const plan = (o) => BAm.planBookingTouch({ typeId: NPT, discoveryTypes: D, status: 'confirmed', bookingId: 'NEW', bookedAt: '2026-12-07T10:00:00Z',
+      touch: touch({ utm_source: 'google', utm_content: 'g1', gclid: 'X', np_page: '/p' }), existing: null, ...o })
+
+    // ── BA_FIRST ──
+    {
+      const p1 = plan({ existing: ex() })
+      const pureOk = p1.write && p1.kind === 'latest' && !FIRST_KEYS.some((k) => k in p1.latest)
+      const fresh = plan({})
+      const freshOk = fresh.write && fresh.kind === 'insert' && fresh.first.utm_source === 'google' && fresh.first.landing_page === '/p' && fresh.first.has_click_id === true
+        && fresh.latest.latest_source === 'google' && fresh.latest.latest_booking_id === 'NEW' && fresh.latest.latest_booked_at === '2026-12-07T10:00:00.000Z'
+      const cy = S.row('C-CY'), ana = S.row(S.contactOf('B1'))
+      const cyInserts = S.db.calls.filter((c) => c.table === 'contact_attribution' && c.ops.some((o) => o[0] === 'insert' && o[1][0].contact_id === 'C-CY'))
+      const syncOk = !S.err && !!cy && cy.source === 'meta_lead_form' && cy.utm_source === 'fb' && cy.utm_content === 'H3' && cy.has_click_id === false && !cyInserts.length
+        && !!ana && ana.source === 'university_booking' && ana.utm_source === 'google' && ana.utm_content === 'np_ad_1' && ana.landing_page === '/discovery' && ana.has_click_id === true
+      const ed = S.row(S.contactOf('B6'))
+      const edOk = !!ed && ed.utm_source === 'google' && ed.utm_content === 'ed_first' && ed.has_click_id === true && ed.click_ids && ed.click_ids.gclid === SECRET1
+      const evExisting = B.planBookingEvent({ kind: 'booked', external_id: 'booking:BKX', email: 'z@x.com', utm_source: 'google' }, ORG,
+        { contact: { id: 'Z', tags: [] }, attribution: { booking_answers: null, ...ex() }, card: null, booked: null, has: { held: false, enrolled: false }, routeKeys: [], stageIds: {} }, NOW)
+      const evOk = evExisting.attribution === null && evExisting.touch && evExisting.touch.kind === 'latest' && !FIRST_KEYS.some((k) => k in evExisting.touch.latest)
+      check('BA_FIRST', pureOk && freshOk && syncOk && edOk && evOk, { pureOk, freshOk, syncOk, edOk, evOk, err: S.err, cy, ana, ed })
+    }
+
+    // ── BA_LATEST ──
+    {
+      const p1 = plan({ existing: ex() })
+      const pureOk = p1.write && p1.kind === 'latest' && p1.latest.latest_source === 'google' && p1.latest.latest_booking_id === 'NEW' && p1.olderThan === '2026-12-05T10:00:00.000Z'
+      const same = plan({ bookingId: 'OLD', bookedAt: '2026-12-09T10:00:00Z', existing: ex({ latest_landing_page: null }) })
+      const sameOk = same.write && same.kind === 'fill' && eq(Object.keys(same.fill).sort(), ['latest_click_ids', 'latest_has_click_id', 'latest_landing_page'])
+        && !('latest_source' in same.fill) && !('latest_booked_at' in same.fill)
+      const ed = S.row(S.contactOf('B6'))
+      const syncOk = !S.err && S.contactOf('B6') === S.contactOf('B7') && !!ed
+        && ed.latest_source === 'newsletter' && ed.latest_content === 'ed_second' && ed.latest_booking_id === 'B7' && ed.latest_has_click_id === false && ed.latest_click_ids === null
+      const bo = S.row(S.contactOf('B2'))
+      const boOk = !!bo && bo.latest_content === 'wnw_ad' && bo.utm_content === 'wnw_ad' && bo.latest_booking_id === 'B2'
+      const rerunOk = !!S.counts && !!S.counts2 && S.counts.attributed >= 4 && S.counts2.attributed === 0
+      check('BA_LATEST', pureOk && sameOk && syncOk && boOk && rerunOk, { pureOk, sameOk, syncOk, boOk, rerunOk, ed, counts: S.counts, counts2: S.counts2 })
+    }
+
+    // ── BA_NOT_OLDER ──
+    {
+      const older = plan({ bookedAt: '2026-12-01T10:00:00Z', existing: ex() })
+      const equal = plan({ bookedAt: '2026-12-05T10:00:00Z', existing: ex() })
+      const pureOk = !older.write && older.reason === 'older' && !equal.write
+      const cy = S.row('C-CY')
+      const syncOk = !S.err && !!cy && cy.latest_source === 'fb' && cy.latest_content === 'H3' && cy.latest_booking_id === 'B-NEWER'
+      const src = fs.readFileSync(path.join(H.SRC, BA), 'utf8')
+      const guardOk = src.includes("q.lt('latest_booked_at', plan.latest.latest_booked_at!)") && src.includes("q.is('latest_booked_at', null)")
+      check('BA_NOT_OLDER', pureOk && syncOk && guardOk, { pureOk, syncOk, guardOk, older, cy })
+    }
+
+    // ── BA_TYPE ──
+    {
+      const ids = BAm.discoveryTypeIds(OLD_ROUTES)
+      const idsOk = eq(Array.from(ids).sort(), [NPT, WNWT].sort()) && BAm.discoveryTypeIds(null).size === 0 && BAm.discoveryTypeIds([1]).size === 0
+      const other = plan({ typeId: OTHERT })
+      const activity = plan({ typeId: 'cd83bf43-7678-4052-bd4e-41c2f34e8e8a', discoveryTypes: ids })
+      const cancelled = plan({ status: 'cancelled' }), released = plan({ status: 'released' })
+      const pureOk = !other.write && other.reason === 'other_type' && !activity.write && !cancelled.write && cancelled.reason === 'not_confirmed' && !released.write
+      const dee = S.contactOf('B5'), fay = S.db.T.contacts.find((c) => c.email === 'fay@x.com')
+      const syncOk = !S.err && !!dee && !S.row(dee) && (!fay || !S.row(fay.id))
+      check('BA_TYPE', idsOk && pureOk && syncOk, { idsOk, pureOk, syncOk, other })
+    }
+
+    // ── R_WNW_ROUTE / R_NP_ROUTE / R_FORWARD / R_ONE_CONTACT (the sync, with the fix modelled) ──
+    {
+      const bo = S.contactOf('B2')
+      const boPlaces = S.places.filter((x) => x.p_contact === bo)
+      const wnwOk = !S.err && fixOk && (!MODEL || MODEL.value[WNWT].stage === fixStage)
+        && boPlaces.length >= 1 && boPlaces.every((x) => x.pipeline === WNW_ID && x.stage === PROPOSED_WNW.stage)
+        && !S.places.some((x) => (x.p_contact === bo || x.p_contact === 'C-CY') && x.pipeline === 'P-SALES')
+      check('R_WNW_ROUTE', wnwOk, { fixInTree: !!MODEL, fixOk, model: MODEL && MODEL.value[WNWT], boPlaces, err: S.err })
+
+      const npContacts = new Set(['B1', 'B3', 'B6', 'B7'].map(S.contactOf))
+      const npPlaces = S.places.filter((x) => npContacts.has(x.p_contact))
+      const npOk = !S.err && (!MODEL || (!MODEL.aborted && Object.keys(OLD_ROUTES).every((k) => k === WNWT || eq(MODEL.value[k], OLD_ROUTES[k]))))
+        && npPlaces.length >= 2 && npPlaces.every((x) => x.pipeline === 'P-SALES' && x.stage === 'Discovery call Scheduled')
+      check('R_NP_ROUTE', npOk, { np: FIXED.value[NPT], npPlaces, err: S.err })
+
+      const cyPos = (S.db.T.contact_pipeline_positions || []).find((x) => x.contact_id === 'C-CY' && x.pipeline_id === WNW_ID)
+      const fwdOk = !S.err && S.places.length > 0 && S.places.every((x) => x.p_only_forward === true) && !!cyPos && cyPos.stage_id === `${WNW_ID}-S4`
+      check('R_FORWARD', fwdOk, { cyPos, flags: S.places.map((x) => x.p_only_forward) })
+
+      const anas = S.db.T.contacts.filter((c) => String(c.email || '').trim().toLowerCase() === 'ana@x.com')
+      const oneOk = !S.err && anas.length === 1 && S.contactOf('B1') === anas[0].id && S.contactOf('B3') === anas[0].id
+      check('R_ONE_CONTACT', oneOk, { anas: anas.length, b1: S.contactOf('B1'), b3: S.contactOf('B3') })
+    }
+
+    // ── R_PARTICIPANT ──
+    {
+      const cols = BAm.BOOKING_ATTRIBUTION_COLUMNS
+      const re = new RegExp(`\\b(${cols.join('|')})\\b`)
+      const roots = ['src/app/login', 'src/app/signup', 'src/app/pending', 'src/app/policies', 'src/app/a', 'src/app/r', 'src/app/api/auth', 'src/app/api/twilio',
+        'src/app/api/webhooks', 'src/app/api/intake/route.ts', 'src/app/api/intake/meta/route.ts', 'src/app/api/email/unsubscribe',
+        'src/app/api/public', 'src/lib/marketing', 'src/lib/sms-outbox.ts', 'src/lib/notify-sms.ts', 'src/lib/sms-split.ts', 'src/lib/email']
+      const walk = (abs) => {
+        if (!fs.existsSync(abs)) return []
+        if (fs.statSync(abs).isFile()) return /\.(tsx?|html)$/.test(abs) ? [abs] : []
+        return fs.readdirSync(abs).flatMap((n) => walk(path.join(abs, n)))
+      }
+      const files = roots.flatMap((r) => walk(path.join(H.ROOT, r)))
+      const hits = files.filter((f) => re.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(H.ROOT, f))
+      const ev = TEXT[EV_ROUTE]
+      const evHit = re.test(ev)
+      const answers = (ev.match(/NextResponse\.json\(\{[^}]*\}/g) || [])
+      const answersOk = answers.length >= 5 && answers.every((a) => !re.test(a))
+      check('R_PARTICIPANT', files.length > 20 && !hits.length && !evHit && answersOk, { scanned: files.length, hits, evHit, answers })
+    }
+
+    // ── R_CLICK_HIDDEN ──
+    {
+      const code = (t) => t.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n')
+      const strings = (t) => code(t).match(/'[^'\n]*'|`[^`]*`/g) || []
+      const routeOk = !strings(TEXT[ATTR_ROUTE]).some((x) => /click_ids/.test(x)) && /has_click_id/.test(TEXT[ATTR_ROUTE]) && /latest_has_click_id/.test(TEXT[ATTR_ROUTE])
+      const cardOk = !/click_ids/.test(code(TEXT[AD_CARD])) && !/click_ids/.test(code(TEXT[BOARD]))
+      const secretIn = (x) => { const j = JSON.stringify(x); return j.includes(SECRET1) || j.includes(SECRET2) }
+      const logsOk = !S.err && S.db.logs.every((l) => !l.includes(SECRET1) && !l.includes(SECRET2))
+      const writesOk = S.db.calls.filter((c) => c.table && c.table !== 'contact_attribution' && c.ops.some((o) => ['insert', 'update', 'upsert'].includes(o[0]))).every((c) => !secretIn(c.ops))
+        && S.db.T.contacts.every((c) => !secretIn(c)) && !secretIn(S.db.T.contact_timeline || []) && !secretIn(S.db.T.hub_booking_syncs)
+      const stored = S.row(S.contactOf('B2'))
+      const storedOk = !!stored && stored.click_ids && stored.click_ids.gbraid === SECRET2 && stored.has_click_id === true
+      check('R_CLICK_HIDDEN', routeOk && cardOk && logsOk && writesOk && storedOk, { routeOk, cardOk, logsOk, writesOk, storedOk })
+    }
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

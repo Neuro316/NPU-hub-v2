@@ -214,8 +214,10 @@ const colKey = (s: { id?: string | null; name: string }): string => s.id || `nam
 
 // A card shows the contact's place in THIS board's pipeline only (contact_pipeline_positions).
 // contacts.pipeline_id / pipeline_stage are legacy and are not read.
-function ContactCard({ contact, position, currentStageId, stages, pipelines, activePipelineId, customFields, dealValue, onSaveValue, onMove, onAddToPipeline, loadMemberships, onRemovePipeline, onOpenContact, activity, showNotes, showTasks }: {
+function ContactCard({ contact, position, currentStageId, stages, pipelines, activePipelineId, customFields, dealValue, onSaveValue, onMove, onAddToPipeline, loadMemberships, onRemovePipeline, onOpenContact, activity, showNotes, showTasks, adChip }: {
   contact: CrmContact
+  /** the ad (latest_content, else the first-touch utm_content) from GET /api/ads/attribution, staff only; null shows nothing */
+  adChip?: string | null
   position: Position | undefined
   /** the config id of the column the card sits in */
   currentStageId: string | null
@@ -326,6 +328,11 @@ function ContactCard({ contact, position, currentStageId, stages, pipelines, act
           )
         })}
         
+        {adChip && (
+          <span className="text-[8px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-600 max-w-[120px] truncate" title={`Ad: ${adChip}`}>
+            {adChip}
+          </span>
+        )}
         <div className="flex-1" />
         {daysSince !== null && daysSince > 7 && <span className="text-[9px] text-orange-400">{daysSince}d</span>}
         <LeadValueEditor value={dealValue} onSave={onSaveValue} onEditingChange={setEditingValue} />
@@ -1207,6 +1214,20 @@ export default function PipelinesPage() {
     return () => { cancelled = true }
   }, [currentOrg?.id, activePipeline?.id])
 
+  // The ad chip (inbox 013 item 3): one request for the whole board. The route is staff only; any other answer shows
+  // no chips.
+  const [adChips, setAdChips] = useState<Record<string, string>>({})
+  useEffect(() => {
+    if (!currentOrg || !activePipeline?.id) { setAdChips({}); return }
+    let cancelled = false
+    setAdChips({})
+    fetch(`/api/ads/attribution?org_id=${currentOrg.id}&pipeline_key=${encodeURIComponent(activePipeline.id)}`)
+      .then(r => (r.ok ? r.json() : { chips: {} }))
+      .then(j => { if (!cancelled && j?.chips && typeof j.chips === 'object') setAdChips(j.chips) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [currentOrg?.id, activePipeline?.id, boardVersion])
+
   // One request for the whole board. Pipelines whose cards show neither section
   // skip it entirely.
   const cardSectionsOn = boardSectionOn(activePipeline?.card_config, 'recent_notes') || boardSectionOn(activePipeline?.card_config, 'open_tasks')
@@ -1510,7 +1531,7 @@ export default function PipelinesPage() {
                 onDragLeave={e => { e.currentTarget.classList.remove('bg-np-blue/10', 'border-np-blue/40', 'scale-[1.01]'); e.currentTarget.classList.add('bg-gray-50/50', 'border-gray-100/50') }}
                 onDrop={e => { e.preventDefault(); e.currentTarget.classList.remove('bg-np-blue/10', 'border-np-blue/40', 'scale-[1.01]'); e.currentTarget.classList.add('bg-gray-50/50', 'border-gray-100/50'); const cid = e.dataTransfer.getData('contactId'); if (cid && positions[cid]) moveContact(cid, stage) }}
               >
-                {visible.map(c => <ContactCard key={c.id} contact={c} position={positions[c.id]} currentStageId={columnOf(c.id)} stages={activePipeline.stages} pipelines={pipelines} activePipelineId={activePipelineId} customFields={activePipeline.custom_fields || []} dealValue={deals[c.id]?.value ?? null} onSaveValue={v => saveDealValue(c.id, v)} onMove={s => moveContact(c.id, s)} onAddToPipeline={key => addToPipeline(c.id, key)} loadMemberships={() => loadMemberships(c.id)} onRemovePipeline={() => setRemoveTarget(c)} onOpenContact={setSelectedContactId} activity={activity[c.id]} showNotes={boardSectionOn(activePipeline.card_config, 'recent_notes')} showTasks={boardSectionOn(activePipeline.card_config, 'open_tasks')} />)}
+                {visible.map(c => <ContactCard key={c.id} contact={c} position={positions[c.id]} currentStageId={columnOf(c.id)} stages={activePipeline.stages} pipelines={pipelines} activePipelineId={activePipelineId} customFields={activePipeline.custom_fields || []} dealValue={deals[c.id]?.value ?? null} onSaveValue={v => saveDealValue(c.id, v)} onMove={s => moveContact(c.id, s)} onAddToPipeline={key => addToPipeline(c.id, key)} loadMemberships={() => loadMemberships(c.id)} onRemovePipeline={() => setRemoveTarget(c)} onOpenContact={setSelectedContactId} activity={activity[c.id]} showNotes={boardSectionOn(activePipeline.card_config, 'recent_notes')} showTasks={boardSectionOn(activePipeline.card_config, 'open_tasks')} adChip={adChips[c.id] ?? null} />)}
                 {hidden > 0 && (
                   <button onClick={() => setShownPerColumn(m => ({ ...m, [colKey(stage)]: visible.length + COLUMN_PAGE }))}
                     className="w-full py-2 text-[10px] font-medium text-np-blue bg-white rounded-lg border border-gray-100 hover:bg-np-blue/5">

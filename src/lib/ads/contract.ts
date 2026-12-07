@@ -498,6 +498,15 @@ export interface UniversityBookingEvent {
   utm_campaign?: string | null
   utm_content?: string | null
   utm_term?: string | null
+  /**
+   * Optional, staff-only (inbox 013, 014): the click ids and the landing page the booking link carried, the same keys
+   * nr_bookings.attribution uses. Stored on contact_attribution, never logged, never shown (only whether one is present).
+   */
+  gclid?: string | null
+  gbraid?: string | null
+  wbraid?: string | null
+  fbclid?: string | null
+  np_page?: string | null
   /** The booking form's questions and answers, as the University holds them. */
   booking_answers?: Record<string, unknown> | null
   /** ISO 8601: when the call is scheduled. Required for booked and rescheduled. */
