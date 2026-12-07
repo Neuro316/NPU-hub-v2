@@ -58,8 +58,12 @@ const TEST_DRIVE_FILES = new Set(['src/lib/marketing/engine.ts'])
 // (pure-tamper PH1 and LK1 to LK3), so render.ts is compared with that last commit
 const FOOTER_BASE = process.env.FOOTER_BASE || 'f4b2e9f'
 const FOOTER_FILES = new Set(['src/lib/marketing/render.ts'])
+// hub-ops 005 Part B (hub_262) changed the engine on purpose: a campaign in review holds each live step for a person
+// (scripts/marketing/send-mode-tamper.cjs proves it), so the engine is compared with that commit
+const SEND_MODE_BASE = process.env.SEND_MODE_BASE || 'd18c875'
+const SEND_MODE_FILES = new Set(['src/lib/marketing/engine.ts'])
 const base = (f) => {
-  const ref = FOOTER_FILES.has(f) ? FOOTER_BASE : TEST_DRIVE_FILES.has(f) ? TEST_DRIVE_BASE : SPEED_TO_LEAD_FILES.has(f) ? SPEED_TO_LEAD_BASE : MULTI_PIPELINE_FILES.has(f) ? MULTI_PIPELINE_BASE : f === 'src/app/api/intake/route.ts' ? INTAKE_BASE : BASE
+  const ref = SEND_MODE_FILES.has(f) ? SEND_MODE_BASE : FOOTER_FILES.has(f) ? FOOTER_BASE : TEST_DRIVE_FILES.has(f) ? TEST_DRIVE_BASE : SPEED_TO_LEAD_FILES.has(f) ? SPEED_TO_LEAD_BASE : MULTI_PIPELINE_FILES.has(f) ? MULTI_PIPELINE_BASE : f === 'src/app/api/intake/route.ts' ? INTAKE_BASE : BASE
   try { return norm(execFileSync('git', ['show', `${ref}:${f}`], { cwd: H.ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
   catch { console.error(`git show ${ref}:${f} failed (is the history fetched?)`); process.exit(2) }
 }

@@ -96,7 +96,9 @@ function memDb(seed) {
 const seed = (sourceKey) => ({
   sequence_enrollments: [{ id: 'se-1', sequence_id: SEQ, contact_id: CONTACT, current_step: 1, status: 'active', next_step_at: '2026-11-18T17:00:00.000Z', campaign_enrollment_id: 'ce-1' }],
   campaign_enrollments: [{ id: 'ce-1', status: 'active', campaign_id: CAMP, org_id: ORG, contact_id: CONTACT, enrolled_at: '2026-11-18T17:00:00.000Z', source_key: sourceKey }],
-  funnel_campaigns: [{ id: CAMP, org_id: ORG, status: 'active', name: 'Discovery booked', entry_pipeline_id: null, entry_stage_id: null, goal: { exit: { booking_cancelled: true } } }],
+  funnel_campaigns: [{ id: CAMP, org_id: ORG, status: 'active', name: 'Discovery booked', entry_pipeline_id: null, entry_stage_id: null, goal: { exit: { booking_cancelled: true } },
+    // hub_262: 'auto', so a step the skipgate tamper makes live is not held for review (send-mode-tamper.cjs covers review)
+    send_mode: 'auto' }],
   org_settings: [{ org_id: ORG, setting_key: 'hub_marketing_flags', setting_value: { engine: 'on' } }],
   sequence_steps: [
     { id: 'step-1', sequence_id: SEQ, step_order: 1, channel: 'email', kind: 'marketing', step_type: 'message', delay_minutes: 30, subject: 'Looking forward to our call', body: '<p>Hi {{first_name}},</p><p>Thanks for booking.</p><p>Cameron</p>' },
