@@ -12,6 +12,10 @@
 //     A failed read or a missing pipeline or settings key gives that entry state 'unavailable'; the rest still loads.
 //   workbook: Choose Your Year workbook downloads in the range (persons, per hook), from contact_timeline
 //     online_resource_requested rows of np-cyy-workbook; never mixed into the scorecard, the registrants or the leads.
+//   outcomes: calls booked, cost per call, enrolments, cost per enrolment and lead-to-call per hook, per ad and per
+//     Google keyword, by the person's first touch inside the 30-day window (src/lib/ads/outcomes.ts). Reads the range's
+//     lead, booked and enrolled ad_events rows, then only those contacts, their contact_attribution and ad_events, and
+//     whether they sit in a WNW pipeline. Counts only; WNW persons are left out and counted.
 //   POST { action: 'capi' }: runs the Conversions API queue now (job ads-capi); sends nothing while hub_ads.capi_enabled
 //     is off, and with a test event code it sends to Meta's Test Events without marking any row.
 //   POST { action: 'import', days?: 1..90 }: runs the spend import now, recorded in job_runs as ads-spend. Without days
@@ -26,6 +30,10 @@ import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spen
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
+import {
+  outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE,
+  type OutcomeContact, type OutcomeAttribution, type OutcomeCells, type Counts,
+} from '@/lib/ads/outcomes'
 import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
 } from '@/lib/ads/broadcasts'
@@ -177,6 +185,63 @@ export type ScorecardEntry = {
 
 class Unavailable extends Error {}
 
+type OutcomeBlock = { state: 'unavailable'; reason: string } | {
+  state: 'ready'
+  hooks: Record<string, OutcomeCells>; organic: OutcomeCells; total: OutcomeCells
+  ads: Record<string, OutcomeCells>
+  google: ({ keyword: string; leads: number } & OutcomeCells)[]
+  wnw_left_out: number
+}
+
+/**
+ * The outcome columns (src/lib/ads/outcomes.ts). Persons with a lead, booked or enrolled ad_events row in the range,
+ * then only those contacts (same-person rule, archived and merged left out), their contact_attribution (first touch)
+ * and every lead, booked and enrolled row they have, and which of them sit in a WNW pipeline. Read-only; counts only.
+ * A failed read gives 'unavailable' and the rest of the page loads.
+ */
+async function loadOutcomes(db: SupabaseClient, since: string, settings: HubAds, spendOf: { hooks: { row: string; spend: number }[]; totals: { spend: number } },
+  adSpend: { ad_id: string; spend: number }[]): Promise<OutcomeBlock> {
+  try {
+    const from = `${since}T00:00:00Z`
+    const inRange = await readAll<{ contact_id: string }>((a, b) => db.from('ad_events').select('contact_id')
+      .eq('org_id', NP_ORG).in('event', ['lead', 'booked', 'enrolled']).gte('at', from).order('id').range(a, b))
+    const ids = Array.from(new Set(inRange.rows.map((r) => r.contact_id).filter(Boolean)))
+    const pl = await db.from('pipelines').select('id, name').eq('org_id', NP_ORG)
+    if (pl.error) throw new Error('pipelines')
+    const wnwPipes = ((pl.data ?? []) as { id: string; name: string | null }[]).filter((p) => WNW_PIPELINE.test(String(p.name ?? ''))).map((p) => p.id)
+    const contacts: OutcomeContact[] = [], attribution: OutcomeAttribution[] = [], events: ScoreEvent[] = []
+    const wnw = new Set<string>()
+    for (const ch of chunked(ids)) {
+      const [c, at, ev, pos] = await Promise.all([
+        readAll<OutcomeContact>((x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags, archived_at, merged_into_id').in('id', ch).order('id').range(x, y)),
+        readAll<OutcomeAttribution>((x, y) => db.from('contact_attribution')
+          .select('contact_id, first_touch_at, ad_id, ad_name, adset_name, campaign_name, utm_source, utm_content, utm_term').in('contact_id', ch).order('contact_id').range(x, y)),
+        readAll<ScoreEvent>((x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id')
+          .eq('org_id', NP_ORG).in('event', ['lead', 'booked', 'enrolled']).in('contact_id', ch).order('id').range(x, y)),
+        wnwPipes.length
+          ? readAll<{ contact_id: string }>((x, y) => db.from('contact_pipeline_positions').select('contact_id').in('pipeline_id', wnwPipes).in('contact_id', ch).order('contact_id').range(x, y))
+          : Promise.resolve({ rows: [] as { contact_id: string }[], truncated: false }),
+      ])
+      contacts.push(...c.rows); attribution.push(...at.rows); events.push(...ev.rows)
+      for (const p of pos.rows) wnw.add(p.contact_id)
+    }
+    const t = outcomeTables(contacts, attribution, events, wnw, settings,
+      { from, to: null, windowDays: settings.attribution_window_days })
+    const zero: Counts = { leads: 0, calls: 0, enrolments: 0 }
+    const hooks: Record<string, OutcomeCells> = {}
+    for (const h of spendOf.hooks) hooks[h.row] = outcomeCells(t.byHook[h.row as keyof typeof t.byHook] ?? zero, h.spend)
+    const ads: Record<string, OutcomeCells> = {}
+    for (const a of adSpend) ads[a.ad_id] = outcomeCells(t.byAd[a.ad_id] ?? zero, a.spend)
+    return {
+      state: 'ready', hooks, organic: outcomeCells(t.byHook.organic, null), total: outcomeCells(hookTotal(t), spendOf.totals.spend), ads,
+      google: t.google.map((g) => ({ keyword: g.keyword, leads: g.leads, ...outcomeCells(g, 'not imported') })),
+      wnw_left_out: t.wnw_left_out,
+    }
+  } catch {
+    return { state: 'unavailable', reason: 'The calls and enrolments could not be read.' }
+  }
+}
+
 type WorkbookBlock = ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
 
 /**
@@ -294,6 +359,8 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const excluded = leftOut(spend.rows, settings)
     // live is measured against today in New York and the newest import, never against the newest date in the rows
     const ads = adTable(spend.rows, settings, { today, lastImportedAt, now: new Date() })
+    // calls, enrolments and lead-to-call by first touch; never in the webinar scorecard
+    const outcomesP = loadOutcomes(db, since, settings, tables, ads)
 
     // the last 90 days, every campaign: the settings panel's campaign list and the no-leads flag (fix 4), which reads
     // only the actions list of raw (landing_page_view), on the server; raw itself is never returned
@@ -319,7 +386,7 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
       broadcasts: { ...broadcasts, campaign_ids: undefined, window_days: BROADCAST_WINDOW_DAYS }, email_in_broadcasts: email.inBroadcasts,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
-      ads, campaigns, left_out: excluded, no_leads: noLeads, workbook: await workbookP,
+      ads, campaigns, left_out: excluded, no_leads: noLeads, workbook: await workbookP, outcomes: await outcomesP,
       status: {
         lastImportedAt, oldestDate, newestDate, lastRun,
         backfillReached: marker?.detail?.backfill_reached ?? null,
