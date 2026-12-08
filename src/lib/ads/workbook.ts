@@ -23,7 +23,7 @@ import {
   type HookValue,
 } from '@/lib/ads/contract'
 import { addMissingTags, alreadyGranted, createContact, listeningRoutes, revoked } from '@/lib/ads/klaviyo-import'
-import { registrationRecord, signupTags } from '@/lib/ads/registrations'
+import { registrationRecord, signupTags, planFill, fillUpdate, FILLED_BY_LIVE, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
 
 /** The tables and RPCs this path writes (K_NO_ENROLL reads these). */
 export const WORKBOOK_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -51,6 +51,8 @@ export interface WorkbookFacts {
   hasAttribution: boolean
   /** this email's registration record (workbook:<email>) is already in the org */
   leadRecorded: boolean
+  /** that record, when leadRecorded (its id and metadata, for the fill-in) */
+  leadExisting?: ExistingLead | null
   /** consent_state reasons for email marketing and service (null for a new contact) */
   emailMarketing: string | null
   emailService: string | null
@@ -87,6 +89,8 @@ export interface WorkbookPlan {
   /** the problem with hub_cyy.workbook_notice_text, in words, or null */
   noticeProblem: string | null
   leadEvent: Record<string, unknown> | null
+  /** the record already there lacks a hook: the keys to add to it (registrations.ts planFill), or null */
+  leadFill?: LeadFill | null
 }
 
 /** Pure: the email grant, or why there is none. The text comes only from hub_cyy.workbook_notice_text. */
@@ -124,12 +128,14 @@ export function planWorkbook(w: WorkbookInput, f: WorkbookFacts, ctx: WorkbookCt
     org_id: ctx.orgId, source: WORKBOOK_LEAD_SOURCE, platform: null, ...w.utm, first_touch_at: ctx.receivedIso, landed_via: WORKBOOK_LANDED_VIA,
   }
   const c = decideWorkbookConsent(f, ctx.noticeText)
-  const leadEvent = f.leadRecorded ? null : registrationRecord({
+  const record = registrationRecord({
     orgId: ctx.orgId, source: WORKBOOK_LEAD_SOURCE, externalId: workbookExternalId(w.email), at: ctx.receivedIso, hook, utmContent: w.utm.utm_content,
     extra: { page: WORKBOOK_LANDED_VIA, utm_source: w.utm.utm_source ?? null,
       ...(heldRoutes.length ? { stage_move_skipped: heldRoutes[0], held_back: { routes: heldRoutes, tags: tagsHeld, card: null } } : {}) },
   })
-  return { hook, create, attribution, tagsToAdd, tagsHeld, heldRoutes, consent: c.grant, consentSkipped: c.skipped, noticeProblem: c.problem, leadEvent }
+  const leadEvent = f.leadRecorded ? null : record
+  const leadFill = f.leadRecorded ? planFill(f.leadExisting, record) : null
+  return { hook, create, attribution, tagsToAdd, tagsHeld, heldRoutes, consent: c.grant, consentSkipped: c.skipped, noticeProblem: c.problem, leadEvent, leadFill }
 }
 
 /** Pure: THE record_consent arguments for the workbook's email grant. */
@@ -162,10 +168,11 @@ export async function loadWorkbookFacts(db: SupabaseClient, orgId: string, conta
   const sup = await db.from('suppressions').select('address').eq('org_id', orgId).eq('channel', 'email').is('lifted_at', null).ilike('address', email.replace(/[\\%_]/g, (c) => `\\${c}`))
   if (sup.error) throw fail('suppressions', sup.error)
   const suppressedEmail = ((sup.data ?? []) as any[]).length > 0
-  const rec = await db.from('ad_events').select('id').eq('org_id', orgId).eq('event', 'lead').eq('external_id', workbookExternalId(email)).limit(1)
+  const rec = await db.from('ad_events').select('id, metadata').eq('org_id', orgId).eq('event', 'lead').eq('external_id', workbookExternalId(email)).limit(1)
   if (rec.error) throw fail('ad_events', rec.error)
   const leadRecorded = ((rec.data ?? []) as any[]).length > 0
-  if (!contactId) return { contact: null, hasAttribution: false, leadRecorded, emailMarketing: null, emailService: null, suppressedEmail, doNotContact: false }
+  const leadExisting: ExistingLead | null = leadRecorded ? { id: (rec.data as any[])[0].id, metadata: (rec.data as any[])[0].metadata } : null
+  if (!contactId) return { contact: null, hasAttribution: false, leadRecorded, leadExisting, emailMarketing: null, emailService: null, suppressedEmail, doNotContact: false }
   const [c, a, em, es] = await Promise.all([
     db.from('contacts').select('id, tags, do_not_contact').eq('id', contactId).maybeSingle(),
     db.from('contact_attribution').select('contact_id').eq('contact_id', contactId).limit(1),
@@ -177,7 +184,7 @@ export async function loadWorkbookFacts(db: SupabaseClient, orgId: string, conta
   if (em.error || es.error) throw fail('consent_state', em.error || es.error)
   return {
     contact: { id: contactId, tags: (((c.data as any)?.tags ?? []) as string[]) },
-    hasAttribution: ((a.data ?? []) as any[]).length > 0, leadRecorded,
+    hasAttribution: ((a.data ?? []) as any[]).length > 0, leadRecorded, leadExisting,
     emailMarketing: (em.data as any)?.reason ?? null, emailService: (es.data as any)?.reason ?? null,
     suppressedEmail, doNotContact: !!(c.data as any)?.do_not_contact,
   }
@@ -229,6 +236,10 @@ export async function writeWorkbookPlan(db: SupabaseClient, p: WorkbookPlan, con
     const { error } = await db.from('ad_events').insert({ ...p.leadEvent, contact_id: id })
     if (!error) res.lead = 'written'
     else if (error.code !== '23505') errors.push({ step: 'lead_event', code: error.code ?? 'unknown' })
+  }
+  if (p.leadFill) {
+    const { error } = await db.from('ad_events').update(fillUpdate(p.leadFill, FILLED_BY_LIVE)).eq('id', p.leadFill.id)
+    if (error) errors.push({ step: 'lead_fill', code: error.code ?? 'unknown' })
   }
   return res
 }

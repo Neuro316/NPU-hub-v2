@@ -33,7 +33,7 @@ import {
   type HookValue, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo, type PageVersion, type VersionBy, type ConsentKind,
 } from '@/lib/ads/contract'
 import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
-import { registrationRecord, signupTags, stampRun, type RunStamp } from '@/lib/ads/registrations'
+import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 
 /** Tables this module writes, and RPCs it calls. Nothing else. */
@@ -420,6 +420,8 @@ export interface RowFacts {
   card: string | null
   enrolled: boolean
   leadRecorded: boolean
+  /** that record, when leadRecorded (its id and metadata, for the fill-in) */
+  leadExisting?: ExistingLead | null
   consent: ConsentFacts
 }
 
@@ -438,6 +440,8 @@ export interface RowPlan {
   consent: ConsentGrant[]
   consentSkipped: string[]
   leadEvent: Record<string, unknown> | null
+  /** the record already there lacks a hook: the keys to add to it (registrations.ts planFill), or null */
+  leadFill: LeadFill | null
   place: boolean
 }
 
@@ -474,21 +478,23 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
     first_touch_at: at, landed_via: r.cyy_signup_page ?? null,
   }
   const c = decideConsent(r, f.consent, cfg.versions)
+  // the registration record: one per sign-up (klaviyo:<profile id or email>), whatever touch came first
+  const record = registrationRecord({
+    orgId, source: IMPORT_SOURCE, externalId: klaviyoExternalId(r), at, hook, utmContent: r.cyy_utm_content,
+    extra: { list_id: KLAVIYO_LIST_ID, signup_page: r.cyy_signup_page ?? null, referrer: r.cyy_referrer ?? null, utm_source: r.cyy_utm_source ?? null },
+  })
   return {
     line: p.line, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null, hook,
     create, attribution, tagsToAdd, tagsWritten: f.contact ? tagsToAdd : want, existingClient: f.enrolled,
     consent: c.grants, consentSkipped: c.skipped,
-    // the registration record: one per sign-up (klaviyo:<profile id or email>), whatever touch came first
-    leadEvent: f.leadRecorded ? null : registrationRecord({
-      orgId, source: IMPORT_SOURCE, externalId: klaviyoExternalId(r), at, hook, utmContent: r.cyy_utm_content,
-      extra: { list_id: KLAVIYO_LIST_ID, signup_page: r.cyy_signup_page ?? null, referrer: r.cyy_referrer ?? null, utm_source: r.cyy_utm_source ?? null },
-    }),
+    leadEvent: f.leadRecorded ? null : record,
+    leadFill: f.leadRecorded ? planFill(f.leadExisting, record) : null,
     place: forwardMove(f.card, 'Registered') !== null,
   }
 }
 
 /** Pure: true when the row writes nothing. */
-export const writesNothing = (p: RowPlan) => !p.create && !p.attribution && !p.tagsToAdd.length && !p.consent.length && !p.leadEvent && !p.place
+export const writesNothing = (p: RowPlan) => !p.create && !p.attribution && !p.tagsToAdd.length && !p.consent.length && !p.leadEvent && !p.leadFill && !p.place
 
 /**
  * Pure: the active campaign routes that would turn what the import writes into an enrollment: a 'tag:<slug>' route
@@ -514,6 +520,8 @@ export interface Summary {
   consent: { emailGrants: number; smsGrants: number; skipped: Record<string, number>; unrecognisedEmailState: number; byVersion: VersionCount[] }
   attributionRows: number
   leadEvents: number
+  /** records already there, written before PR 139, that get their hook filled in */
+  leadsToFill: number
   cardsPlaced: number
   tagsAdded: number
   existingClients: number
@@ -528,7 +536,7 @@ export function summarise(read: ReadResult, plans: RowPlan[], versions: readonly
     rowsRead: read.rows.length + read.skipped.length, newContacts: 0, matchedContacts: 0, skipped: {}, hooks: {}, organicUtm: {},
     consent: { emailGrants: 0, smsGrants: 0, skipped: {}, unrecognisedEmailState: read.unrecognisedEmailState,
       byVersion: versions.map((v) => ({ effective_at: v.effective_at, consent_version: v.consent_version ?? null, email: 0, sms_service: 0, sms_marketing: 0, text_from_profile: 0 })) },
-    attributionRows: 0, leadEvents: 0, cardsPlaced: 0, tagsAdded: 0, existingClients: 0, nothingToWrite: 0,
+    attributionRows: 0, leadEvents: 0, leadsToFill: 0, cardsPlaced: 0, tagsAdded: 0, existingClients: 0, nothingToWrite: 0,
   }
   read.skipped.forEach((k) => bump(s.skipped, k.reason))
   const utmOf = new Map(read.rows.map((r) => [r.line, String(r.row.cyy_utm_content ?? '').trim()]))
@@ -546,6 +554,7 @@ export function summarise(read: ReadResult, plans: RowPlan[], versions: readonly
     p.consentSkipped.forEach((k) => bump(s.consent.skipped, k))
     if (p.attribution) s.attributionRows++
     if (p.leadEvent) s.leadEvents++
+    if (p.leadFill) s.leadsToFill++
     if (p.place) s.cardsPlaced++
     s.tagsAdded += p.tagsWritten.length
     if (p.existingClient) s.existingClients++
@@ -657,7 +666,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
   const matched = read.rows.map((p) => matchRow(idx, p.row.email, p.phone))
   const ids = Array.from(new Set(matched.filter(Boolean).map((c) => c!.id)))
 
-  const hasAttr = new Set<string>(), cards = new Map<string, string>(), leads = new Set<string>()
+  const hasAttr = new Set<string>(), cards = new Map<string, string>(), leads = new Map<string, ExistingLead>()
   for (const ch of chunks(ids, 200)) {
     const [a, pos] = await Promise.all([
       db.from('contact_attribution').select('contact_id').in('contact_id', ch),
@@ -670,9 +679,9 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
   }
   // registration records already in the org, by the sign-up's own id (one per sign-up per source, whichever contact)
   for (const ch of chunks(Array.from(new Set(read.rows.map((p) => klaviyoExternalId(p.row)))), 200)) {
-    const ev = await db.from('ad_events').select('external_id').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
+    const ev = await db.from('ad_events').select('id, external_id, metadata').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
     if (ev.error) throw fail('ad_events', ev.error)
-    ;((ev.data ?? []) as any[]).forEach((r) => leads.add(String(r.external_id ?? '')))
+    ;((ev.data ?? []) as any[]).forEach((r) => { if (!leads.has(String(r.external_id ?? ''))) leads.set(String(r.external_id ?? ''), { id: r.id, metadata: r.metadata }) })
   }
   const enrolled = await existingClientEmails(db)
 
@@ -705,6 +714,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
     const facts: RowFacts = {
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
       enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: leads.has(klaviyoExternalId(p.row)),
+      leadExisting: leads.get(klaviyoExternalId(p.row)) ?? null,
       consent: {
         emailMarketing: st?.em ?? null, emailService: st?.es ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: supEmail.has(p.row.email), suppressedSms: !!last10(p.phone) && supSms.has(last10(p.phone)),
@@ -732,6 +742,7 @@ export interface WriteResult {
   tagsAdded: number
   consentGrants: number
   leadEvents: number
+  leadsFilled: number
   cardsPlaced: number
   alreadyRecorded: number
   rowsUnchanged: number
@@ -742,7 +753,7 @@ export interface WriteResult {
 
 /** Writes the plan, row by row. A row that fails one step records the error and the rest of the file continues. */
 export async function writeImport(db: SupabaseClient, orgId: string, plan: ImportPlan, actor: string | null, run: RunStamp | null = null): Promise<WriteResult> {
-  const res: WriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, cardsPlaced: 0,
+  const res: WriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, leadsFilled: 0, cardsPlaced: 0,
     alreadyRecorded: 0, rowsUnchanged: 0, createdIds: [], errors: [] }
   if (plan.problem || plan.blockedBy.length || !plan.registeredStageId) throw new Error('import is not allowed to write')
   const byLine = new Map<number, ParsedRow>(plan.read.rows.map((r) => [r.line, r]))
@@ -786,6 +797,11 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
       if (error?.code === '23505') res.alreadyRecorded++
       else if (error) err('lead_event', error)
       else res.leadEvents++
+    }
+    if (p.leadFill) {
+      // metadata only, on that one row: the keys it lacked, filled_by, filled_keys (registrations.ts fillUpdate)
+      const { error } = await db.from('ad_events').update(fillUpdate(p.leadFill, run?.id ?? FILLED_BY_LIVE)).eq('id', p.leadFill.id)
+      if (error) err('lead_fill', error); else res.leadsFilled++
     }
     if (p.place) {
       try {

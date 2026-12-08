@@ -135,6 +135,12 @@ export interface HubCyySettings {
   /** Optional override of HELD_STATUSES: booking status values that mean the call was held. */
   held_statuses?: string[]
   /**
+   * Days BEFORE the sign-up a discovery booking may be made and still count as a Choose Your Year booked call. Absent
+   * means 0 (Shane, Dec 8 2026 ~9:00 AM ET, hub-ingest inbox 018: a booking made before someone registers does not
+   * count; the person still counts as a registrant). Any value above 0 re-enables the lookback.
+   */
+  booking_lookback_days?: number
+  /**
    * Optional: the sign-up page's consent wording by time, oldest first (PageVersion). When set it REPLACES
    * CYY_PAGE_VERSIONS whole. Malformed, the Klaviyo import refuses to write and says why (readPageVersions).
    */

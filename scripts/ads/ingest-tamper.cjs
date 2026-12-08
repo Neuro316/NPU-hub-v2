@@ -143,9 +143,16 @@
 //                 a malformed value records nothing (notice_malformed) and still writes the contact and attribution;
 //                 a revocation, a suppression, do_not_contact or a grant already in force blocks it
 //   D_BOOKED_FIRST  (inbox 015, Shane) a contact whose first touch is a booking and who signs up later is a registrant:
-//                 the derivation counts them (first touch kept, registration time read) and counts a discovery booking
-//                 made before the sign-up and at most 30 days before it; countRegistrants and the scorecard rows count
-//                 them, credited to the sign-up's source, with the attribution row's q2
+//                 the derivation includes them (first touch kept, registration time read); countRegistrants and the
+//                 scorecard rows count them, credited to the sign-up's source, with the attribution row's q2
+//   D_LOOKBACK    (inbox 018, Shane Dec 8) a discovery booking made before the sign-up is a booked call only within
+//                 hub_cyy.booking_lookback_days before it; absent reads 0, so at the default it never counts (also when
+//                 the first touch is the booking); at 30 the same booking counts, 31 days before does not; after the
+//                 sign-up nothing changes
+//   O_FILL        (inbox 017) a registration record written before PR 139 (no metadata.hook) gets only the metadata keys
+//                 it lacks, plus filled_by and filled_keys, by one metadata-only update on its id in every writer; a
+//                 record with a hook gets nothing; the Klaviyo planner writes no second record; a stored Meta lead gets
+//                 only the fill (no contact, first touch, tag, consent or card)
 //   R_BOOKING_ALONE (inbox 015, Shane) a booking with no sign-up is never a registration: a contact with only a booking
 //                 (an attribution row, booked rows) is not in the derivation's people, the count or the scorecard rows
 //   R_ONCE        (inbox 015, Shane) one person through two sources is one registrant, credited to the source of the
@@ -221,7 +228,7 @@
 //   meta-field-map             an unknown question is read as q1                              {M_FIELD_MAP}
 //   workbook-source            attribution is written even when the contact has one           {W_SOURCE}
 //   workbook-consent           notice absent: the grant is recorded with a stock text         {W_CONSENT}
-//   booked-first-registered-later-counted  a booking made before the sign-up is never counted  {D_BOOKED_FIRST}
+//   booked-first-registered-later-counted  a contact whose first touch is a booking is not a registrant  {D_BOOKED_FIRST}
 //   booking-alone-counted      a contact with only a booking is a registrant                  {R_BOOKING_ALONE}
 //   registrant-counted-twice   the count counts registration rows, not persons                {R_ONCE}
 //   first-touch-overwritten-by-signup  a Meta lead writes attribution for a contact that has it {FT_SIGNUP}
@@ -231,7 +238,9 @@
 //   consent-from-browser       the webhook keeps the profile's consent text                   {K_BROWSER_TEXT}
 //   second-registration-changes-credit  the latest registration is credited, not the earliest  {O_CREDIT}
 //   other-signups-shown-to-participant  the note's route answers anyone signed in (no withStaff) {O_STAFF_ONLY}
-// TAMPER=1 reddens the sum (53).
+//   lookback-ignored           with booking_lookback_days 0, a booking before the sign-up still counts  {D_LOOKBACK}
+//   fill-in-overwrites         a fill-in replaces a metadata key the old record already had  {O_FILL}
+// TAMPER=1 reddens the sum (55).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -261,7 +270,7 @@ const TAMPERS = {
   'env-guard': [[CT, "if (project.kind === 'production') return typed === PRODUCTION_WORD ? { ok: true } : { ok: false, reason: 'production_needs_word' }",
     "if (project.kind === 'production') return { ok: true }"]],
   'zoom-direct-plan': [[ZI, 'if (!f.attribution.zoom_registrant_id && r.id) x.zoom_registrant_id = r.id', 'if (r.id) x.zoom_registrant_id = r.id']],
-  'one-lead-per-registrant': [[ZI, 'leadEvent: f.leadRecorded ? null : registrationRecord(', 'leadEvent: false ? null : registrationRecord(']],
+  'one-lead-per-registrant': [[ZI, '    leadEvent: f.leadRecorded ? null : record,', '    leadEvent: false ? null : record,']],
   'participant-match': [[ZI, 'if (ids && ids.length === 1) return', 'if (ids && ids.length >= 1) return']],
   'report-end-not-now': [[ZI, 'if (best !== -Infinity) return { end: new Date(best).toISOString(), noLeaveTimes: false }',
     'if (best !== -Infinity) return { end: new Date().toISOString(), noLeaveTimes: false }']],
@@ -294,7 +303,9 @@ const TAMPERS = {
   'workbook-consent': [[WB, "  if (!n.text) return { grant: null, skipped: 'notice_not_set', problem: null }",
     "  if (!n.text) return { grant: { channel: 'email', kind: EMAIL_CONSENT_KIND, text: 'I agree to receive emails.' }, skipped: null, problem: null }"]],
   // inbox 015: registrations
-  'booked-first-registered-later-counted': [[BE, '  return at < reg && at >= reg - ATTRIBUTION.windowDays * DAY_MS', '  return false']],
+  'booked-first-registered-later-counted': [[RG, '    const a = attrOf.get(contactId)\n', "    const a = attrOf.get(contactId)\n    if (a && a.source === 'university_booking') return\n"]],
+  'lookback-ignored': [[BE, '  return at < reg && at >= reg - days * DAY_MS', '  return at < reg && at >= reg - ATTRIBUTION.windowDays * DAY_MS']],
+  'fill-in-overwrites': [[RG, '    if (!(k in m) && v !== undefined) add[k] = v', '    if (v !== undefined) add[k] = v']],
   'booking-alone-counted': [[BE, "    if ((r.event ?? REGISTRATION_EVENT) !== REGISTRATION_EVENT || !(REGISTRATION_SOURCES as readonly string[]).includes(r.source)) continue\n", '']],
   'registrant-counted-twice': [[RG, '  const regs = registrantsOf(rows, contacts, o)\n',
     '  const regs = new Map(rows.filter((r) => isCountedRegistration(r, contacts.find((c) => c.id === r.contact_id)?.email, o)).map((r, i) => [String(i), r]))\n']],
@@ -325,6 +336,7 @@ const RED_OF = {
   'first-touch-overwritten-by-signup': ['FT_SIGNUP'], 'repeat-delivery-duplicates': ['R_REPEAT'], 'backfill-sends': ['BF_NO_SEND'],
   'staff-test-counted': ['R_STAFF'], 'consent-from-browser': ['K_BROWSER_TEXT'],
   'second-registration-changes-credit': ['O_CREDIT'], 'other-signups-shown-to-participant': ['O_STAFF_ONLY'],
+  'lookback-ignored': ['D_LOOKBACK'], 'fill-in-overwrites': ['O_FILL'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -1496,23 +1508,65 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   const REG_AT = '2026-12-05T12:00:00.000Z'
   const leadRow = (o = {}) => ({ contact_id: 'U', event: 'lead', source: 'klaviyo_cyy', at: REG_AT, external_id: 'klaviyo:01U', metadata: { hook: 'H5', utm_content: 'H5' }, ...o })
 
-  // ── D_BOOKED_FIRST ── (Shane: booked first, registered later, is a registrant and the booking counts)
+  // ── D_BOOKED_FIRST ── (015, Shane: booked first, registered later, is a REGISTRANT; 018 keeps that)
   {
-    // on main the sign-up writes the first touch, so first touch = registration time; the booking was made the day before
-    const bf = derive({ made_at: '2026-12-04T10:00:00.000Z' }, { firstTouchAt: REG_AT, registeredAt: REG_AT })
-    const bfOk = !!bf && !!bf.inserts && bf.inserts.some((r) => r.event === 'booked' && r.external_id === 'booking:BK9')
     // with a booking first touch (PR 137), the registrant is in the derivation with that first touch and the sign-up time
     const ftm = B.registrantFirstTouches([{ contact_id: 'U', first_touch_at: '2026-12-03T10:00:00Z' }], [leadRow()])
     const memberOk = ftm.size === 1 && ftm.get('U').firstTouchAt === '2026-12-03T10:00:00Z' && ftm.get('U').registeredAt === REG_AT
-    const lookOk = B.bookingInWindow('2026-12-04T10:00:00.000Z', { firstTouchAt: REG_AT, registeredAt: REG_AT })
-      && B.inLookback('2026-12-04T10:00:00.000Z', REG_AT) && B.inLookback('2026-11-05T12:00:00.000Z', REG_AT)
-    // counted, credited to the sign-up's source, with the attribution row's q2
+    // counted, credited to the sign-up's source, with the attribution row's q2, whatever the attribution row's source
     const contacts = [{ id: 'U', email: 'u@x.com' }]
     const n = RGm.countRegistrants([leadRow()], contacts)
     const t = RGm.registrationTouches(contacts, [{ contact_id: 'U', source: 'university_booking', first_touch_at: '2026-12-03T10:00:00Z', q2: 'ready_now' }], [leadRow()])
     const countOk = n.registrants === 1 && eq(n.bySource, { klaviyo_cyy: 1 }) && t.length === 1 && t[0].source === 'klaviyo_cyy' && t[0].first_touch_at === REG_AT
       && t[0].q2 === 'ready_now' && t[0].utm_content === 'H5'
-    check('D_BOOKED_FIRST', bfOk && memberOk && lookOk && countOk, { bf: bf && bf.inserts, memberOk, lookOk, n, t })
+    check('D_BOOKED_FIRST', memberOk && countOk, { memberOk, n, t })
+  }
+
+  // ── D_LOOKBACK ── (018, Shane Dec 8 ~9:00 AM ET: a booking made before the sign-up is not a booked call; one setting)
+  {
+    const BEFORE = '2026-12-04T10:00:00.000Z'
+    const plan = (person, days) => {
+      const b = DB_({ made_at: BEFORE }), cls = B.classifyBooking(b, false, DST)
+      return cls.counts ? B.planDerivedBooking(b, cls, DP(person), [], days === undefined ? DC : { ...DC, lookbackDays: days }) : null
+    }
+    const booked = (pl) => !!pl && !!pl.inserts && pl.inserts.some((r) => r.event === 'booked')
+    // the default: absent key reads 0; a booking before the sign-up is not counted, also when the first touch is the booking
+    const defOk = B.DEFAULT_BOOKING_LOOKBACK_DAYS === 0 && B.bookingLookbackDays(null) === 0 && B.bookingLookbackDays({}) === 0 && DST.lookbackDays === 0
+      && B.deriveSettings({ booking_lookback_days: 30 }, new Date(NOW)).lookbackDays === 30 && B.bookingLookbackDays({ booking_lookback_days: -1 }) === 0
+    const zeroOk = !booked(plan({ firstTouchAt: REG_AT, registeredAt: REG_AT }))
+      && !booked(plan({ firstTouchAt: '2026-12-03T10:00:00.000Z', registeredAt: REG_AT }, 0))
+      && !B.bookingInWindow(BEFORE, { firstTouchAt: '2026-12-03T10:00:00.000Z', registeredAt: REG_AT }) && !B.inLookback(BEFORE, REG_AT, 0)
+    // the switch the other way: at 30 the same booking counts; 31 days before still does not
+    const thirtyOk = booked(plan({ firstTouchAt: REG_AT, registeredAt: REG_AT }, 30)) && B.inLookback(BEFORE, REG_AT, 30)
+      && !B.inLookback('2026-11-04T11:00:00.000Z', REG_AT, 30)
+    // a booking after the sign-up counts as before
+    const afterOk = B.bookingInWindow('2026-12-06T10:00:00.000Z', { firstTouchAt: REG_AT, registeredAt: REG_AT })
+    check('D_LOOKBACK', defOk && zeroOk && thirtyOk && afterOk, { defOk, zeroOk, thirtyOk, afterOk })
+  }
+
+  // ── O_FILL ── (017 item 1: a record written before PR 139 gets only the keys it lacks)
+  {
+    const old = { id: 'EV1', metadata: { list_id: 'Ry8nWX', signup_page: '/old', other: 1 } }
+    const fresh = RGm.registrationRecord({ orgId: ORG, source: 'klaviyo_cyy', externalId: 'klaviyo:01F', at: '2026-12-05T10:00:00Z', hook: 'hook:H5', utmContent: 'H5',
+      extra: { list_id: 'NEW', signup_page: '/new', referrer: 'r' } })
+    const f = RGm.planFill(old, fresh)
+    const u = f && RGm.fillUpdate(f, 'backfill-1')
+    const pureOk = !!u && eq(Object.keys(u), ['metadata']) && u.metadata.list_id === 'Ry8nWX' && u.metadata.signup_page === '/old' && u.metadata.other === 1
+      && u.metadata.hook === 'H5' && u.metadata.utm_content === 'H5' && u.metadata.referrer === 'r' && u.metadata.filled_by === 'backfill-1'
+      && eq(u.metadata.filled_keys.slice().sort(), ['hook', 'referrer', 'utm_content'])
+      && RGm.planFill({ id: 'EV2', metadata: { hook: 'H1' } }, fresh) === null && RGm.planFill(null, fresh) === null
+    // through the Klaviyo planner: a recorded sign-up writes no second record, only the fill
+    const row = parsed({ email: 'f@x.com', profile_id: '01F', cyy_utm_content: 'H5', cyy_registered_at: '2026-12-05T10:00:00Z' })
+    const kp = K.planRow(row, ORG, facts({ leadRecorded: true, leadExisting: old, hasAttribution: true, contact: { id: 'F', tags: [], phone: null } }), NOW)
+    const kpHook = K.planRow(row, ORG, facts({ leadRecorded: true, leadExisting: { id: 'EV2', metadata: { hook: 'H1' } }, hasAttribution: true, contact: { id: 'F', tags: [], phone: null } }), NOW)
+    const kOk = kp.leadEvent === null && !!kp.leadFill && kp.leadFill.id === 'EV1' && !('list_id' in kp.leadFill.add) && kpHook.leadFill === null
+    // through the Meta planner: a stored lead gets only the fill (no contact, first touch, tag, consent or card)
+    const mp = mplan({}, { stored: true, leadExisting: { id: 'EV3', metadata: { form_id: 'OLD' } } })
+    const mOk = mp.match === 'stored' && !!mp.leadFill && mp.leadFill.add.form_id === undefined && !mp.create && !mp.attribution && !mp.tagsToAdd.length
+      && !mp.consent.length && !mp.leadEvent && !mp.place
+    const writers = ['lib/ads/klaviyo-import.ts', 'lib/ads/zoom-import.ts', 'lib/ads/meta-leads.ts', 'lib/ads/workbook.ts'].map((f) => fs.readFileSync(path.join(H.SRC, f), 'utf8'))
+    const wOk = writers.every((t) => /\.update\(fillUpdate\(p\.leadFill, [^)]*\)\)\.eq\('id', p\.leadFill\.id\)/.test(t))
+    check('O_FILL', pureOk && kOk && mOk && wOk, { u, kOk, mOk, wOk })
   }
 
   // ── R_BOOKING_ALONE ── (Shane: a booking alone never counts as a registration)

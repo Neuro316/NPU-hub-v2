@@ -250,6 +250,39 @@ export function registrationTouches(contacts: readonly RegistrantContact[], attr
   return out
 }
 
+// ─── Fill-in: records written before PR 139 (inbox 017 item 1) ─────────────────────────────────────────────────────
+
+/** A registration record already in the org for the same source id. */
+export interface ExistingLead { id: string; metadata?: unknown }
+/** The keys a fill-in adds to an existing record (only keys it lacks), with the metadata it had. */
+export interface LeadFill { id: string; base: Record<string, unknown>; add: Record<string, unknown> }
+/** The value of metadata.filled_by on a live delivery (a backfill writes its run id). */
+export const FILLED_BY_LIVE = 'live'
+
+/**
+ * Pure: the fill-in for a record written before PR 139 (no metadata.hook). Adds only the keys of the new record's
+ * metadata that the old one lacks (hook, utm_content and the source's extras); never a key already present, never
+ * contact_id, at, source or external_id. Null when there is no old record, it already has a hook, or nothing is missing.
+ */
+export function planFill(existing: ExistingLead | null | undefined, fresh: Record<string, unknown> | null | undefined): LeadFill | null {
+  if (!existing || !fresh) return null
+  const m = meta({ metadata: existing.metadata } as RegistrationRow)
+  if (typeof m.hook === 'string' && m.hook.trim()) return null
+  const add: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(meta({ metadata: fresh.metadata } as RegistrationRow))) {
+    if (!(k in m) && v !== undefined) add[k] = v
+  }
+  return Object.keys(add).length ? { id: existing.id, base: { ...m }, add } : null
+}
+
+/**
+ * Pure: the one update a fill-in makes, `update ad_events set <this> where id = fill.id`: metadata only, the old keys
+ * kept, the added keys, metadata.filled_by (the run id or 'live') and metadata.filled_keys (what the rollback removes).
+ */
+export function fillUpdate(fill: LeadFill, by: string): { metadata: Record<string, unknown> } {
+  return { metadata: { ...fill.base, ...fill.add, filled_by: by, filled_keys: Object.keys(fill.add) } }
+}
+
 // ─── The backfill's run stamp ────────────────────────────────────────────────────────────────────────────────────
 
 /** A backfill run. Its id goes on every registration record it writes, with what it wrote for that sign-up. */

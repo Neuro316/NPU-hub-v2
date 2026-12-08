@@ -34,7 +34,7 @@ import {
 import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 import { readLead, readForm, listFormLeads, type GraphLead, type GraphForm } from '@/lib/ads/meta'
-import { registrationRecord, signupTags, stampRun, type RunStamp } from '@/lib/ads/registrations'
+import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
 
 /** Tables this module writes, and RPCs it calls. Nothing else (the call-task step writes tasks, CALL_WRITE_TABLES). */
 export const META_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -239,6 +239,8 @@ export interface MetaFacts {
   enrolled: boolean
   /** this lead is already stored (its meta:<id> lead row, or an attribution row with this lead_id) */
   stored: boolean
+  /** this lead's meta:<id> registration record, when there is one (its id and metadata, for the fill-in) */
+  leadExisting?: ExistingLead | null
   consent: ConsentFacts
 }
 
@@ -271,6 +273,8 @@ export interface MetaPlan {
   consent: MetaGrant[]
   consentSkipped: string[]
   leadEvent: Record<string, unknown> | null
+  /** a stored lead whose record lacks a hook: the keys to add to it (registrations.ts planFill), or null */
+  leadFill: LeadFill | null
   place: boolean
   /** the route key that kept the card back, or null */
   placeHeld: string | null
@@ -289,8 +293,16 @@ export function planMetaLead(m: MappedLead, formName: string | null, form: Pick<
   const ad = adTags(lead)
   const base: MetaPlan = {
     leadId: lead.lead_id, formId, formName, cyy, match: 'stored', contactId: f.contact?.id ?? null, hook: ad[0], create: null, attribution: null,
-    tagsToAdd: [], tagsHeld: [], tagsWritten: [], consent: [], consentSkipped: [], leadEvent: null, place: false, placeHeld: null,
+    tagsToAdd: [], tagsHeld: [], tagsWritten: [], consent: [], consentSkipped: [], leadEvent: null, leadFill: null, place: false, placeHeld: null,
     unknownQuestions: m.unknown, existingClient: f.enrolled, duplicate: true,
+  }
+  if (f.stored && f.leadExisting) {
+    // a record written before PR 139 gets its hook and form extras filled in; nothing else is written for a stored lead
+    const leadFill = planFill(f.leadExisting, registrationRecord({
+      orgId: ctx.orgId, source: META_LEAD_SOURCE, externalId: metaExternalId(lead.lead_id), at: lead.created_time || ctx.nowIso, hook: ad[0], utmContent: null,
+      extra: { form_id: formId, form_name: formName, platform: lead.platform, ad_name: lead.ad_name ?? null, adset_name: lead.adset_name ?? null, ...(cyy ? {} : { other_form: true }) },
+    }))
+    if (leadFill) return { ...base, leadFill, duplicate: false }
   }
   if (f.stored) return base
 
@@ -356,6 +368,8 @@ export interface MetaSummary {
   held: { tags: number; cards: number; routes: string[] }
   attributionRows: number
   leadEvents: number
+  /** stored leads whose record, written before PR 139, gets its hook filled in */
+  leadsToFill: number
   cardsPlaced: number
   nothingToWrite: number
 }
@@ -363,7 +377,7 @@ export interface MetaSummary {
 /** Pure: the preview's counts. */
 export function summariseMeta(plans: MetaPlan[]): MetaSummary {
   const s: MetaSummary = { leadsRead: plans.length, newContacts: 0, matched: 0, alreadyStored: 0, cyyForms: 0, otherForms: 0, hooks: {},
-    consentByForm: {}, consentSkipped: {}, unknownQuestions: {}, held: { tags: 0, cards: 0, routes: [] }, attributionRows: 0, leadEvents: 0, cardsPlaced: 0, nothingToWrite: 0 }
+    consentByForm: {}, consentSkipped: {}, unknownQuestions: {}, held: { tags: 0, cards: 0, routes: [] }, attributionRows: 0, leadEvents: 0, leadsToFill: 0, cardsPlaced: 0, nothingToWrite: 0 }
   const routes = new Set<string>()
   for (const p of plans) {
     if (p.match === 'stored') s.alreadyStored++; else if (p.match === 'new') s.newContacts++; else s.matched++
@@ -378,6 +392,7 @@ export function summariseMeta(plans: MetaPlan[]): MetaSummary {
     ;((p.leadEvent?.metadata as any)?.held_back?.routes ?? []).forEach((r: string) => routes.add(r))
     if (p.attribution) s.attributionRows++
     if (p.leadEvent) s.leadEvents++
+    if (p.leadFill) s.leadsToFill++
     if (p.place) s.cardsPlaced++
     if (p.duplicate) s.nothingToWrite++
   }
@@ -434,6 +449,17 @@ export async function storedLeadIds(db: SupabaseClient, orgId: string, leadIds: 
   return out
 }
 
+/** The meta:<id> registration records already in the org, by lead id (id and metadata, for the fill-in). */
+export async function storedLeadRecords(db: SupabaseClient, orgId: string, leadIds: string[]): Promise<Map<string, ExistingLead>> {
+  const out = new Map<string, ExistingLead>()
+  for (const ch of chunks(Array.from(new Set(leadIds)), 200)) {
+    const ev = await db.from('ad_events').select('id, external_id, metadata').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch.map(metaExternalId))
+    if (ev.error) throw fail('ad_events', ev.error)
+    ;((ev.data ?? []) as any[]).forEach((r) => { const k = String(r.external_id).replace(/^meta:/, ''); if (!out.has(k)) out.set(k, { id: r.id, metadata: r.metadata }) })
+  }
+  return out
+}
+
 export interface LeadInput { mapped: MappedLead; form: GraphForm }
 
 /** Reads everything the plans need, for a batch of leads, and plans each. Writes nothing. */
@@ -441,6 +467,7 @@ export async function planMetaLeads(db: SupabaseClient, ctx: MetaContext, items:
   const orgId = ctx.orgId
   const cyy = cyyPipeline(ctx.pipelines)!
   const stored = await storedLeadIds(db, orgId, items.map((i) => i.mapped.lead.lead_id))
+  const records = await storedLeadRecords(db, orgId, items.map((i) => i.mapped.lead.lead_id))
   const idx = buildIndex(await liveContacts(db, orgId))
   const matched = items.map((i) => matchRow(idx, i.mapped.lead.email, i.mapped.lead.phone ?? null))
   const ids = Array.from(new Set(matched.filter(Boolean).map((c) => c!.id)))
@@ -481,6 +508,7 @@ export async function planMetaLeads(db: SupabaseClient, ctx: MetaContext, items:
     const facts: MetaFacts = {
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
       enrolled: !!l.email && enrolled.has(l.email.toLowerCase()), stored: stored.has(l.lead_id) || seen.has(l.lead_id),
+      leadExisting: seen.has(l.lead_id) ? null : records.get(l.lead_id) ?? null,
       consent: {
         emailMarketing: st?.em ?? null, emailService: st?.es ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: !!l.email && supEmail.has(l.email.toLowerCase()), suppressedSms: !!last10(l.phone) && supSms.has(last10(l.phone)),
@@ -500,6 +528,7 @@ export interface MetaWriteResult {
   tagsAdded: number
   consentGrants: number
   leadEvents: number
+  leadsFilled: number
   cardsPlaced: number
   alreadyStored: number
   /** the contacts of Choose Your Year leads written (the call-task step runs on them) */
@@ -510,11 +539,19 @@ export interface MetaWriteResult {
 /** Writes the plans, lead by lead. A lead that fails one step records the error; the rest continue. */
 export async function writeMetaPlans(db: SupabaseClient, ctx: MetaContext, plans: MetaPlan[], items: LeadInput[], actor: string | null,
   run: RunStamp | null = null): Promise<MetaWriteResult> {
-  const res: MetaWriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, cardsPlaced: 0, alreadyStored: 0, cyyContactIds: [], errors: [] }
+  const res: MetaWriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, leadsFilled: 0, cardsPlaced: 0, alreadyStored: 0, cyyContactIds: [], errors: [] }
   const byId = new Map(items.map((i) => [i.mapped.lead.lead_id, i]))
   for (const p of plans) {
     if (p.duplicate) { res.alreadyStored++; continue }
     const err = (step: string, e: { code?: string } | null) => res.errors.push({ lead: p.leadId, step, code: e?.code ?? 'unknown' })
+    if (p.match === 'stored') {
+      // a stored lead: only the fill-in, metadata only on its one record; no contact, tag, consent, card or call task
+      if (p.leadFill) {
+        const { error } = await db.from('ad_events').update(fillUpdate(p.leadFill, run?.id ?? FILLED_BY_LIVE)).eq('id', p.leadFill.id)
+        if (error) err('lead_fill', error); else res.leadsFilled++
+      }
+      continue
+    }
     const it = byId.get(p.leadId)!
     let contactId = p.contactId
     if (p.create) {

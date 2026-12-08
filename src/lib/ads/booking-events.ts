@@ -425,8 +425,9 @@ export async function writeBookingPlan(db: SupabaseClient, orgId: string, plan: 
 // makes one. A booking or purchase under any email or phone of the same person (the same-person rule), or the profile on
 // mastermind_user_id, counts for that one contact. An event counts when its own time is on or after first_touch_at (the
 // contact_attribution row, else the earliest registration) and at most ATTRIBUTION.windowDays after it. A discovery
-// booking ALSO counts when it was made before the earliest registration and at most ATTRIBUTION.windowDays before it, so
-// a contact who booked first and registered later has their booking counted (bookingInWindow).
+// booking made BEFORE the earliest registration counts only within hub_cyy.booking_lookback_days before it, and that is
+// 0 when the key is absent (Shane, Dec 8 2026 ~9:00 AM ET, inbox 018): a booking made before someone registers is not a
+// Choose Your Year booked call, though the person is a registrant (bookingInWindow).
 // WRITES: ad_events (insert; metadata that only moves forward; the one delete of an inferred held row when a no-show mark
 // arrives), contacts.tags for no_show only, the card through hub_pipeline_place. Never a contact, an attribution row,
 // consent, a task, a send or an enrollment. A contact with no Choose Your Year card gets no card from here.
@@ -437,13 +438,22 @@ export const DERIVE_WRITE_RPCS = ['hub_pipeline_place'] as const
 const norm = (x: unknown) => String(x ?? '').trim().toLowerCase()
 const DAY_MS = 86_400_000
 
-export interface DeriveSettings { discoveryTypes: string[]; heldStatuses: string[]; now: number }
+export interface DeriveSettings { discoveryTypes: string[]; heldStatuses: string[]; now: number; lookbackDays: number }
 
-/** Pure: the defaults, or hub_cyy's discovery_appointment_types and held_statuses when set. */
+/** hub_cyy.booking_lookback_days when the key is absent (Shane, Dec 8 2026, inbox 018). */
+export const DEFAULT_BOOKING_LOOKBACK_DAYS = 0
+
+/** Pure: hub_cyy.booking_lookback_days, a whole number of days from 0; absent or unreadable is the default (0). */
+export function bookingLookbackDays(s: Partial<HubCyySettings> | null | undefined): number {
+  const v = Number((s as any)?.booking_lookback_days)
+  return (s as any)?.booking_lookback_days != null && Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_BOOKING_LOOKBACK_DAYS
+}
+
+/** Pure: the defaults, or hub_cyy's discovery_appointment_types, held_statuses and booking_lookback_days when set. */
 export function deriveSettings(s: Partial<HubCyySettings> | null | undefined, now: Date): DeriveSettings {
   const types = Array.isArray(s?.discovery_appointment_types) && s!.discovery_appointment_types!.length ? s!.discovery_appointment_types! : DISCOVERY_APPOINTMENT_TYPES
   const held = Array.isArray(s?.held_statuses) ? s!.held_statuses! : HELD_STATUSES
-  return { discoveryTypes: types.map(String), heldStatuses: held.map(String), now: now.getTime() }
+  return { discoveryTypes: types.map(String), heldStatuses: held.map(String), now: now.getTime(), lookbackDays: bookingLookbackDays(s) }
 }
 
 /** Pure: a discovery call type, trimmed and case ignored. */
@@ -499,18 +509,23 @@ export interface AttributedContact {
 }
 
 /**
- * Pure: a discovery booking's time counts for this registrant: inside the window from first touch (inWindow), or made
- * before their earliest registration and at most ATTRIBUTION.windowDays before it (booked first, registered later).
+ * Pure: a discovery booking's time counts for this registrant. Made before their earliest registration: only within
+ * lookbackDays before it (hub_cyy.booking_lookback_days; 0 by default, so never). Otherwise: inside the window from first
+ * touch (inWindow). So a booking made before the sign-up never counts at the default, even when the first touch is the
+ * booking itself.
  */
-export function bookingInWindow(atIso: string | null | undefined, person: Pick<AttributedContact, 'firstTouchAt' | 'registeredAt'>): boolean {
-  return inWindow(atIso, person.firstTouchAt) || inLookback(atIso, person.registeredAt)
+export function bookingInWindow(atIso: string | null | undefined, person: Pick<AttributedContact, 'firstTouchAt' | 'registeredAt'>,
+  lookbackDays: number = DEFAULT_BOOKING_LOOKBACK_DAYS): boolean {
+  const at = Date.parse(String(atIso ?? '')), reg = Date.parse(String(person.registeredAt ?? ''))
+  if (Number.isFinite(at) && Number.isFinite(reg) && at < reg) return inLookback(atIso, person.registeredAt, lookbackDays)
+  return inWindow(atIso, person.firstTouchAt)
 }
 
-/** Pure: before the earliest registration and at most ATTRIBUTION.windowDays before it. No registration: false. */
-export function inLookback(atIso: string | null | undefined, registeredIso: string | null | undefined): boolean {
+/** Pure: before the earliest registration and at most lookbackDays before it. No registration, or 0 days: false. */
+export function inLookback(atIso: string | null | undefined, registeredIso: string | null | undefined, days: number = DEFAULT_BOOKING_LOOKBACK_DAYS): boolean {
   const at = Date.parse(String(atIso ?? '')), reg = Date.parse(String(registeredIso ?? ''))
   if (!Number.isFinite(at) || !Number.isFinite(reg)) return false
-  return at < reg && at >= reg - ATTRIBUTION.windowDays * DAY_MS
+  return at < reg && at >= reg - days * DAY_MS
 }
 
 /** A registration record as the derivation reads it. */
@@ -565,7 +580,7 @@ export interface DerivedPlan extends BookingPlan {
   heldCardStays: boolean
   noCard: boolean
 }
-interface Ctx { orgId: string; routeKeys: string[]; stageIds: Partial<Record<PipelineStageName, string>> }
+interface Ctx { orgId: string; routeKeys: string[]; stageIds: Partial<Record<PipelineStageName, string>>; lookbackDays?: number }
 
 function finish(p: Omit<DerivedPlan, 'duplicate'>): DerivedPlan {
   const duplicate = !p.inserts.length && !p.bookedPatch && !p.tagsToAdd.length && !p.move && !(p.rowPatches ?? []).length && !(p.deleteInferredHeld ?? []).length
@@ -574,7 +589,7 @@ function finish(p: Omit<DerivedPlan, 'duplicate'>): DerivedPlan {
 
 /** Pure: what one counted discovery booking writes for its attributed contact, given the rows already there. */
 export function planDerivedBooking(b: SyncBooking, cls: Extract<BookingClass, { counts: true }>, person: AttributedContact, existing: ExistingRow[], c: Ctx): DerivedPlan | null {
-  if (!bookingInWindow(b.made_at, person)) return null
+  if (!bookingInWindow(b.made_at, person, c.lookbackDays)) return null
   const ext = bookingExternalId(b.booking_id)
   const mine = existing.filter((r) => r.external_id === ext)
   const bookedRow = mine.find((r) => r.event === 'booked'), heldRow = mine.find((r) => r.event === 'held')
@@ -598,7 +613,7 @@ export function planDerivedBooking(b: SyncBooking, cls: Extract<BookingClass, { 
     if (changed) bookedPatch = { id: bookedRow.id, metadata: m }
   }
 
-  const heldIn = !!cls.held && bookingInWindow(b.starts_at, person)
+  const heldIn = !!cls.held && bookingInWindow(b.starts_at, person, c.lookbackDays)
   if (heldIn && !heldRow) inserts.push(row('held', b.starts_at, cls.held === 'inferred' ? { inferred: true, basis: 'confirmed_and_past' } : {}))
   if (heldRow && heldRow.metadata.inferred === true && cls.held === 'real') rowPatches.push({ id: heldRow.id, metadata: clearInferred(heldRow.metadata) })
   let heldCardStays = false
@@ -723,7 +738,7 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
 
   const { data: routes, error: rErr } = await db.from('campaign_routes').select('source_key').eq('org_id', orgId).eq('active', true)
   if (rErr) throw fail('campaign_routes', rErr)
-  const c: Ctx = { orgId, routeKeys: ((routes ?? []) as any[]).map((r) => String(r.source_key)), stageIds: Object.fromEntries(Array.from(cyy.stages.entries()).map(([n, s]) => [n, s.id])) }
+  const c: Ctx = { orgId, routeKeys: ((routes ?? []) as any[]).map((r) => String(r.source_key)), stageIds: Object.fromEntries(Array.from(cyy.stages.entries()).map(([n, s]) => [n, s.id])), lookbackDays: st.lookbackDays }
 
   // plan the bookings
   const want = new Set<string>()

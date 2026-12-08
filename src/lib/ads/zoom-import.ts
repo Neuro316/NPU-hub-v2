@@ -30,7 +30,7 @@ import {
 import { cyyPipeline, forwardMove, moveForward } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact, type PipelineRef } from '@/lib/pipelines/positions'
 import type { ZoomRegistrantRow, ZoomParticipantRow } from '@/lib/ads/zoom'
-import { registrationRecord, signupTags, stampRun, type RunStamp } from '@/lib/ads/registrations'
+import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
 
 /** Tables these imports write, and RPCs they call. Nothing else. */
 export const ZOOM_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -87,6 +87,8 @@ export interface RegistrantFacts {
   enrolled: boolean
   /** a registration record for this registrant (zoom:<registrant id>) is already in the org */
   leadRecorded: boolean
+  /** that record, when leadRecorded (its id and metadata, for the fill-in) */
+  leadExisting?: ExistingLead | null
 }
 
 export interface RegistrantPlan {
@@ -102,6 +104,8 @@ export interface RegistrantPlan {
   tagsWritten: string[]
   existingClient: boolean
   leadEvent: Record<string, unknown> | null
+  /** the record already there lacks a hook: the keys to add to it (registrations.ts planFill), or null */
+  leadFill: LeadFill | null
   place: boolean
 }
 
@@ -129,18 +133,20 @@ export function planRegistrant(r: ZoomRegistrantRow, index: number, orgId: strin
     if (!f.attribution.zoom_join_url && r.join_url) x.zoom_join_url = r.join_url
     fill = Object.keys(x).length ? x : null
   }
+  // the registration record: one per registrant (zoom:<registrant id>), whatever touch came first
+  const record = registrationRecord({
+    orgId, source: ZOOM_DIRECT_SOURCE, externalId: `zoom:${r.id}`, at, hook: 'organic', utmContent: null, extra: { meeting_id: meetingId },
+  })
   return {
     index, registrantId: r.id, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null,
     create, attribution, fill, tagsToAdd, tagsWritten: f.contact ? tagsToAdd : want, existingClient: f.enrolled,
-    // the registration record: one per registrant (zoom:<registrant id>), whatever touch came first
-    leadEvent: f.leadRecorded ? null : registrationRecord({
-      orgId, source: ZOOM_DIRECT_SOURCE, externalId: `zoom:${r.id}`, at, hook: 'organic', utmContent: null, extra: { meeting_id: meetingId },
-    }),
+    leadEvent: f.leadRecorded ? null : record,
+    leadFill: f.leadRecorded ? planFill(f.leadExisting, record) : null,
     place: forwardMove(f.card, 'Registered') !== null,
   }
 }
 
-export const registrantWritesNothing = (p: RegistrantPlan) => !p.create && !p.attribution && !p.fill && !p.tagsToAdd.length && !p.leadEvent && !p.place
+export const registrantWritesNothing = (p: RegistrantPlan) => !p.create && !p.attribution && !p.fill && !p.tagsToAdd.length && !p.leadEvent && !p.leadFill && !p.place
 
 export interface RegistrantSummary {
   registrantsRead: number
@@ -149,6 +155,8 @@ export interface RegistrantSummary {
   idsToFill: number
   attributionRows: number
   leadEvents: number
+  /** records already there, written before PR 139, that get their hook filled in */
+  leadsToFill: number
   cardsPlaced: number
   existingClients: number
   withoutEmail: number
@@ -157,13 +165,14 @@ export interface RegistrantSummary {
 }
 
 export function summariseRegistrants(read: number, noEmail: number, twice: number, plans: RegistrantPlan[]): RegistrantSummary {
-  const s: RegistrantSummary = { registrantsRead: read, alreadyInHub: 0, newContacts: 0, idsToFill: 0, attributionRows: 0, leadEvents: 0,
+  const s: RegistrantSummary = { registrantsRead: read, alreadyInHub: 0, newContacts: 0, idsToFill: 0, attributionRows: 0, leadEvents: 0, leadsToFill: 0,
     cardsPlaced: 0, existingClients: 0, withoutEmail: noEmail, sameEmailTwice: twice, nothingToWrite: 0 }
   for (const p of plans) {
     if (p.match === 'new') s.newContacts++; else s.alreadyInHub++
     if (p.fill) s.idsToFill++
     if (p.attribution) s.attributionRows++
     if (p.leadEvent) s.leadEvents++
+    if (p.leadFill) s.leadsToFill++
     if (p.place) s.cardsPlaced++
     if (p.existingClient) s.existingClients++
     if (registrantWritesNothing(p)) s.nothingToWrite++
@@ -210,11 +219,11 @@ export async function planRegistrantSync(db: SupabaseClient, orgId: string, meet
     ;((a.data ?? []) as any[]).forEach((r) => attr.set(r.contact_id, { zoom_registrant_id: r.zoom_registrant_id ?? null, zoom_join_url: r.zoom_join_url ?? null }))
   }
   // registration records already in the org, by registrant id (one per registrant, whichever contact)
-  const leads = new Set<string>()
+  const leads = new Map<string, ExistingLead>()
   for (const ch of chunks(usable.map((r) => `zoom:${r.id}`), 200)) {
-    const ev = await db.from('ad_events').select('external_id').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
+    const ev = await db.from('ad_events').select('id, external_id, metadata').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
     if (ev.error) throw fail('ad_events', ev.error)
-    ;((ev.data ?? []) as any[]).forEach((r) => leads.add(String(r.external_id ?? '')))
+    ;((ev.data ?? []) as any[]).forEach((r) => { if (!leads.has(String(r.external_id ?? ''))) leads.set(String(r.external_id ?? ''), { id: r.id, metadata: r.metadata }) })
   }
   const cards = await cardsFor(db, cyy.pipeline, ids)
   const enrolled = await existingClientEmails(db)
@@ -224,7 +233,7 @@ export async function planRegistrantSync(db: SupabaseClient, orgId: string, meet
     const c = matched[i]
     return planRegistrant(r, i, orgId, {
       contact: c, attribution: c ? attr.get(c.id) ?? null : null, card: c ? cards.get(c.id) ?? null : null,
-      enrolled: enrolled.has(r.email), leadRecorded: leads.has(`zoom:${r.id}`),
+      enrolled: enrolled.has(r.email), leadRecorded: leads.has(`zoom:${r.id}`), leadExisting: leads.get(`zoom:${r.id}`) ?? null,
     }, meetingId, nowIso)
   })
   const blockedBy = listeningRoutes(await activeRouteKeys(db, orgId), Array.from(new Set(plans.flatMap((p) => p.tagsWritten))),
@@ -234,14 +243,14 @@ export async function planRegistrantSync(db: SupabaseClient, orgId: string, meet
 }
 
 export interface RegistrantWriteResult {
-  contactsCreated: number; attributionRows: number; idsFilled: number; tagsAdded: number; leadEvents: number; cardsPlaced: number
+  contactsCreated: number; attributionRows: number; idsFilled: number; tagsAdded: number; leadEvents: number; leadsFilled: number; cardsPlaced: number
   alreadyRecorded: number; unchanged: number; createdIds: string[]; errors: Array<{ index: number; step: string; code: string }>
 }
 
 /** Writes the plan registrant by registrant. A failed step records the error and the rest continue. */
 export async function writeRegistrantSync(db: SupabaseClient, plan: RegistrantSyncPlan, run: RunStamp | null = null): Promise<RegistrantWriteResult> {
   if (plan.problem || plan.blockedBy.length || !plan.registeredStageId) throw new Error('registrant sync is not allowed to write')
-  const res: RegistrantWriteResult = { contactsCreated: 0, attributionRows: 0, idsFilled: 0, tagsAdded: 0, leadEvents: 0, cardsPlaced: 0,
+  const res: RegistrantWriteResult = { contactsCreated: 0, attributionRows: 0, idsFilled: 0, tagsAdded: 0, leadEvents: 0, leadsFilled: 0, cardsPlaced: 0,
     alreadyRecorded: 0, unchanged: 0, createdIds: [], errors: [] }
   for (const p of plan.plans) {
     if (registrantWritesNothing(p)) { res.unchanged++; continue }
@@ -283,6 +292,10 @@ export async function writeRegistrantSync(db: SupabaseClient, plan: RegistrantSy
       if (error?.code === '23505') res.alreadyRecorded++
       else if (error) err('lead_event', error.code)
       else res.leadEvents++
+    }
+    if (p.leadFill) {
+      const { error } = await db.from('ad_events').update(fillUpdate(p.leadFill, run?.id ?? FILLED_BY_LIVE)).eq('id', p.leadFill.id)
+      if (error) err('lead_fill', error.code); else res.leadsFilled++
     }
     if (p.place) {
       try {

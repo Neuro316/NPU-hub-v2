@@ -47,14 +47,16 @@ export interface FeedCounts {
   registrations: number
   /** sign-ups whose registration record is already there (a repeat) */
   alreadyRecorded: number
+  /** of those, records written before PR 139 that get their hook filled in (metadata keys they lack, nothing else) */
+  toFill: number
   /** active campaign routes that hold the write back; Klaviyo and Zoom write nothing while any is listed */
   blockedBy: string[]
   problem: string | null
-  wrote: { contacts: number; attribution: number; registrations: number; tags: number; consent: number; cards: number; errors: number } | null
+  wrote: { contacts: number; attribution: number; registrations: number; filled: number; tags: number; consent: number; cards: number; errors: number } | null
 }
 
 const empty = (source: FeedSource, problem: string | null = null): FeedCounts =>
-  ({ source, read: 0, staffTests: 0, newContacts: 0, matched: 0, registrations: 0, alreadyRecorded: 0, blockedBy: [], problem, wrote: null })
+  ({ source, read: 0, staffTests: 0, newContacts: 0, matched: 0, registrations: 0, alreadyRecorded: 0, toFill: 0, blockedBy: [], problem, wrote: null })
 
 /** A Klaviyo CSV export of list Ry8nWX. Consent text columns written by the browser are dropped first (page versions only). */
 export async function klaviyoFeed(db: SupabaseClient, orgId: string, csv: string, o: FeedOptions, now = new Date()): Promise<FeedCounts> {
@@ -65,10 +67,11 @@ export async function klaviyoFeed(db: SupabaseClient, orgId: string, csv: string
   const kept = o.skipStaffTests ? plan.plans.filter((p) => !staff(p.line)) : plan.plans
   const out: FeedCounts = { ...empty('klaviyo'), read: plan.plans.length + plan.read.skipped.length, staffTests: plan.plans.length - kept.length,
     newContacts: kept.filter((p) => p.match === 'new').length, matched: kept.filter((p) => p.match === 'matched').length,
-    registrations: kept.filter((p) => !!p.leadEvent).length, alreadyRecorded: kept.filter((p) => !p.leadEvent).length, blockedBy: plan.blockedBy }
+    registrations: kept.filter((p) => !!p.leadEvent).length, alreadyRecorded: kept.filter((p) => !p.leadEvent).length,
+    toFill: kept.filter((p) => !!p.leadFill).length, blockedBy: plan.blockedBy }
   if (o.dryRun || plan.blockedBy.length) return out
   const r = await writeImport(db, orgId, { ...plan, plans: kept }, null, o.run ?? null)
-  out.wrote = { contacts: r.contactsCreated, attribution: r.attributionRows, registrations: r.leadEvents, tags: r.tagsAdded, consent: r.consentGrants,
+  out.wrote = { contacts: r.contactsCreated, attribution: r.attributionRows, registrations: r.leadEvents, filled: r.leadsFilled, tags: r.tagsAdded, consent: r.consentGrants,
     cards: r.cardsPlaced, errors: r.errors.length }
   return out
 }
@@ -81,10 +84,11 @@ export async function zoomFeed(db: SupabaseClient, orgId: string, meetingId: str
   const kept = o.skipStaffTests ? plan.plans.filter((p) => !isStaffTest(emailOf.get(p.registrantId), { testEmails: o.testEmails })) : plan.plans
   const out: FeedCounts = { ...empty('zoom'), read: registrants.length, staffTests: plan.plans.length - kept.length,
     newContacts: kept.filter((p) => p.match === 'new').length, matched: kept.filter((p) => p.match === 'matched').length,
-    registrations: kept.filter((p) => !!p.leadEvent).length, alreadyRecorded: kept.filter((p) => !p.leadEvent).length, blockedBy: plan.blockedBy }
+    registrations: kept.filter((p) => !!p.leadEvent).length, alreadyRecorded: kept.filter((p) => !p.leadEvent).length,
+    toFill: kept.filter((p) => !!p.leadFill).length, blockedBy: plan.blockedBy }
   if (o.dryRun || plan.blockedBy.length) return out
   const r = await writeRegistrantSync(db, { ...plan, plans: kept }, o.run ?? null)
-  out.wrote = { contacts: r.contactsCreated, attribution: r.attributionRows, registrations: r.leadEvents, tags: r.tagsAdded, consent: 0,
+  out.wrote = { contacts: r.contactsCreated, attribution: r.attributionRows, registrations: r.leadEvents, filled: r.leadsFilled, tags: r.tagsAdded, consent: 0,
     cards: r.cardsPlaced, errors: r.errors.length }
   return out
 }
@@ -98,12 +102,13 @@ export async function metaFeed(db: SupabaseClient, orgId: string, items: LeadInp
   const kept = o.skipStaffTests ? plans.filter((p) => !isStaffTest(emailOf.get(p.leadId), { testEmails: o.testEmails })) : plans
   const out: FeedCounts = { ...empty('meta'), read: items.length, staffTests: plans.length - kept.length,
     newContacts: kept.filter((p) => p.match === 'new').length, matched: kept.filter((p) => p.match === 'matched').length,
-    registrations: kept.filter((p) => !!p.leadEvent && !p.duplicate).length, alreadyRecorded: kept.filter((p) => p.duplicate).length,
+    registrations: kept.filter((p) => !!p.leadEvent && !p.duplicate).length, alreadyRecorded: kept.filter((p) => p.duplicate || !!p.leadFill).length,
+    toFill: kept.filter((p) => !!p.leadFill).length,
     blockedBy: Array.from(new Set(kept.flatMap((p) => (p.placeHeld ? [p.placeHeld] : []))))
   }
   if (o.dryRun) return out
   const r = await writeMetaPlans(db, c.ctx, kept, items, null, o.run ?? null)
-  out.wrote = { contacts: r.contactsCreated, attribution: r.attributionRows, registrations: r.leadEvents, tags: r.tagsAdded, consent: r.consentGrants,
+  out.wrote = { contacts: r.contactsCreated, attribution: r.attributionRows, registrations: r.leadEvents, filled: r.leadsFilled, tags: r.tagsAdded, consent: r.consentGrants,
     cards: r.cardsPlaced, errors: r.errors.length }
   return out
 }

@@ -495,7 +495,7 @@ export default function ImportPage() {
                   <div className="text-sm font-semibold text-gray-800">{x.source}</div>
                   {x.problem && <div className="text-sm text-red-700">{x.problem}</div>}
                   <Blocked routes={x.blockedBy} />
-                  <Tiles items={[['Read', x.read], ['Staff tests left out', x.staffTests], ['New contacts', x.newContacts], ['Matched contacts', x.matched], ['Registrations to write', x.registrations], ['Already recorded', x.alreadyRecorded]]} />
+                  <Tiles items={[['Read', x.read], ['Staff tests left out', x.staffTests], ['New contacts', x.newContacts], ['Matched contacts', x.matched], ['Registrations to write', x.registrations], ['Already recorded', x.alreadyRecorded], ['Records to fill', x.toFill ?? 0]]} />
                 </div>
               ))}
               <WriteButton busy={busy === 'b-run'} disabled={!bCanRun || !!busy} onClick={() => bRun(true)} label={writeLabel('Run backfill')} />
@@ -505,7 +505,7 @@ export default function ImportPage() {
             <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
               <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Backfill finished, run id {bDone.run_id}</h2>
               {bDone.results.map((x: any) => (
-                <div key={x.source}>{x.source}: {x.wrote ? `contacts created ${x.wrote.contacts}, first touches ${x.wrote.attribution}, registrations ${x.wrote.registrations}, tags ${x.wrote.tags}, consent grants ${x.wrote.consent}, cards ${x.wrote.cards}, errors ${x.wrote.errors}` : `not written (${x.problem ?? (x.blockedBy?.length ? 'a route listens' : 'nothing to do')})`}</div>
+                <div key={x.source}>{x.source}: {x.wrote ? `contacts created ${x.wrote.contacts}, first touches ${x.wrote.attribution}, registrations ${x.wrote.registrations}, records filled ${x.wrote.filled ?? 0}, tags ${x.wrote.tags}, consent grants ${x.wrote.consent}, cards ${x.wrote.cards}, errors ${x.wrote.errors}` : `not written (${x.problem ?? (x.blockedBy?.length ? 'a route listens' : 'nothing to do')})`}</div>
               ))}
               <div className="text-xs text-gray-500">Keep the run id: the rollback removes exactly what this run added, by that id.</div>
             </div>
