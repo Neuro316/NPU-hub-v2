@@ -25,7 +25,7 @@
 // Only live contacts count: archived_at and merged_into_id both null. Counts only leave this file; never q1 or q2.
 import { groupPeople } from '@/lib/contacts/same-person'
 import {
-  HOOK_ROWS, countsCampaign, inWindow, isGiveawayWinner, personHook, personRevenue, ratio,
+  HOOK_ROWS, countsCampaign, inWindow, isGiveawayWinner, personHook, personRevenue,
   type CampaignLists, type HookRow, type ScoreEvent,
 } from '@/lib/ads/roi'
 
@@ -140,11 +140,13 @@ export interface OutcomeCells {
  * 'not imported' for a Google row. Costs divide by calls or enrolments, never by leads.
  */
 export function outcomeCells(c: Counts, spend: number | null | 'not imported'): OutcomeCells {
-  const cost = (d: number) => (spend === 'not imported' ? SPEND_NOT_IMPORTED : spend === null ? null : ratio(spend, d))
+  // its own division: a 0 divisor is null (a dash), never Infinity or 0
+  const per = (n: number, d: number) => (d > 0 && Number.isFinite(n) ? Math.round((n / d) * 10000) / 10000 : null)
+  const cost = (d: number) => (spend === 'not imported' ? SPEND_NOT_IMPORTED : spend === null ? null : per(spend, d))
   const waiting = typeof spend === 'number' && spend > 0 && c.leads === 0
   return {
     calls: c.calls, cost_per_call: cost(c.calls), enrolments: c.enrolments, cost_per_enrolment: cost(c.enrolments),
-    lead_to_call: waiting ? WAITING_ON_IMPORT : ratio(c.calls, c.leads), hub_leads: c.leads,
+    lead_to_call: waiting ? WAITING_ON_IMPORT : per(c.calls, c.leads), hub_leads: c.leads,
   }
 }
 
