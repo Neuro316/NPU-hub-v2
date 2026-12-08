@@ -166,6 +166,14 @@
 //   K_BROWSER_TEXT consent text never comes from the browser: the Klaviyo webhook body's cyy_email_notice and
 //                 cyy_sms_text (and email_state) are dropped, so every grant carries its page version's words; the
 //                 backfill CSV loses those two columns; a body that is not an object or has no email is refused
+//   O_CREDIT      a second registration never moves the credit: a Klaviyo sign-up then a later Meta form credits
+//                 Klaviyo (registrationTouches), and the staff note (signupsOf) lists both, earliest first, the Klaviyo
+//                 one marked credited, whatever the row order; one sign-up gives no note
+//   O_STAFF_ONLY  the "other sign-ups" note is staff only: GET /api/ads/registrations is wrapped in withStaff and pinned
+//                 with requireOrg, logs nothing; the card component reads only that route and sits on the staff contact
+//                 card; no participant-facing path (login, signup, pending, policies, /a/, /r/, the public API routes,
+//                 webhooks, the lead capture, the SMS and email senders) names the route, the component or signupsOf;
+//                 the middleware does not make /api/ads public
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
@@ -221,7 +229,9 @@
 //   backfill-sends             the feed writes while a route listens on what it writes         {BF_NO_SEND}
 //   staff-test-counted         a staff test sign-up is counted                                {R_STAFF}
 //   consent-from-browser       the webhook keeps the profile's consent text                   {K_BROWSER_TEXT}
-// TAMPER=1 reddens the sum (51).
+//   second-registration-changes-credit  the latest registration is credited, not the earliest  {O_CREDIT}
+//   other-signups-shown-to-participant  the note's route answers anyone signed in (no withStaff) {O_STAFF_ONLY}
+// TAMPER=1 reddens the sum (53).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -230,6 +240,8 @@ const CT = 'lib/ads/contract.ts', KI = 'lib/ads/klaviyo-import.ts', LS = 'lib/pi
 const BE = 'lib/ads/booking-events.ts', CTK = 'lib/ads/call-tasks.ts', MG = 'lib/ads/meta.ts', ML = 'lib/ads/meta-leads.ts'
 const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
 const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = 'lib/ads/registrant-feed.ts', ZM = 'lib/ads/zoom.ts'
+// the staff note's route, component and host card are read as text (tampers apply to them too)
+const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
@@ -290,6 +302,8 @@ const TAMPERS = {
   'repeat-delivery-duplicates': [[KI, 'leadRecorded: leads.has(klaviyoExternalId(p.row)),', 'leadRecorded: false,']],
   'backfill-sends': [[RF, '  if (o.dryRun || plan.blockedBy.length) return out', '  if (o.dryRun) return out']],
   'staff-test-counted': [[RG, '  return !isStaffTest(email, { testEmails: o.testEmails, utmSource:', '  return true || !isStaffTest(email, { testEmails: o.testEmails, utmSource:']],
+  'second-registration-changes-credit': [[RG, '    if (!had || before(r, had)) out.set(r.contact_id, r)', '    if (!had || !before(r, had)) out.set(r.contact_id, r)']],
+  'other-signups-shown-to-participant': [[OS_ROUTE, 'export const GET = withStaff(async (req: NextRequest, ctx) => {', 'export const GET = (async (req: NextRequest, ctx: any) => {']],
   'consent-from-browser': [[KW, '    if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue', '    if (!f || got.has(f)) continue']],
 }
 const RED_OF = {
@@ -310,6 +324,7 @@ const RED_OF = {
   'booked-first-registered-later-counted': ['D_BOOKED_FIRST'], 'booking-alone-counted': ['R_BOOKING_ALONE'], 'registrant-counted-twice': ['R_ONCE'],
   'first-touch-overwritten-by-signup': ['FT_SIGNUP'], 'repeat-delivery-duplicates': ['R_REPEAT'], 'backfill-sends': ['BF_NO_SEND'],
   'staff-test-counted': ['R_STAFF'], 'consent-from-browser': ['K_BROWSER_TEXT'],
+  'second-registration-changes-credit': ['O_CREDIT'], 'other-signups-shown-to-participant': ['O_STAFF_ONLY'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -327,6 +342,16 @@ for (const rel of FILES) {
   const dest = path.join(out, rel.replace(/\.ts$/, '.js'))
   fs.mkdirSync(path.dirname(dest), { recursive: true })
   fs.writeFileSync(dest, js)
+}
+const TEXT = {}
+for (const rel of [OS_ROUTE, OS_CARD, OS_HOST]) {
+  let src = fs.readFileSync(path.join(H.ROOT, rel), 'utf8').replace(/\r\n/g, '\n')
+  for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
+    if (file !== rel) continue
+    if (!src.includes(from)) { console.error(`dead anchor: ${t} in ${file}`); process.exit(2) }
+    src = src.split(from).join(to)
+  }
+  TEXT[rel] = src
 }
 const load = H.install(out)
 const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK), MGc = load(MG), M = load(ML)
@@ -1509,8 +1534,48 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const contacts = [{ id: 'P', email: 'p@x.com' }]
     const n = RGm.countRegistrants(rows, contacts), rev = RGm.countRegistrants(rows.slice().reverse(), contacts)
     const t = RGm.registrationTouches(contacts, [], rows)
-    check('R_ONCE', n.registrants === 1 && eq(n.bySource, { klaviyo_cyy: 1 }) && eq(rev, n) && eq(RGm.signupHooksOf(rows, contacts), ['H5'])
-      && t.length === 1 && t[0].source === 'klaviyo_cyy' && t[0].first_touch_at === '2026-12-05T10:00:00Z', { n, rev, t })
+    // counted once only; which registration is credited is O_CREDIT's
+    check('R_ONCE', n.registrants === 1 && Object.values(n.bySource).reduce((a, b) => a + b, 0) === 1 && eq(rev, n)
+      && RGm.signupHooksOf(rows, contacts).length === 1 && t.length === 1, { n, rev, t })
+  }
+
+  // ── O_CREDIT ── (Shane, Dec 7 9:17 PM ET: the earliest registration keeps the credit; a later one is a staff note)
+  {
+    const rows = [leadRow({ contact_id: 'Q', at: '2026-12-05T10:00:00Z', external_id: 'klaviyo:01Q' }),
+      leadRow({ contact_id: 'Q', source: 'meta_lead_form', at: '2026-12-09T15:00:00Z', external_id: 'meta:L9', metadata: { hook: 'L1', utm_content: null } })]
+    const contacts = [{ id: 'Q', email: 'q@x.com' }]
+    const t = RGm.registrationTouches(contacts, [], rows), tr = RGm.registrationTouches(contacts, [], rows.slice().reverse())
+    const note = RGm.signupsOf(rows, 'Q'), noteRev = RGm.signupsOf(rows.slice().reverse(), 'Q')
+    const one = RGm.signupsOf(rows.slice(0, 1), 'Q')
+    const ok = t.length === 1 && t[0].source === 'klaviyo_cyy' && t[0].first_touch_at === '2026-12-05T10:00:00Z' && eq(tr, t)
+      && note.length === 2 && note[0].source === 'klaviyo_cyy' && note[0].credited === true && note[0].label === 'email'
+      && note[1].source === 'meta_lead_form' && note[1].credited === false && note[1].hook === 'L1' && note[1].label === 'Meta form'
+      && eq(noteRev, note) && one.length === 0
+    check('O_CREDIT', ok, { t, note, one })
+  }
+
+  // ── O_STAFF_ONLY ── (the note is never shown to the person)
+  {
+    const strip = (x) => x.replace(/\/\/.*$/gm, '')
+    const route = strip(TEXT[OS_ROUTE]), card = strip(TEXT[OS_CARD]), host = TEXT[OS_HOST]
+    const routeOk = /export const GET = withStaff\(async/.test(route) && /requireOrg\(/.test(route) && !/console\./.test(route)
+      && /signupsOf\(/.test(route) && !/\bemail\b|\bphone\b/.test(route)
+    const cardOk = card.includes('/api/ads/registrations?contact_id=') && !/console\./.test(card)
+      && host.includes("import { OtherSignups } from '@/components/crm/other-signups'") && host.includes('<OtherSignups contactId={contactId} />')
+    const re = /\/api\/ads\/registrations|other-signups|OtherSignups|signupsOf/
+    const roots = ['src/app/login', 'src/app/signup', 'src/app/pending', 'src/app/policies', 'src/app/(public)', 'src/app/a', 'src/app/r', 'src/app/api/auth',
+      'src/app/api/twilio', 'src/app/api/webhooks', 'src/app/api/intake/route.ts', 'src/app/api/intake/meta/route.ts', 'src/app/api/email/unsubscribe',
+      'src/app/api/public', 'src/lib/marketing', 'src/lib/sms-outbox.ts', 'src/lib/notify-sms.ts', 'src/lib/sms-split.ts', 'src/lib/email']
+    const walk = (abs) => {
+      if (!fs.existsSync(abs)) return []
+      if (fs.statSync(abs).isFile()) return /\.(tsx?|html)$/.test(abs) ? [abs] : []
+      return fs.readdirSync(abs).flatMap((n) => walk(path.join(abs, n)))
+    }
+    const files = roots.flatMap((r) => walk(path.join(H.ROOT, r)))
+    const hits = files.filter((f) => re.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(H.ROOT, f))
+    const mw = fs.readFileSync(path.join(H.ROOT, 'src/lib/supabase-middleware.ts'), 'utf8')
+    const mwOk = !/['"]\/api\/ads/.test(mw)
+    check('O_STAFF_ONLY', routeOk && cardOk && files.length > 20 && !hits.length && mwOk, { routeOk, cardOk, scanned: files.length, hits, mwOk })
   }
 
   // ── FT_SIGNUP ── (a later sign-up never changes the first-touch row)

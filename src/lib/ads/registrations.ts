@@ -138,6 +138,14 @@ export function isCountedRegistration(r: RegistrationRow, email: string | null |
   return !isStaffTest(email, { testEmails: o.testEmails, utmSource: typeof m.utm_source === 'string' ? m.utm_source : null })
 }
 
+const orderKey = (r: RegistrationRow) => [Date.parse(r.at), r.source, String(r.external_id ?? '')] as const
+/** Pure: whether registration a comes before b (by at, then source, then external_id; an unreadable time sorts last). */
+export function registrationBefore(a: RegistrationRow, b: RegistrationRow): boolean {
+  const x = orderKey(a), y = orderKey(b)
+  if (x[0] !== y[0]) return (Number.isFinite(x[0]) ? x[0] : Infinity) < (Number.isFinite(y[0]) ? y[0] : Infinity)
+  return x[1] !== y[1] ? x[1] < y[1] : x[2] < y[2]
+}
+
 /**
  * Pure: THE registrants. A registrant is a distinct contact with at least one counted registration record; the record
  * credited is that contact's EARLIEST (by at, then source, then external_id, so the answer never depends on row order).
@@ -147,12 +155,7 @@ export function isCountedRegistration(r: RegistrationRow, email: string | null |
 export function registrantsOf(rows: readonly RegistrationRow[], contacts: readonly RegistrantContact[], o: CountOptions = {}): Map<string, RegistrationRow> {
   const emailOf = new Map(contacts.map((c) => [c.id, c.email ?? null]))
   const out = new Map<string, RegistrationRow>()
-  const key = (r: RegistrationRow) => [Date.parse(r.at), r.source, String(r.external_id ?? '')] as const
-  const before = (a: RegistrationRow, b: RegistrationRow) => {
-    const x = key(a), y = key(b)
-    if (x[0] !== y[0]) return (Number.isFinite(x[0]) ? x[0] : Infinity) < (Number.isFinite(y[0]) ? y[0] : Infinity)
-    return x[1] !== y[1] ? x[1] < y[1] : x[2] < y[2]
-  }
+  const before = registrationBefore
   for (const r of rows) {
     if (!isCountedRegistration(r, emailOf.get(r.contact_id), o)) continue
     const had = out.get(r.contact_id)
@@ -185,6 +188,32 @@ export function signupHooksOf(rows: readonly RegistrationRow[], contacts: readon
 }
 
 /** The attribution shape the scorecard reads (roi.ts ScoreAttribution), declared here so this file imports nothing from roi.ts. */
+// ─── The staff-only "other sign-ups" note (inbox 016) ────────────────────────────────────────────────────────────
+
+/** How the contact card names each source. */
+export const SOURCE_LABELS: Record<RegistrationSource, string> = {
+  klaviyo_cyy: 'email', zoom_direct: 'Zoom', meta_lead_form: 'Meta form', live_page: 'live page', website_workbook: 'workbook',
+}
+export interface SignupLine { at: string; source: string; label: string; hook: string; credited: boolean }
+
+/**
+ * Pure: the contact card's note, STAFF ONLY (GET /api/ads/registrations, withStaff). Every registration record of one
+ * contact, earliest first, with its date, source and hook, and which one is credited (the same registrantsOf that every
+ * count uses, so the note can never disagree with the credit). Empty unless the contact has two or more: one sign-up
+ * needs no note. Read only: it changes no credit, first-touch row, stage or count.
+ */
+export function signupsOf(rows: readonly RegistrationRow[], contactId: string): SignupLine[] {
+  const mine = rows.filter((r) => r.contact_id === contactId && (r.event ?? REGISTRATION_EVENT) === REGISTRATION_EVENT
+    && (REGISTRATION_SOURCES as readonly string[]).includes(r.source))
+  if (mine.length < 2) return []
+  const credited = registrantsOf(mine, [{ id: contactId }], { sources: REGISTRATION_SOURCES }).get(contactId) ?? null
+  return mine.slice().sort((a, b) => (registrationBefore(a, b) ? -1 : registrationBefore(b, a) ? 1 : 0)).map((r) => {
+    const m = meta(r)
+    const hook = typeof m.hook === 'string' && m.hook.trim() ? m.hook.trim() : typeof m.utm_content === 'string' && m.utm_content.trim() ? m.utm_content.trim() : 'organic'
+    return { at: r.at, source: r.source, label: SOURCE_LABELS[r.source as RegistrationSource] ?? r.source, hook, credited: r === credited }
+  })
+}
+
 export interface Touch {
   contact_id: string; source: string; first_touch_at: string
   ad_name?: string | null; adset_name?: string | null; utm_content?: string | null
