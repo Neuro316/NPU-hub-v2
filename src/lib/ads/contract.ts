@@ -159,6 +159,14 @@ export interface HubCyySettings {
    * Malformed: nothing recorded (notice_malformed), the sign-up itself is still written (readWorkbookNotice).
    */
   workbook_notice_text?: string
+  /**
+   * Optional: true turns on the Choose Your Year registrant pull, GET /api/cron/cyy-registrants every 5 minutes (Zoom
+   * registrants of meeting_id, and the last 2 days of leads of meta_form_ids). Absent or anything but true: off.
+   * Hub Ingest inbox 015. Set by a person.
+   */
+  auto_pull?: boolean
+  /** Optional: extra staff test emails, never counted as registrants and left out of the backfill (registrations.ts isStaffTest). */
+  test_emails?: string[]
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────

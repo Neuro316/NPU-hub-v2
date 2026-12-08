@@ -24,7 +24,7 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { toE164 } from '@/lib/phone'
 import {
   TAGS, SETTINGS_KEY, EMAIL_CONSENT_KIND, CONSENT_RULING_REF, META_LEAD_SOURCE, META_CONTACT_SOURCE, META_FORM_TAG_PREFIX,
-  adTags, firstTouchTags, slugPart, metaExternalId, readMetaFormIds, readMetaSmsKinds,
+  adTags, slugPart, metaExternalId, readMetaFormIds, readMetaSmsKinds,
   type MetaLead, type ConsentKind, type MetaPlatform,
 } from '@/lib/ads/contract'
 import {
@@ -34,6 +34,7 @@ import {
 import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 import { readLead, readForm, listFormLeads, type GraphLead, type GraphForm } from '@/lib/ads/meta'
+import { registrationRecord, signupTags, stampRun, type RunStamp } from '@/lib/ads/registrations'
 
 /** Tables this module writes, and RPCs it calls. Nothing else (the call-task step writes tasks, CALL_WRITE_TABLES). */
 export const META_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -238,8 +239,6 @@ export interface MetaFacts {
   enrolled: boolean
   /** this lead is already stored (its meta:<id> lead row, or an attribution row with this lead_id) */
   stored: boolean
-  /** the contact has a Choose Your Year lead row (any lead row that is not an other-form Meta lead) */
-  cyyLead: boolean
   consent: ConsentFacts
 }
 
@@ -297,7 +296,8 @@ export function planMetaLead(m: MappedLead, formName: string | null, form: Pick<
 
   const at = lead.created_time || ctx.nowIso
   const q1 = qSlug(lead.q1), q2 = qSlug(lead.q2)
-  const first = f.hasAttribution ? [] : firstTouchTags(ad, { q1: q1 ?? undefined, q2: q2 ?? undefined })
+  // the sign-up's tags: first-touch tags for a contact with no first touch, else its own hook tags (registrations.ts)
+  const first = signupTags(ad, { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)
   const campaignTag = cyy ? TAGS.campaign : `${META_FORM_TAG_PREFIX}${formId}`
   const want = Array.from(new Set([campaignTag, ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
   const have = f.contact?.tags ?? []
@@ -322,14 +322,15 @@ export function planMetaLead(m: MappedLead, formName: string | null, form: Pick<
   const placeHeld = wantsCard ? listeningRoutes(ctx.routeKeys, [], [ctx.registeredStageId!])[0] ?? null : null
   const held = Array.from(new Set([...tagsHeld.flatMap((t) => listeningRoutes(ctx.routeKeys, [t], [])), ...(placeHeld ? [placeHeld] : [])])).sort()
   const c = decideMetaConsent(lead, form, f.consent, ctx.settings.smsKinds[formId] ?? null)
-  const writeLead = cyy ? !f.cyyLead : true
-  const leadEvent = !writeLead ? null : {
-    org_id: ctx.orgId, event: 'lead', at, source: META_LEAD_SOURCE, external_id: metaExternalId(lead.lead_id),
-    metadata: {
-      form_id: formId, form_name: formName, platform: lead.platform, ...(cyy ? {} : { other_form: true }),
+  // the registration record: one per lead (meta:<lead id>), whatever touch came first; a stored lead returned above
+  const leadEvent = registrationRecord({
+    orgId: ctx.orgId, source: META_LEAD_SOURCE, externalId: metaExternalId(lead.lead_id), at, hook: ad[0], utmContent: null,
+    extra: {
+      form_id: formId, form_name: formName, platform: lead.platform, ad_name: lead.ad_name ?? null, adset_name: lead.adset_name ?? null,
+      ...(cyy ? {} : { other_form: true }),
       ...(held.length ? { stage_move_skipped: held[0], held_back: { routes: held, tags: tagsHeld, card: placeHeld ? 'Registered' : null } } : {}),
     },
-  }
+  })
   const plan: MetaPlan = {
     ...base, match: f.contact ? 'matched' : 'new', create, attribution, tagsToAdd, tagsHeld, tagsWritten: f.contact ? tagsToAdd : want,
     consent: c.grants, consentSkipped: c.skipped, leadEvent, place: wantsCard && !placeHeld, placeHeld, duplicate: false,
@@ -443,19 +444,16 @@ export async function planMetaLeads(db: SupabaseClient, ctx: MetaContext, items:
   const idx = buildIndex(await liveContacts(db, orgId))
   const matched = items.map((i) => matchRow(idx, i.mapped.lead.email, i.mapped.lead.phone ?? null))
   const ids = Array.from(new Set(matched.filter(Boolean).map((c) => c!.id)))
-  const hasAttr = new Set<string>(), cards = new Map<string, string>(), cyyLead = new Set<string>()
+  const hasAttr = new Set<string>(), cards = new Map<string, string>()
   for (const ch of chunks(ids, 200)) {
-    const [a, pos, ev] = await Promise.all([
+    const [a, pos] = await Promise.all([
       db.from('contact_attribution').select('contact_id').in('contact_id', ch),
       db.from('contact_pipeline_positions').select('contact_id, stage_id').eq('pipeline_id', cyy.pipeline.id).in('contact_id', ch),
-      db.from('ad_events').select('contact_id, metadata').eq('event', 'lead').in('contact_id', ch),
     ])
     if (a.error) throw fail('contact_attribution', a.error)
     if (pos.error) throw fail('positions', pos.error)
-    if (ev.error) throw fail('ad_events', ev.error)
     ;((a.data ?? []) as any[]).forEach((r) => hasAttr.add(r.contact_id))
     ;((pos.data ?? []) as any[]).forEach((r) => cards.set(r.contact_id, cyy.pipeline.stages.find((s) => s.id === r.stage_id)?.name ?? '?'))
-    ;((ev.data ?? []) as any[]).forEach((r) => { if (r.metadata?.other_form !== true) cyyLead.add(r.contact_id) })
   }
   const enrolled = await existingClientEmails(db)
   const supEmail = new Set<string>(), supSms = new Set<string>()
@@ -482,7 +480,7 @@ export async function planMetaLeads(db: SupabaseClient, ctx: MetaContext, items:
     const contactPhone = c ? c.phone : l.phone
     const facts: MetaFacts = {
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
-      enrolled: !!l.email && enrolled.has(l.email.toLowerCase()), stored: stored.has(l.lead_id) || seen.has(l.lead_id), cyyLead: !!c && cyyLead.has(c.id),
+      enrolled: !!l.email && enrolled.has(l.email.toLowerCase()), stored: stored.has(l.lead_id) || seen.has(l.lead_id),
       consent: {
         emailMarketing: st?.em ?? null, emailService: st?.es ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: !!l.email && supEmail.has(l.email.toLowerCase()), suppressedSms: !!last10(l.phone) && supSms.has(last10(l.phone)),
@@ -510,7 +508,8 @@ export interface MetaWriteResult {
 }
 
 /** Writes the plans, lead by lead. A lead that fails one step records the error; the rest continue. */
-export async function writeMetaPlans(db: SupabaseClient, ctx: MetaContext, plans: MetaPlan[], items: LeadInput[], actor: string | null): Promise<MetaWriteResult> {
+export async function writeMetaPlans(db: SupabaseClient, ctx: MetaContext, plans: MetaPlan[], items: LeadInput[], actor: string | null,
+  run: RunStamp | null = null): Promise<MetaWriteResult> {
   const res: MetaWriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, cardsPlaced: 0, alreadyStored: 0, cyyContactIds: [], errors: [] }
   const byId = new Map(items.map((i) => [i.mapped.lead.lead_id, i]))
   for (const p of plans) {
@@ -525,25 +524,29 @@ export async function writeMetaPlans(db: SupabaseClient, ctx: MetaContext, plans
       res.contactsCreated++
       res.tagsAdded += p.tagsWritten.length
     }
-    let firstTouch = true
+    let firstTouch = true, wroteAttr = false, tagsWrote: string[] = p.create ? p.tagsWritten : [], consentWrote = 0
     if (p.attribution) {
       const { error } = await db.from('contact_attribution').insert({ ...p.attribution, contact_id: contactId })
       if (error?.code === '23505') firstTouch = false
       else if (error) { err('attribution', error); continue }
-      else res.attributionRows++
+      else { res.attributionRows++; wroteAttr = true }
     }
     if (!p.create && p.tagsToAdd.length) {
       // first-touch tags ride only with the attribution row this run wrote
-      const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => !/^(hook|warm|q1|q2):/.test(t))
+      // (a raced first touch keeps the lead's own hook tags, as for any contact that already had one)
+      const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => !/^(q1|q2):/.test(t) && t !== TAGS.hookOrganic)
       const t = await addMissingTags(db, contactId!, add)
-      if (t.code) err('tags', { code: t.code }); else res.tagsAdded += t.added
+      if (t.code) err('tags', { code: t.code }); else { res.tagsAdded += t.added; tagsWrote = add }
     }
     for (const g of p.consent) {
-      const { error } = await db.rpc('record_consent', metaConsentArgs(g, contactId!, it.mapped.lead, p.formName, actor))
-      if (error) err(`consent_${g.channel}`, error); else res.consentGrants++
+      const args = metaConsentArgs(g, contactId!, it.mapped.lead, p.formName, actor)
+      if (run) args.p_evidence = { ...(args.p_evidence as Record<string, unknown>), run_id: run.id }
+      const { error } = await db.rpc('record_consent', args)
+      if (error) err(`consent_${g.channel}`, error); else { res.consentGrants++; consentWrote++ }
     }
     if (p.leadEvent) {
-      const { error } = await db.from('ad_events').insert({ ...p.leadEvent, contact_id: contactId })
+      const lead = stampRun(p.leadEvent, run, { contact: !!p.create, attribution: wroteAttr, tags: tagsWrote, card: p.place, consent: consentWrote })
+      const { error } = await db.from('ad_events').insert({ ...lead, contact_id: contactId })
       if (error?.code === '23505') res.alreadyStored++
       else if (error) err('lead_event', error)
       else res.leadEvents++

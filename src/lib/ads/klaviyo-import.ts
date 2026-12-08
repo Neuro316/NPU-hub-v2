@@ -26,13 +26,14 @@ import { personKeys, last10 } from '@/lib/contacts/same-person'
 import { isUsableEmail } from '@/lib/contacts/match'
 import { toE164 } from '@/lib/phone'
 import {
-  TAGS, KLAVIYO_LIST_ID, hookFromUtm, hookTags, firstTouchTags, slugPart, klaviyoExternalId, supabaseProjectOf,
+  TAGS, KLAVIYO_LIST_ID, hookFromUtm, hookTags, slugPart, klaviyoExternalId, supabaseProjectOf,
   KLAVIYO_IGNORED_COLUMNS, TEST_UTM_SOURCE, EMAIL_CONSENT_KIND, CYY_CONSENT_SOURCE, CONSENT_RULING_REF, SETTINGS_KEY,
   CYY_UNDER_BUTTON_TEXT, CYY_PRIVACY_URL, CYY_PAGE_URL, CYY_PAGE_READ_AT, KLAVIYO_CUSTOM_SOURCE, CYY_PAGE_VERSIONS,
   readPageVersions, readExtraHookCodes, pickPageVersion,
   type HookValue, type KlaviyoProfileRow, type KlaviyoEmailState, type ProjectInfo, type PageVersion, type VersionBy, type ConsentKind,
 } from '@/lib/ads/contract'
 import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
+import { registrationRecord, signupTags, stampRun, type RunStamp } from '@/lib/ads/registrations'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 
 /** Tables this module writes, and RPCs it calls. Nothing else. */
@@ -452,7 +453,8 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
   const hook = hookFromUtm(r.cyy_utm_content, cfg.extraHookCodes)
   const q1 = qSlug(r.cyy_q1_slug, r.cyy_q1), q2 = qSlug(r.cyy_q2_slug, r.cyy_q2)
   const at = isoOrNull(r.cyy_registered_at) ?? nowIso
-  const first = f.hasAttribution ? [] : firstTouchTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined })
+  // the sign-up's tags: first-touch tags for a contact with no first touch, else its own hook tags (registrations.ts)
+  const first = signupTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)
   const want = Array.from(new Set([TAGS.campaign, ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
   const have = f.contact?.tags ?? []
   const tagsToAdd = f.contact ? want.filter((t) => !have.includes(t)) : []
@@ -476,10 +478,11 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
     line: p.line, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null, hook,
     create, attribution, tagsToAdd, tagsWritten: f.contact ? tagsToAdd : want, existingClient: f.enrolled,
     consent: c.grants, consentSkipped: c.skipped,
-    leadEvent: f.leadRecorded ? null : {
-      org_id: orgId, event: 'lead', at, source: IMPORT_SOURCE, external_id: klaviyoExternalId(r),
-      metadata: { list_id: KLAVIYO_LIST_ID, signup_page: r.cyy_signup_page ?? null, referrer: r.cyy_referrer ?? null },
-    },
+    // the registration record: one per sign-up (klaviyo:<profile id or email>), whatever touch came first
+    leadEvent: f.leadRecorded ? null : registrationRecord({
+      orgId, source: IMPORT_SOURCE, externalId: klaviyoExternalId(r), at, hook, utmContent: r.cyy_utm_content,
+      extra: { list_id: KLAVIYO_LIST_ID, signup_page: r.cyy_signup_page ?? null, referrer: r.cyy_referrer ?? null, utm_source: r.cyy_utm_source ?? null },
+    }),
     place: forwardMove(f.card, 'Registered') !== null,
   }
 }
@@ -656,17 +659,20 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
 
   const hasAttr = new Set<string>(), cards = new Map<string, string>(), leads = new Set<string>()
   for (const ch of chunks(ids, 200)) {
-    const [a, pos, ev] = await Promise.all([
+    const [a, pos] = await Promise.all([
       db.from('contact_attribution').select('contact_id').in('contact_id', ch),
       db.from('contact_pipeline_positions').select('contact_id, stage_id').eq('pipeline_id', cyy.pipeline.id).in('contact_id', ch),
-      db.from('ad_events').select('contact_id, external_id').eq('event', 'lead').in('contact_id', ch),
     ])
     if (a.error) throw fail('contact_attribution', a.error)
     if (pos.error) throw fail('positions', pos.error)
-    if (ev.error) throw fail('ad_events', ev.error)
     ;((a.data ?? []) as any[]).forEach((r) => hasAttr.add(r.contact_id))
     ;((pos.data ?? []) as any[]).forEach((r) => cards.set(r.contact_id, cyy.pipeline.stages.find((s) => s.id === r.stage_id)?.name ?? '?'))
-    ;((ev.data ?? []) as any[]).forEach((r) => leads.add(`${r.contact_id}|${r.external_id ?? ''}`))
+  }
+  // registration records already in the org, by the sign-up's own id (one per sign-up per source, whichever contact)
+  for (const ch of chunks(Array.from(new Set(read.rows.map((p) => klaviyoExternalId(p.row)))), 200)) {
+    const ev = await db.from('ad_events').select('external_id').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
+    if (ev.error) throw fail('ad_events', ev.error)
+    ;((ev.data ?? []) as any[]).forEach((r) => leads.add(String(r.external_id ?? '')))
   }
   const enrolled = await existingClientEmails(db)
 
@@ -698,7 +704,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
     const contactPhone = c ? c.phone : p.phone
     const facts: RowFacts = {
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
-      enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: !!c && leads.has(`${c.id}|${klaviyoExternalId(p.row)}`),
+      enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: leads.has(klaviyoExternalId(p.row)),
       consent: {
         emailMarketing: st?.em ?? null, emailService: st?.es ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: supEmail.has(p.row.email), suppressedSms: !!last10(p.phone) && supSms.has(last10(p.phone)),
@@ -735,7 +741,7 @@ export interface WriteResult {
 }
 
 /** Writes the plan, row by row. A row that fails one step records the error and the rest of the file continues. */
-export async function writeImport(db: SupabaseClient, orgId: string, plan: ImportPlan, actor: string | null): Promise<WriteResult> {
+export async function writeImport(db: SupabaseClient, orgId: string, plan: ImportPlan, actor: string | null, run: RunStamp | null = null): Promise<WriteResult> {
   const res: WriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, cardsPlaced: 0,
     alreadyRecorded: 0, rowsUnchanged: 0, createdIds: [], errors: [] }
   if (plan.problem || plan.blockedBy.length || !plan.registeredStageId) throw new Error('import is not allowed to write')
@@ -752,26 +758,31 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
       res.createdIds.push(made.id)
       res.tagsAdded += p.tagsWritten.length
     }
-    let firstTouch = true
+    let firstTouch = true, wroteAttr = false, tagsWrote: string[] = p.create ? p.tagsWritten : [], consentWrote = 0
     if (p.attribution) {
       const { error } = await db.from('contact_attribution').insert({ ...p.attribution, contact_id: contactId })
       if (error?.code === '23505') { firstTouch = false; res.alreadyRecorded++ }
       else if (error) { err('attribution', error); continue }
-      else res.attributionRows++
+      else { res.attributionRows++; wroteAttr = true }
     }
     if (!p.create && p.tagsToAdd.length) {
       // first-touch tags ride only with the attribution row this run wrote
-      const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => t === TAGS.campaign || t === TAGS.existingClient)
+      // (a raced first touch keeps the sign-up's own hook tags, as for any contact that already had one)
+      const own = signupTags(hookTags(p.hook), {}, true)
+      const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => t === TAGS.campaign || t === TAGS.existingClient || own.includes(t))
       const t = await addMissingTags(db, contactId!, add)
-      if (t.code) err('tags', { code: t.code }); else res.tagsAdded += t.added
+      if (t.code) err('tags', { code: t.code }); else { res.tagsAdded += t.added; tagsWrote = add }
     }
     const row = byLine.get(p.line)!.row
     for (const g of p.consent) {
-      const { error } = await db.rpc('record_consent', consentArgs(g, contactId!, p.line, row, actor))
-      if (error) err(`consent_${g.channel}`, error); else res.consentGrants++
+      const args = consentArgs(g, contactId!, p.line, row, actor)
+      if (run) args.p_evidence = { ...(args.p_evidence as Record<string, unknown>), run_id: run.id }
+      const { error } = await db.rpc('record_consent', args)
+      if (error) err(`consent_${g.channel}`, error); else { res.consentGrants++; consentWrote++ }
     }
     if (p.leadEvent) {
-      const { error } = await db.from('ad_events').insert({ ...p.leadEvent, contact_id: contactId })
+      const lead = stampRun(p.leadEvent, run, { contact: !!p.create, attribution: wroteAttr, tags: tagsWrote, card: p.place, consent: consentWrote })
+      const { error } = await db.from('ad_events').insert({ ...lead, contact_id: contactId })
       if (error?.code === '23505') res.alreadyRecorded++
       else if (error) err('lead_event', error)
       else res.leadEvents++
