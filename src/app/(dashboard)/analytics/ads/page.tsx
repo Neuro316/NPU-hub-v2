@@ -11,6 +11,8 @@ import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
 import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, HOOK_ROWS, type HubAds, type AdLine, type NoLeadFlag, type WorkbookDownloads } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
+import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells } from '@/lib/ads/outcomes'
+import type { OutcomesBlock } from './export'
 
 interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null; clicks: number; link_over_clicks: number }
 interface Send {
@@ -24,6 +26,7 @@ interface Data {
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
   ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }; no_leads: NoLeadFlag[]
   workbook?: ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
+  outcomes?: OutcomesBlock
   status: { lastImportedAt: string | null; oldestDate: string | null; newestDate: string | null; lastRun: Run | null; backfillReached: string | null; backfillComplete: boolean }
   email: Send[]; truncated: boolean
   broadcasts?: BroadcastsBlock; email_in_broadcasts?: number
@@ -117,15 +120,75 @@ function SpendCells({ l }: { l: Line }) {
     </>
   )
 }
-function SpendHead({ first }: { first: string }) {
+function SpendHead({ first, outcomes }: { first: string; outcomes?: boolean }) {
   return (
     <tr className="border-b border-gray-100">
       <th className={`${TH} text-left`}>{first}</th>
+      {outcomes && <th className={`${TH} text-left`}>Source</th>}
       <th className={TH}>Spend</th><th className={TH}>Impressions</th><th className={TH}>Link CTR</th><th className={TH}>CPM</th>
       <th className={TH}>Hold rate</th><th className={TH}>Frequency (at least)</th>
       <th className={TH}>Meta-reported leads</th><th className={TH}>Cost per lead (Meta-reported)</th>
+      {outcomes && <OutcomeHead />}
     </tr>
   )
+}
+
+/**
+ * The five outcome columns (src/lib/ads/outcomes.ts): by the person's first touch, 30-day window. Help text in
+ * OUTCOME_HELP. A dash where the divisor is 0; words where the value is waiting on an import.
+ */
+function OutcomeHead() {
+  return (<>
+    <th className={TH} title={OUTCOME_HELP}>Calls booked</th><th className={TH}>Cost per call</th>
+    <th className={TH}>Enrolments</th><th className={TH}>Cost per enrolment</th><th className={TH}>Lead-to-call rate</th>
+  </>)
+}
+const OUTCOME_HELP = 'Calls booked, enrolments and lead-to-call are counted by the person\'s first touch, inside 30 days of it; a person counts once. Calls or enrolments in the range may come from people who first arrived before it, so a short range can show calls against little spend. Cost per call and per enrolment are the row\'s spend in the range over that count (a dash when it is 0). Lead-to-call is calls booked over Hub leads (persons whose first lead row is in the range); "waiting on import" when the row has spend and no Hub lead yet.'
+const words = (v: string) => <span className="text-gray-400 italic">{v}</span>
+function OutcomeTds({ o, c }: { o: OutcomesBlock | undefined; c: OutcomeCells | null | undefined }) {
+  if (!o || o.state !== 'ready') return <><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td></>
+  const z = c ?? { calls: 0, cost_per_call: null, enrolments: 0, cost_per_enrolment: null, lead_to_call: null, hub_leads: 0 }
+  const cost = (v: OutcomeCells['cost_per_call']) => (v === SPEND_NOT_IMPORTED ? words(SPEND_NOT_IMPORTED) : usd(v))
+  return (<>
+    <td className={TD}>{int(z.calls)}</td>
+    <td className={TD}>{cost(z.cost_per_call)}</td>
+    <td className={TD}>{int(z.enrolments)}</td>
+    <td className={TD}>{cost(z.cost_per_enrolment)}</td>
+    <td className={TD} title={`${z.calls} of ${z.hub_leads} Hub leads`}>{z.lead_to_call === WAITING_ON_IMPORT ? words(WAITING_ON_IMPORT) : pct(z.lead_to_call)}</td>
+  </>)
+}
+const notImported = () => <td className={TD}>{words(SPEND_NOT_IMPORTED)}</td>
+
+/**
+ * Google Ads keyword rows (one per utm_term of the person's first touch), under the Meta hook rows and never in their
+ * Total. Spend, impressions, clicks and every cost read spend not imported until a Google spend import exists.
+ */
+function GoogleRows({ o }: { o: OutcomesBlock | undefined }) {
+  if (!o || o.state !== 'ready') return null
+  return (<>
+    <tr><td colSpan={15} className="text-[10px] text-gray-500 font-medium uppercase tracking-wider px-2 pt-3 pb-1">Google Ads (not in the Total)</td></tr>
+    {o.google.length === 0
+      ? <tr><td colSpan={15} className="text-xs text-gray-400 px-2 py-1.5">No Google Ads visitor with a lead, call or enrolment in this range.</td></tr>
+      : o.google.map((g) => (
+        <tr key={g.keyword} className="border-b border-gray-50">
+          <td className={`${TD} text-left`}>{g.keyword}</td><td className={`${TD} text-left`}>Google</td>
+          {notImported()}{notImported()}{notImported()}{notImported()}
+          <td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td>
+          {notImported()}
+          <OutcomeTds o={o} c={g} />
+        </tr>
+      ))}
+  </>)
+}
+
+function OutcomeNotes({ o }: { o: OutcomesBlock | undefined }) {
+  if (!o) return null
+  if (o.state === 'unavailable') return <p className="text-[11px] mt-2" style={{ color: ERROR }}>Calls and enrolments unavailable: {o.reason}</p>
+  return (<>
+    <p className="text-[10px] text-gray-400 mt-2">{OUTCOME_HELP} Organic shows counts only. The Total sums the hook rows H0 to W1, never organic or Google. The webinar scorecard is not changed by these columns.</p>
+    <p className="text-[10px] text-gray-400 mt-1">Google Ads: a person whose first touch has utm_source google or adwords, one row per keyword (utm_term), sorted by leads. They never count in a Meta hook row, even when their utm_content looks like a hook.</p>
+    <p className="text-[10px] text-gray-400 mt-1">Waynesville Neuro Wellness: {int(o.wnw_left_out)} {o.wnw_left_out === 1 ? 'person' : 'persons'} with a lead, call or enrolment in this range left out as WNW (a card in the Waynesville Neuro Wellness pipeline). WNW needs its own view.</p>
+  </>)
 }
 
 function StatusLine({ d }: { d: Data }) {
@@ -156,6 +219,7 @@ export default function AdsDashboardPage() {
   const [running, setRunning] = useState(false)
   const [runMsg, setRunMsg] = useState<string | null>(null)
   const [lastFile, setLastFile] = useState<string | null>(null)
+  const outReady = data?.outcomes && data.outcomes.state === 'ready' ? data.outcomes : null
   const exportCsv = (which: 'hook' | 'ad' | 'broadcasts') => {
     if (!data) return
     const f = which === 'hook' ? byHookCsv(data) : which === 'ad' ? byAdCsv(data) : byBroadcastCsv(data)
@@ -253,14 +317,17 @@ export default function AdsDashboardPage() {
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
             <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">Spend by hook</p>
             <table className="w-full">
-              <thead><SpendHead first="Hook" /></thead>
+              <thead><SpendHead first="Hook" outcomes /></thead>
               <tbody>
                 {data.hooks.map((h) => (
-                  <tr key={h.row} className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>{h.row}</td><SpendCells l={h} /></tr>
+                  <tr key={h.row} className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>{h.row}</td><td className={`${TD} text-left`}>Meta</td><SpendCells l={h} /><OutcomeTds o={data.outcomes} c={outReady?.hooks[h.row]} /></tr>
                 ))}
-                <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><SpendCells l={data.totals} /></tr>
+                <tr className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>organic</td><td className={`${TD} text-left`}>Meta</td>{Array.from({ length: 8 }, (_, i) => <td key={i} className={TD}>{DASH}</td>)}<OutcomeTds o={data.outcomes} c={outReady?.organic} /></tr>
+                <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><td className={`${TD} text-left`}>Meta</td><SpendCells l={data.totals} /><OutcomeTds o={data.outcomes} c={outReady?.total} /></tr>
+                <GoogleRows o={data.outcomes} />
               </tbody>
             </table>
+            <OutcomeNotes o={data.outcomes} />
             <WorkbookLine w={data.workbook} />
             <p className="text-[11px] text-gray-500 mt-2">Left out: {usd(data.left_out.amount)} in {int(data.left_out.campaigns)} {data.left_out.campaigns === 1 ? 'campaign' : 'campaigns'} matching the exclude list ({data.settings.campaign_name_exclude.length ? data.settings.campaign_name_exclude.join(', ') : 'empty'}), {day(data.since)} to {day(data.until)}. They are in no table, total or export on this page.</p>
             <p className="text-[10px] text-gray-400 mt-1">Hold rate is 3 second video plays over impressions, for the ads that recorded plays (a dash when none did). Frequency (at least) is impressions over the sum of daily reach: a person reached on two days counts twice in that sum, so the true frequency is this or higher.</p>
@@ -283,6 +350,7 @@ export default function AdsDashboardPage() {
                     <th className={`${TH} text-left`}>Ad</th><th className={`${TH} text-left`}>Row</th><th className={`${TH} text-left`}>Ad set</th><th className={`${TH} text-left`}>Campaign</th>
                     <th className={TH}>Spend</th><th className={TH}>Impressions</th><th className={TH}>Link CTR</th><th className={TH}>Hold rate</th><th className={TH}>Frequency (at least)</th>
                     <th className={TH}>Meta-reported leads</th><th className={TH}>Cost per lead (Meta-reported)</th><th className={TH}>Days with spend</th><th className={TH}>Live</th><th className={`${TH} text-left`}>Readiness</th>
+                    <OutcomeHead />
                   </tr>
                 </thead>
                 <tbody>
@@ -302,12 +370,13 @@ export default function AdsDashboardPage() {
                       <td className={TD}>{day(a.first_day)} to {day(a.last_day)}</td>
                       <td className={TD}>{a.live === 'no recent import' ? <span className="text-gray-400 italic">no recent import</span> : a.live}</td>
                       <td className={`${TD} text-left`}>{a.marks.length ? a.marks.join(', ') : DASH}</td>
+                      <OutcomeTds o={data.outcomes} c={outReady?.ads[a.ad_id]} />
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
-            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend today or yesterday, New York time; when the newest import is more than {STALE_IMPORT_HOURS} hours old the column reads no recent import instead.</p>
+            <p className="text-[10px] text-gray-400 mt-2">Readiness says a read is possible, never what to do: Early read at {int(EARLY_READ_IMPRESSIONS)} impressions or more; Decision ready at {DECISION_LEADS} Meta-reported leads or ${DECISION_SPEND} spent; Fatigue watch at a frequency (at least) above {FATIGUE_FREQUENCY}. Live means spend today or yesterday, New York time; when the newest import is more than {STALE_IMPORT_HOURS} hours old the column reads no recent import instead. Calls booked, enrolments and lead-to-call are credited to the ad of the person&apos;s first touch (its ad_id), 30-day window.</p>
           </div>
 
           <div className="bg-white border border-gray-100 rounded-xl p-4 overflow-x-auto">
