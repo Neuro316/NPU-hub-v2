@@ -8,8 +8,9 @@
 //   - for a matched contact, the tags it lacks, except a tag an active campaign route listens on, which is held back;
 //   - contact_attribution, first touch only (only when the contact has none; never updated): source website_workbook,
 //     the five UTMs, the hook through the one hookFromUtm with hub_cyy.extra_hook_codes, and its hook tag with it;
-//   - one ad_events lead row (source website_workbook, external_id workbook:<email>) only when the contact has no lead
-//     row at all, so a person who downloads the workbook and also registers is counted once;
+//   - the registration record (src/lib/ads/registrations.ts): one ad_events lead row (source website_workbook,
+//     external_id workbook:<email>, metadata.hook and utm_content) per email, whatever touch came first; a repeat
+//     request writes none. The workbook is not a webinar registrant: the scorecard never counts this source;
 //   - email consent (marketing, express_consent) only with hub_cyy.workbook_notice_text set: the words the page showed,
 //     never a text from the request body. Nothing over a revocation, a suppression or do_not_contact.
 // Nothing sends and nothing enrolls: no enroll, send or entry-event call, no pipeline placement.
@@ -18,10 +19,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   CONSENT_RULING_REF, EMAIL_CONSENT_KIND, SETTINGS_KEY, WORKBOOK_LANDED_VIA, WORKBOOK_LEAD_SOURCE, WORKBOOK_PAGE_URL,
-  WORKBOOK_SOURCE_KEY, WORKBOOK_TAG, firstTouchTags, hookCodes, hookFromUtm, hookTags, readWorkbookNotice, workbookExternalId,
+  WORKBOOK_SOURCE_KEY, WORKBOOK_TAG, TAGS, hookCodes, hookFromUtm, hookTags, readWorkbookNotice, workbookExternalId,
   type HookValue,
 } from '@/lib/ads/contract'
 import { addMissingTags, alreadyGranted, createContact, listeningRoutes, revoked } from '@/lib/ads/klaviyo-import'
+import { registrationRecord, signupTags, planFill, fillUpdate, FILLED_BY_LIVE, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
 
 /** The tables and RPCs this path writes (K_NO_ENROLL reads these). */
 export const WORKBOOK_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -47,8 +49,10 @@ export interface WorkbookInput { email: string; first: string; last: string; utm
 export interface WorkbookFacts {
   contact: { id: string; tags: string[] } | null
   hasAttribution: boolean
-  /** the contact has any ad_events lead row */
-  anyLead: boolean
+  /** this email's registration record (workbook:<email>) is already in the org */
+  leadRecorded: boolean
+  /** that record, when leadRecorded (its id and metadata, for the fill-in) */
+  leadExisting?: ExistingLead | null
   /** consent_state reasons for email marketing and service (null for a new contact) */
   emailMarketing: string | null
   emailService: string | null
@@ -85,6 +89,8 @@ export interface WorkbookPlan {
   /** the problem with hub_cyy.workbook_notice_text, in words, or null */
   noticeProblem: string | null
   leadEvent: Record<string, unknown> | null
+  /** the record already there lacks a hook: the keys to add to it (registrations.ts planFill), or null */
+  leadFill?: LeadFill | null
 }
 
 /** Pure: the email grant, or why there is none. The text comes only from hub_cyy.workbook_notice_text. */
@@ -102,7 +108,8 @@ export function decideWorkbookConsent(f: WorkbookFacts, noticeText: unknown): { 
 /** Pure: everything one workbook request writes, given what is already there. */
 export function planWorkbook(w: WorkbookInput, f: WorkbookFacts, ctx: WorkbookCtx): WorkbookPlan {
   const hook = hookFromUtm(w.utm.utm_content, hookCodes(ctx.extraHookCodes))
-  const first = f.hasAttribution ? [] : firstTouchTags(hookTags(hook), {})
+  // the sign-up's tags: first-touch tags for a contact with no first touch, else its own hook tags (registrations.ts)
+  const first = signupTags(hookTags(hook), {}, f.hasAttribution)
   const want = Array.from(new Set([WORKBOOK_TAG, ...first]))
   const have = f.contact?.tags ?? []
   const missing = f.contact ? want.filter((t) => !have.includes(t)) : []
@@ -121,11 +128,14 @@ export function planWorkbook(w: WorkbookInput, f: WorkbookFacts, ctx: WorkbookCt
     org_id: ctx.orgId, source: WORKBOOK_LEAD_SOURCE, platform: null, ...w.utm, first_touch_at: ctx.receivedIso, landed_via: WORKBOOK_LANDED_VIA,
   }
   const c = decideWorkbookConsent(f, ctx.noticeText)
-  const leadEvent = f.anyLead ? null : {
-    org_id: ctx.orgId, event: 'lead', at: ctx.receivedIso, source: WORKBOOK_LEAD_SOURCE, external_id: workbookExternalId(w.email),
-    metadata: { page: WORKBOOK_LANDED_VIA, ...(heldRoutes.length ? { stage_move_skipped: heldRoutes[0], held_back: { routes: heldRoutes, tags: tagsHeld, card: null } } : {}) },
-  }
-  return { hook, create, attribution, tagsToAdd, tagsHeld, heldRoutes, consent: c.grant, consentSkipped: c.skipped, noticeProblem: c.problem, leadEvent }
+  const record = registrationRecord({
+    orgId: ctx.orgId, source: WORKBOOK_LEAD_SOURCE, externalId: workbookExternalId(w.email), at: ctx.receivedIso, hook, utmContent: w.utm.utm_content,
+    extra: { page: WORKBOOK_LANDED_VIA, utm_source: w.utm.utm_source ?? null,
+      ...(heldRoutes.length ? { stage_move_skipped: heldRoutes[0], held_back: { routes: heldRoutes, tags: tagsHeld, card: null } } : {}) },
+  })
+  const leadEvent = f.leadRecorded ? null : record
+  const leadFill = f.leadRecorded ? planFill(f.leadExisting, record) : null
+  return { hook, create, attribution, tagsToAdd, tagsHeld, heldRoutes, consent: c.grant, consentSkipped: c.skipped, noticeProblem: c.problem, leadEvent, leadFill }
 }
 
 /** Pure: THE record_consent arguments for the workbook's email grant. */
@@ -158,21 +168,23 @@ export async function loadWorkbookFacts(db: SupabaseClient, orgId: string, conta
   const sup = await db.from('suppressions').select('address').eq('org_id', orgId).eq('channel', 'email').is('lifted_at', null).ilike('address', email.replace(/[\\%_]/g, (c) => `\\${c}`))
   if (sup.error) throw fail('suppressions', sup.error)
   const suppressedEmail = ((sup.data ?? []) as any[]).length > 0
-  if (!contactId) return { contact: null, hasAttribution: false, anyLead: false, emailMarketing: null, emailService: null, suppressedEmail, doNotContact: false }
-  const [c, a, e, em, es] = await Promise.all([
+  const rec = await db.from('ad_events').select('id, metadata').eq('org_id', orgId).eq('event', 'lead').eq('external_id', workbookExternalId(email)).limit(1)
+  if (rec.error) throw fail('ad_events', rec.error)
+  const leadRecorded = ((rec.data ?? []) as any[]).length > 0
+  const leadExisting: ExistingLead | null = leadRecorded ? { id: (rec.data as any[])[0].id, metadata: (rec.data as any[])[0].metadata } : null
+  if (!contactId) return { contact: null, hasAttribution: false, leadRecorded, leadExisting, emailMarketing: null, emailService: null, suppressedEmail, doNotContact: false }
+  const [c, a, em, es] = await Promise.all([
     db.from('contacts').select('id, tags, do_not_contact').eq('id', contactId).maybeSingle(),
     db.from('contact_attribution').select('contact_id').eq('contact_id', contactId).limit(1),
-    db.from('ad_events').select('id').eq('contact_id', contactId).eq('event', 'lead').limit(1),
     db.rpc('consent_state', { p_contact: contactId, p_channel: 'email', p_kind: 'marketing' }),
     db.rpc('consent_state', { p_contact: contactId, p_channel: 'email', p_kind: 'service' }),
   ])
   if (c.error) throw fail('contacts', c.error)
   if (a.error) throw fail('contact_attribution', a.error)
-  if (e.error) throw fail('ad_events', e.error)
   if (em.error || es.error) throw fail('consent_state', em.error || es.error)
   return {
     contact: { id: contactId, tags: (((c.data as any)?.tags ?? []) as string[]) },
-    hasAttribution: ((a.data ?? []) as any[]).length > 0, anyLead: ((e.data ?? []) as any[]).length > 0,
+    hasAttribution: ((a.data ?? []) as any[]).length > 0, leadRecorded, leadExisting,
     emailMarketing: (em.data as any)?.reason ?? null, emailService: (es.data as any)?.reason ?? null,
     suppressedEmail, doNotContact: !!(c.data as any)?.do_not_contact,
   }
@@ -203,15 +215,16 @@ export async function writeWorkbookPlan(db: SupabaseClient, p: WorkbookPlan, con
   }
   const res: WorkbookWriteResult = { contactId: id!, created: !!p.create, attribution: 'exists', tagsAdded: p.create ? (p.create.tags as string[]).length : 0,
     tagsHeld: p.tagsHeld.length, consent: p.consentSkipped ?? 'none', lead: 'exists', errors }
-  let firstTouch = false
+  let raced = false
   if (p.attribution) {
     const { error } = await db.from('contact_attribution').insert({ ...p.attribution, contact_id: id })
-    if (!error) { firstTouch = true; res.attribution = 'written' }
-    else if (error.code !== '23505') errors.push({ step: 'attribution', code: error.code ?? 'unknown' })
+    if (!error) res.attribution = 'written'
+    else if (error.code === '23505') raced = true
+    else errors.push({ step: 'attribution', code: error.code ?? 'unknown' })
   }
   if (!p.create && p.tagsToAdd.length) {
-    // first-touch tags ride only with the attribution row this request wrote
-    const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => !/^(hook|warm|q1|q2):/.test(t))
+    // a raced first touch keeps the request's own hook tags (as for any contact that already had one), never q1 or q2
+    const add = raced ? p.tagsToAdd.filter((t) => !/^(q1|q2):/.test(t) && t !== TAGS.hookOrganic) : p.tagsToAdd
     const t = await addMissingTags(db, id!, add)
     if (t.code) errors.push({ step: 'tags', code: t.code }); else res.tagsAdded = t.added
   }
@@ -223,6 +236,10 @@ export async function writeWorkbookPlan(db: SupabaseClient, p: WorkbookPlan, con
     const { error } = await db.from('ad_events').insert({ ...p.leadEvent, contact_id: id })
     if (!error) res.lead = 'written'
     else if (error.code !== '23505') errors.push({ step: 'lead_event', code: error.code ?? 'unknown' })
+  }
+  if (p.leadFill) {
+    const { error } = await db.from('ad_events').update(fillUpdate(p.leadFill, FILLED_BY_LIVE)).eq('id', p.leadFill.id)
+    if (error) errors.push({ step: 'lead_fill', code: error.code ?? 'unknown' })
   }
   return res
 }

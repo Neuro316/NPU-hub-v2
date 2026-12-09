@@ -8,9 +8,9 @@
 //
 //   A_DEDUPE      a row matches the oldest live contact on email (or an alt email) first, then on the last 10 digits
 //                 of a phone; a match never creates a contact; the same person twice in one file is skipped
-//   A_FIRST_TOUCH the attribution row and the hook, warm and qualifier tags are written only for a contact with no
-//                 attribution; a contact that has one gets the campaign tag only; a raced attribution (23505) adds no
-//                 first-touch tag
+//   A_FIRST_TOUCH the attribution row and the qualifier tags are written only for a contact with no attribution; a
+//                 contact that has one gets the campaign tag and the sign-up's own hook tags (hook:<hook>, warm:W1), no
+//                 q1 or q2 tag and no hook:organic (inbox 015); a raced attribution (23505) adds no qualifier tag
 //   A_CONSENT     a grant only for a subscribed row or a ticked box; never over an opt-out, a suppression or
 //                 do_not_contact; never twice; the SMS reminders box is kind service under the built-in page; a contact
 //                 whose email consent was revoked (the 185 Klaviyo suppressions applied as revocations, Dec 4) gets no
@@ -51,8 +51,9 @@
 //                 overwritten, first touch untouched); one without attribution gets a zoom_direct row (platform null,
 //                 first_touch_at = registration time, ids filled) with hook:organic; no match creates the contact
 //                 (source import_zoom_cyy) then the row; a fill is written only where the column is still null
-//   Z_ONE_LEAD    a registrant writes a lead row (zoom_direct, zoom:<registrant id>) only when the contact has no lead
-//                 row at all; a Klaviyo lead keeps its one row
+//   Z_ONE_LEAD    a registrant writes its registration record (zoom_direct, zoom:<registrant id>, hook organic, no
+//                 utm_content) unless that registrant's record is already in the org; a contact with another source's
+//                 record (a Klaviyo sign-up) still gets its Zoom record (inbox 015: one record per sign-up per source)
 //   Z_MATCH       a participant is matched by email, else registrant id, else a name held by exactly one registered
 //                 contact of the campaign; an ambiguous or unknown name is unmatched, listed, never created
 //   Z_REPORT_END  open joins close at the report's latest leave_time, never at the time of the import
@@ -114,8 +115,8 @@
 //   M_PAGE_FILTER only object page, field leadgen and the configured META_PAGE_ID give a lead; another page, another field,
 //                 another object or an unset page id give none
 //   M_IDEMPOTENT  a stored lead (its meta:<id> row or an attribution row with its lead_id) plans and writes nothing; the
-//                 route checks the stored ids before calling Meta; a Choose Your Year contact with a lead row already gets no
-//                 second lead row
+//                 route checks the stored ids before calling Meta; a contact with another source's lead row still gets
+//                 this lead's own row, keyed meta:<lead id> (inbox 015)
 //   M_FORM_CAMPAIGN a lead from a form in hub_cyy.meta_form_ids gets the campaign tag and the card at Registered; any other
 //                 form gets meta_form:<form id>, no campaign tag, no card, and still its contact, attribution, lead row
 //                 (metadata.other_form) and consent; a malformed meta_form_ids or meta_form_sms_kinds is refused with the reason
@@ -131,7 +132,9 @@
 //                 placement call; a new contact is created with its tags in the INSERT (never hub_intake_contact, never a
 //                 tag UPDATE); attribution (website_workbook, platform null, the UTMs, landed_via, first_touch_at =
 //                 received, the hook through hookFromUtm with hub_cyy.extra_hook_codes) only when the contact has none;
-//                 one lead row (workbook:<email>) only when the contact has no lead row; only the five utm_ keys are read,
+//                 one registration record (workbook:<email>) unless that email's record is already in the org, also for a
+//                 contact with another source's record; a contact with a first touch gets the hook tag (inbox 015); only
+//                 the five utm_ keys are read,
 //                 trimmed and cut to 200; its success message; the holiday checklist still goes through
 //                 hub_intake_contact and its pipeline
 //   W_CONSENT     workbook email consent: hub_cyy.workbook_notice_text absent records nothing (notice_not_set); set,
@@ -139,12 +142,51 @@
 //                 and the page URL, received time and ruling as evidence; a consent text in the request body is ignored;
 //                 a malformed value records nothing (notice_malformed) and still writes the contact and attribution;
 //                 a revocation, a suppression, do_not_contact or a grant already in force blocks it
+//   D_BOOKED_FIRST  (inbox 015, Shane) a contact whose first touch is a booking and who signs up later is a registrant:
+//                 the derivation includes them (first touch kept, registration time read); countRegistrants and the
+//                 scorecard rows count them, credited to the sign-up's source, with the attribution row's q2
+//   D_LOOKBACK    (inbox 018, Shane Dec 8) a discovery booking made before the sign-up is a booked call only within
+//                 hub_cyy.booking_lookback_days before it; absent reads 0, so at the default it never counts (also when
+//                 the first touch is the booking); at 30 the same booking counts, 31 days before does not; after the
+//                 sign-up nothing changes
+//   O_FILL        (inbox 017) a registration record written before PR 139 (no metadata.hook) gets only the metadata keys
+//                 it lacks, plus filled_by and filled_keys, by one metadata-only update on its id in every writer; a
+//                 record with a hook gets nothing; the Klaviyo planner writes no second record; a stored Meta lead gets
+//                 only the fill (no contact, first touch, tag, consent or card)
+//   R_BOOKING_ALONE (inbox 015, Shane) a booking with no sign-up is never a registration: a contact with only a booking
+//                 (an attribution row, booked rows) is not in the derivation's people, the count or the scorecard rows
+//   R_ONCE        (inbox 015, Shane) one person through two sources is one registrant, credited to the source of the
+//                 EARLIEST registration; the broadcasts tile gets one sign-up for them; the scorecard one row
+//   FT_SIGNUP     a later sign-up never changes the first-touch row: a Meta lead from a contact with attribution plans no
+//                 attribution and writes no contact_attribution call, and still writes its registration record (meta:<id>,
+//                 hook from the ad name, ad name kept, no utm_content) and its hook tag
+//   R_REPEAT      the same Klaviyo sign-up delivered twice (the live webhook, or the webhook then the CSV) writes one
+//                 registration record: planImport finds klaviyo:<profile id> in the org and plans no second one, and the
+//                 write inserts no ad_events row; the first delivery's record carries source, source id, sign-up time,
+//                 hook and raw utm_content
+//   BF_NO_SEND    the backfill and the cron feed send nothing: with a route listening on a tag they write, the Zoom and
+//                 Klaviyo feeds write nothing (counts only, the route named); a dry run writes nothing; registrant-feed.ts,
+//                 the backfill route and the cron route import no call-task, send, enroll or entry-event code
+//   R_STAFF       staff tests never count: a staff domain (neuroprogeny.com, sensoriumneuro.com, a subdomain too), a
+//                 +test plus tag, hub_cyy.test_emails (case and spaces ignored) and utm_source test are not registrants;
+//                 a look-alike domain and a +t tag are
+//   K_BROWSER_TEXT consent text never comes from the browser: the Klaviyo webhook body's cyy_email_notice and
+//                 cyy_sms_text (and email_state) are dropped, so every grant carries its page version's words; the
+//                 backfill CSV loses those two columns; a body that is not an object or has no email is refused
+//   O_CREDIT      a second registration never moves the credit: a Klaviyo sign-up then a later Meta form credits
+//                 Klaviyo (registrationTouches), and the staff note (signupsOf) lists both, earliest first, the Klaviyo
+//                 one marked credited, whatever the row order; one sign-up gives no note
+//   O_STAFF_ONLY  the "other sign-ups" note is staff only: GET /api/ads/registrations is wrapped in withStaff and pinned
+//                 with requireOrg, logs nothing; the card component reads only that route and sits on the staff contact
+//                 card; no participant-facing path (login, signup, pending, policies, /a/, /r/, the public API routes,
+//                 webhooks, the lead capture, the SMS and email senders) names the route, the component or signupsOf;
+//                 the middleware does not make /api/ads public
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
 //
 //   dedupe                     the phone fallback is dropped                                 {A_DEDUPE}
-//   first-touch                first-touch tags are added even when attribution exists       {A_FIRST_TOUCH}
+//   first-touch                a contact with a first touch gets the q1 and q2 tags again     {A_FIRST_TOUCH}
 //   consent-never-downgraded   an email opt-out no longer stops a grant                       {A_CONSENT}
 //   hook-from-ad-name          W1 is not read from an ad name                                 {C_HOOK_AD}
 //   attended-threshold         exactly 10 minutes no longer counts                            {C_ATTENDED}
@@ -157,7 +199,7 @@
 //   consent-shown-text         the grant is recorded without the words the person saw         {K_SHOWN_TEXT}
 //   env-guard                  production writes without the typed word                       {Z_ENV}
 //   zoom-direct-plan           a registrant id already on the row is overwritten              {Z_DIRECT}
-//   one-lead-per-contact       a lead row is written even when the contact has one            {Z_ONE_LEAD}
+//   one-lead-per-registrant    a Zoom registrant already recorded gets a second record        {Z_ONE_LEAD}
 //   participant-match          a name held by several registered contacts still matches       {Z_MATCH}
 //   report-end-not-now         open joins close at the time of the import                     {Z_REPORT_END}
 //   attended-upgrade-only-forward  a shorter later report lowers the stored minutes           {Z_UPGRADE}
@@ -186,7 +228,19 @@
 //   meta-field-map             an unknown question is read as q1                              {M_FIELD_MAP}
 //   workbook-source            attribution is written even when the contact has one           {W_SOURCE}
 //   workbook-consent           notice absent: the grant is recorded with a stock text         {W_CONSENT}
-// TAMPER=1 reddens the sum (43).
+//   booked-first-registered-later-counted  a contact whose first touch is a booking is not a registrant  {D_BOOKED_FIRST}
+//   booking-alone-counted      a contact with only a booking is a registrant                  {R_BOOKING_ALONE}
+//   registrant-counted-twice   the count counts registration rows, not persons                {R_ONCE}
+//   first-touch-overwritten-by-signup  a Meta lead writes attribution for a contact that has it {FT_SIGNUP}
+//   repeat-delivery-duplicates the Klaviyo sign-up's record already in the org is not seen    {R_REPEAT}
+//   backfill-sends             the feed writes while a route listens on what it writes         {BF_NO_SEND}
+//   staff-test-counted         a staff test sign-up is counted                                {R_STAFF}
+//   consent-from-browser       the webhook keeps the profile's consent text                   {K_BROWSER_TEXT}
+//   second-registration-changes-credit  the latest registration is credited, not the earliest  {O_CREDIT}
+//   other-signups-shown-to-participant  the note's route answers anyone signed in (no withStaff) {O_STAFF_ONLY}
+//   lookback-ignored           with booking_lookback_days 0, a booking before the sign-up still counts  {D_LOOKBACK}
+//   fill-in-overwrites         a fill-in replaces a metadata key the old record already had  {O_FILL}
+// TAMPER=1 reddens the sum (55).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -194,10 +248,14 @@ const H = require('../agent/lib/harness.cjs')
 const CT = 'lib/ads/contract.ts', KI = 'lib/ads/klaviyo-import.ts', LS = 'lib/pipelines/live-show.ts', ZI = 'lib/ads/zoom-import.ts'
 const BE = 'lib/ads/booking-events.ts', CTK = 'lib/ads/call-tasks.ts', MG = 'lib/ads/meta.ts', ML = 'lib/ads/meta-leads.ts'
 const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
-const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
+const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = 'lib/ads/registrant-feed.ts', ZM = 'lib/ads/zoom.ts'
+// the staff note's route, component and host card are read as text (tampers apply to them too)
+const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
+const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
-  'first-touch': [[KI, 'const first = f.hasAttribution ? [] : firstTouchTags(', 'const first = firstTouchTags(']],
+  'first-touch': [[KI, 'const first = signupTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)',
+    'const first = signupTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined }, false)']],
   'consent-never-downgraded': [[KI, "    else if (revoked(f.emailMarketing) || revoked(f.emailService)) skipped.push('email:opted_out')\n", '']],
   'hook-from-ad-name': [[CT, 'const AD_NAME_HOOK = /^NP_Live_(H[0-7]|W1)(?:_|$)/i', 'const AD_NAME_HOOK = /^NP_Live_(H[0-7])(?:_|$)/i']],
   'attended-threshold': [[CT, 'attended: minutes >= ATTENDED_MIN_MINUTES', 'attended: minutes > ATTENDED_MIN_MINUTES']],
@@ -212,7 +270,7 @@ const TAMPERS = {
   'env-guard': [[CT, "if (project.kind === 'production') return typed === PRODUCTION_WORD ? { ok: true } : { ok: false, reason: 'production_needs_word' }",
     "if (project.kind === 'production') return { ok: true }"]],
   'zoom-direct-plan': [[ZI, 'if (!f.attribution.zoom_registrant_id && r.id) x.zoom_registrant_id = r.id', 'if (r.id) x.zoom_registrant_id = r.id']],
-  'one-lead-per-contact': [[ZI, 'leadEvent: f.anyLead ? null : {', 'leadEvent: false ? null : {']],
+  'one-lead-per-registrant': [[ZI, '    leadEvent: f.leadRecorded ? null : record,', '    leadEvent: false ? null : record,']],
   'participant-match': [[ZI, 'if (ids && ids.length === 1) return', 'if (ids && ids.length >= 1) return']],
   'report-end-not-now': [[ZI, 'if (best !== -Infinity) return { end: new Date(best).toISOString(), noLeaveTimes: false }',
     'if (best !== -Infinity) return { end: new Date().toISOString(), noLeaveTimes: false }']],
@@ -244,13 +302,27 @@ const TAMPERS = {
   'workbook-source': [[WB, '  const attribution = f.hasAttribution ? null : {', '  const attribution = {']],
   'workbook-consent': [[WB, "  if (!n.text) return { grant: null, skipped: 'notice_not_set', problem: null }",
     "  if (!n.text) return { grant: { channel: 'email', kind: EMAIL_CONSENT_KIND, text: 'I agree to receive emails.' }, skipped: null, problem: null }"]],
+  // inbox 015: registrations
+  'booked-first-registered-later-counted': [[RG, '    const a = attrOf.get(contactId)\n', "    const a = attrOf.get(contactId)\n    if (a && a.source === 'university_booking') return\n"]],
+  'lookback-ignored': [[BE, '  return at < reg && at >= reg - days * DAY_MS', '  return at < reg && at >= reg - ATTRIBUTION.windowDays * DAY_MS']],
+  'fill-in-overwrites': [[RG, '    if (!(k in m) && v !== undefined) add[k] = v', '    if (v !== undefined) add[k] = v']],
+  'booking-alone-counted': [[BE, "    if ((r.event ?? REGISTRATION_EVENT) !== REGISTRATION_EVENT || !(REGISTRATION_SOURCES as readonly string[]).includes(r.source)) continue\n", '']],
+  'registrant-counted-twice': [[RG, '  const regs = registrantsOf(rows, contacts, o)\n',
+    '  const regs = new Map(rows.filter((r) => isCountedRegistration(r, contacts.find((c) => c.id === r.contact_id)?.email, o)).map((r, i) => [String(i), r]))\n']],
+  'first-touch-overwritten-by-signup': [[ML, '  const attribution = f.hasAttribution ? null : {', '  const attribution = {']],
+  'repeat-delivery-duplicates': [[KI, 'leadRecorded: leads.has(klaviyoExternalId(p.row)),', 'leadRecorded: false,']],
+  'backfill-sends': [[RF, '  if (o.dryRun || plan.blockedBy.length) return out', '  if (o.dryRun) return out']],
+  'staff-test-counted': [[RG, '  return !isStaffTest(email, { testEmails: o.testEmails, utmSource:', '  return true || !isStaffTest(email, { testEmails: o.testEmails, utmSource:']],
+  'second-registration-changes-credit': [[RG, '    if (!had || before(r, had)) out.set(r.contact_id, r)', '    if (!had || !before(r, had)) out.set(r.contact_id, r)']],
+  'other-signups-shown-to-participant': [[OS_ROUTE, 'export const GET = withStaff(async (req: NextRequest, ctx) => {', 'export const GET = (async (req: NextRequest, ctx: any) => {']],
+  'consent-from-browser': [[KW, '    if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue', '    if (!f || got.has(f)) continue']],
 }
 const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
   'hook-from-ad-name': ['C_HOOK_AD'], 'attended-threshold': ['C_ATTENDED'], 'stayed-to-end': ['C_STAYED'],
   'klaviyo-row-mapping': ['K_MAPPING'], 'hook-from-utm': ['K_HOOK_UTM'], 'import-never-enrolls': ['K_NO_ENROLL'], 'giveaway-eligible': ['K_GIVEAWAY'],
   'test-profile-skipped': ['K_TEST_PROFILE'], 'consent-shown-text': ['K_SHOWN_TEXT'],
-  'env-guard': ['Z_ENV'], 'zoom-direct-plan': ['Z_DIRECT'], 'one-lead-per-contact': ['Z_ONE_LEAD'], 'participant-match': ['Z_MATCH'],
+  'env-guard': ['Z_ENV'], 'zoom-direct-plan': ['Z_DIRECT'], 'one-lead-per-registrant': ['Z_ONE_LEAD'], 'participant-match': ['Z_MATCH'],
   'report-end-not-now': ['Z_REPORT_END'], 'attended-upgrade-only-forward': ['Z_UPGRADE'],
   'events-auth': ['E_AUTH'], 'booking-contact-resolve': ['B_RESOLVE'], 'booking-event-map': ['B_MAP'], 'stage-move-skipped-on-route': ['B_SKIP'],
   'call-task-eligibility': ['T_ELIG'], 'call-queue-order': ['T_ORDER'], 'call-outcome-effects': ['T_OUTCOME'],
@@ -260,6 +332,11 @@ const RED_OF = {
   'meta-verify': ['M_VERIFY'], 'meta-signature': ['M_SIGNATURE'], 'meta-page-filter': ['M_PAGE_FILTER'], 'meta-idempotent': ['M_IDEMPOTENT'],
   'meta-form-campaign': ['M_FORM_CAMPAIGN'], 'meta-consent-shown': ['M_CONSENT_SHOWN'], 'meta-field-map': ['M_FIELD_MAP'],
   'workbook-source': ['W_SOURCE'], 'workbook-consent': ['W_CONSENT'],
+  'booked-first-registered-later-counted': ['D_BOOKED_FIRST'], 'booking-alone-counted': ['R_BOOKING_ALONE'], 'registrant-counted-twice': ['R_ONCE'],
+  'first-touch-overwritten-by-signup': ['FT_SIGNUP'], 'repeat-delivery-duplicates': ['R_REPEAT'], 'backfill-sends': ['BF_NO_SEND'],
+  'staff-test-counted': ['R_STAFF'], 'consent-from-browser': ['K_BROWSER_TEXT'],
+  'second-registration-changes-credit': ['O_CREDIT'], 'other-signups-shown-to-participant': ['O_STAFF_ONLY'],
+  'lookback-ignored': ['D_LOOKBACK'], 'fill-in-overwrites': ['O_FILL'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -278,9 +355,19 @@ for (const rel of FILES) {
   fs.mkdirSync(path.dirname(dest), { recursive: true })
   fs.writeFileSync(dest, js)
 }
+const TEXT = {}
+for (const rel of [OS_ROUTE, OS_CARD, OS_HOST]) {
+  let src = fs.readFileSync(path.join(H.ROOT, rel), 'utf8').replace(/\r\n/g, '\n')
+  for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
+    if (file !== rel) continue
+    if (!src.includes(from)) { console.error(`dead anchor: ${t} in ${file}`); process.exit(2) }
+    src = src.split(from).join(to)
+  }
+  TEXT[rel] = src
+}
 const load = H.install(out)
 const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK), MGc = load(MG), M = load(ML)
-const W = load(WB), LC = load(LCF)
+const W = load(WB), LC = load(LCF), RGm = load(RG), KWm = load(KW), RFm = load(RF)
 
 
 const rows = []
@@ -302,7 +389,8 @@ async function wrun(o = {}) {
     campaign_routes: (o.routes || []).map((k) => ({ org_id: ORG, active: true, source_key: k })),
     suppressions: o.suppressed ? [{ org_id: ORG, channel: 'email', lifted_at: null, address: 'ana@example.com' }] : [],
     contact_attribution: o.hasAttribution ? [{ contact_id: 'E' }] : [],
-    ad_events: o.anyLead ? [{ id: 'L1', contact_id: 'E', event: 'lead' }] : [],
+    ad_events: o.leadRecorded ? [{ id: 'L1', org_id: ORG, contact_id: 'E', event: 'lead', external_id: 'workbook:ana@example.com' }]
+      : o.otherLead ? [{ id: 'L2', org_id: ORG, contact_id: 'E', event: 'lead', external_id: 'klaviyo:01ANA' }] : [],
   }
   const db = H.stubDb(data, { rpc: (name, args) => (name === 'consent_state' ? { data: { reason: (o.reasons || {})[args.p_kind] ?? null }, error: null } : undefined) })
   let r
@@ -319,7 +407,7 @@ const parsed = (row, line = 2, phone = null) => ({ line, phone, row: { email_sta
 // Zoom fixtures (drawing 12:50 ET = 17:50Z)
 const MEET = '99911122233'
 const REG = { id: 'RG1', email: 'zed@x.com', first_name: 'Zed', last_name: 'Ray', create_time: '2026-12-04T15:00:00Z', join_url: 'https://zoom.us/w/99911122233?tk=abc' }
-const rfacts = (o = {}) => ({ contact: null, attribution: null, card: null, enrolled: false, anyLead: false, ...o })
+const rfacts = (o = {}) => ({ contact: null, attribution: null, card: null, enrolled: false, leadRecorded: false, ...o })
 const pj = (a, b, o = {}) => ({ line: 2, name: null, email: 'e@x.com', registrant_id: null, join_time: `2026-12-15T${a}:00.000Z`, leave_time: b ? `2026-12-15T${b}:00.000Z` : null, ...o })
 const SET = { drawingTime: '2026-12-15T17:50:00Z', end: '2026-12-15T18:30:00.000Z', meetingId: MEET, orgId: ORG }
 const STAGE_ROWS = [['stage-cyy-registered', 'Registered'], ['stage-cyy-contacted', 'Contacted'], ['stage-cyy-attended', 'Attended'], ['stage-cyy-stayed-to-end', 'Stayed to End'],
@@ -347,7 +435,7 @@ const GLEAD = (o = {}) => ({ id: '9001', created_time: '2026-12-05T15:00:00.000Z
   is_organic: false, checkboxes: [{ key: 'sms_ok', checked: true }], ...o })
 const MSET = { formIds: ['777'], smsKinds: { '777': 'service' } }
 const MCTX = (o = {}) => ({ orgId: ORG, settings: MSET, routeKeys: [], registeredStageId: 'S0', nowIso: NOW, ...o })
-const mfacts = (o = {}) => ({ contact: null, hasAttribution: false, card: null, enrolled: false, stored: false, cyyLead: false, consent: noConsent, ...o })
+const mfacts = (o = {}) => ({ contact: null, hasAttribution: false, card: null, enrolled: false, stored: false, consent: noConsent, ...o })
 const mplan = (g = {}, f = {}, c = {}, form = MFORM) => M.planMetaLead(M.mapLead(GLEAD(g), form), form.name, form, mfacts(f), MCTX(c))
 const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amount_refunded_cents: 0, status: 'succeeded', description: 'Paywall: capacity-protocol',
   paid_at: '2026-12-12T10:00:00.000Z', created_at: '2026-12-12T10:00:00.000Z', ...o })
@@ -376,8 +464,10 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const existing = { id: 'E', email: 'p@x.com', phone: null, tags: ['sensorium'], created_at: '2020-01-01T00:00:00Z' }
     const had = K.planRow(parsed(row), ORG, facts({ contact: existing, hasAttribution: true }), NOW)
     const fresh = K.planRow(parsed(row), ORG, facts({ contact: existing, hasAttribution: false }), NOW)
-    const isFirst = (t) => /^(hook|warm|q1|q2):/.test(t)
+    const isFirst = (t) => /^(q1|q2):/.test(t)
     const want = ['Choose Your Year Dec 15', 'hook:H3', 'q1:trusting-my-own-decisions', 'q2:ready-now']
+    // inbox 015: an organic sign-up adds no hook:organic to a contact that already has a first touch
+    const organicHad = K.planRow(parsed({ email: 'p@x.com' }), ORG, facts({ contact: existing, hasAttribution: true }), NOW)
     // a raced attribution: the insert answers 23505, and no first-touch tag is added
     const db = H.stubDb({ contacts: [{ id: 'E', tags: ['sensorium'] }] }, {
       table: (t, ops) => (t === 'contact_attribution' && ops.some((o) => o[0] === 'insert') ? { data: null, error: { code: '23505' } } : undefined),
@@ -386,10 +476,11 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     await K.writeImport(db, ORG, plan, null)
     const upd = db.calls.find((c) => c.table === 'contacts' && c.ops.some((o) => o[0] === 'update'))
     const written = upd ? upd.ops.find((o) => o[0] === 'update')[1][0].tags : []
-    check('A_FIRST_TOUCH', had.attribution === null && eq(had.tagsToAdd, ['Choose Your Year Dec 15']) && !had.tagsWritten.some(isFirst)
+    check('A_FIRST_TOUCH', had.attribution === null && eq(had.tagsToAdd, ['Choose Your Year Dec 15', 'hook:H3']) && !had.tagsWritten.some(isFirst)
+      && eq(organicHad.tagsToAdd, ['Choose Your Year Dec 15'])
       && fresh.attribution && fresh.attribution.source === 'klaviyo_cyy' && fresh.attribution.q2 === 'ready-now' && want.every((t) => fresh.tagsToAdd.includes(t))
-      && !written.some(isFirst) && written.includes('Choose Your Year Dec 15'),
-    { had: had.tagsToAdd, fresh: fresh.tagsToAdd, raced: written })
+      && !written.some(isFirst) && written.includes('Choose Your Year Dec 15') && written.includes('hook:H3'),
+    { had: had.tagsToAdd, organicHad: organicHad.tagsToAdd, fresh: fresh.tagsToAdd, raced: written })
   }
 
   // ── A_CONSENT ──
@@ -763,11 +854,13 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   // ── Z_ONE_LEAD ──
   {
     const E = { id: 'E', email: 'zed@x.com', phone: null, tags: [], created_at: '2020-01-01T00:00:00Z' }
-    const had = Z.planRegistrant(REG, 0, ORG, rfacts({ contact: E, attribution: { zoom_registrant_id: 'RG1', zoom_join_url: 'u' }, anyLead: true }), MEET, NOW)
+    const had = Z.planRegistrant(REG, 0, ORG, rfacts({ contact: E, attribution: { zoom_registrant_id: 'RG1', zoom_join_url: 'u' }, leadRecorded: true }), MEET, NOW)
+    // a contact with a first touch and another source's record (a Klaviyo sign-up): this registrant's record still comes
     const none = Z.planRegistrant(REG, 0, ORG, rfacts({ contact: E, attribution: { zoom_registrant_id: 'RG1', zoom_join_url: 'u' } }), MEET, NOW)
     const fresh = Z.planRegistrant(REG, 0, ORG, rfacts(), MEET, NOW)
     check('Z_ONE_LEAD', had.leadEvent === null && !!none.leadEvent && none.leadEvent.event === 'lead' && none.leadEvent.source === 'zoom_direct'
-      && none.leadEvent.external_id === 'zoom:RG1' && none.leadEvent.at === '2026-12-04T15:00:00.000Z' && !!fresh.leadEvent,
+      && none.leadEvent.external_id === 'zoom:RG1' && none.leadEvent.at === '2026-12-04T15:00:00.000Z' && !!fresh.leadEvent
+      && none.leadEvent.metadata.hook === 'organic' && none.leadEvent.metadata.utm_content === null && !none.tagsToAdd.includes('hook:organic'),
     { had: had.leadEvent, none: none.leadEvent && none.leadEvent.external_id })
   }
 
@@ -1255,13 +1348,13 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
   // ── M_IDEMPOTENT ──
   {
     const old = { id: 'E', email: 'mia@x.com', phone: '+18285550177', tags: ['Choose Your Year Dec 15', 'hook:H3'], created_at: '2020-01-01T00:00:00Z' }
-    const stored = mplan({}, { contact: old, hasAttribution: true, stored: true, cyyLead: true })
+    const stored = mplan({}, { contact: old, hasAttribution: true, stored: true })
     const storedNew = mplan({}, { stored: true })
     const db = H.stubDb({})
     const r = await M.writeMetaPlans(db, { registeredStageId: 'S0' }, [stored, storedNew], [{ mapped: M.mapLead(GLEAD(), MFORM), form: MFORM }], null)
     const nothing = stored.duplicate && storedNew.duplicate && !stored.leadEvent && !storedNew.create && !stored.consent.length && db.calls.length === 0 && r.alreadyStored === 2
-    // a Choose Your Year contact with a lead row already (a Klaviyo sign-up) gets no second lead row; an other-form lead is keyed on its own id
-    const oneLead = mplan({}, { contact: old, hasAttribution: true, cyyLead: true }).leadEvent === null && mplan({}, { contact: old, hasAttribution: true }).leadEvent !== null
+    // inbox 015: a contact with another source's lead row (a Klaviyo sign-up) still gets this lead's own row, keyed on its id
+    const oneLead = mplan({}, { contact: old, hasAttribution: true }).leadEvent !== null && mplan({}, { contact: old, hasAttribution: true }).leadEvent.external_id === 'meta:9001'
       && mplan({}, {}).leadEvent.external_id === 'meta:9001'
     // the route asks which leads are stored before it calls Meta, and answers 200 for a repeat
     const iStored = mroute.indexOf('storedLeadIds('), iFetch = mroute.indexOf('fetchLeads(')
@@ -1364,13 +1457,16 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
       && !!nl && nl.source === 'website_workbook' && nl.external_id === 'workbook:ana@example.com' && nl.event === 'lead'
       && n.r.placed === 'none' && !def.pipelineId && !def.stageName && LC.okMessageFor('np-cyy-workbook') === 'Thank you. Your workbook is ready.'
       && LC.okMessageFor('holiday-checklist') === 'Thank you. Your checklist is ready.' && LC.okMessageFor('nope') === 'Thank you. Your checklist is ready.'
-    // the hook reads hub_cyy.extra_hook_codes; attribution only when none exists; one lead row per contact
+    // the hook reads hub_cyy.extra_hook_codes; attribution only when none exists (the hook tag still comes, inbox 015);
+    // one registration record per email: none when it is already there, one when only another source's is
     const extra = await wrun({ body: wbody({ utm: { utm_content: 'Spring_Dec10' } }), hub: { extra_hook_codes: ['spring_dec10'] } })
     const has = await wrun({ contact: WCONTACT, hasAttribution: true })
-    const led = await wrun({ contact: WCONTACT, anyLead: true })
+    const led = await wrun({ contact: WCONTACT, leadRecorded: true })
+    const other = await wrun({ contact: WCONTACT, otherLead: true })
     const firstOk = extra.ins('contacts')[0]?.tags?.includes('hook:spring_dec10') && !has.ins('contact_attribution').length
-      && eq(has.upd('contacts').filter((u) => u.tags).map((u) => u.tags), [['Choose Your Year workbook']]) && has.ins('ad_events').length === 1
+      && eq(has.upd('contacts').filter((u) => u.tags).map((u) => u.tags), [['Choose Your Year workbook', 'hook:H3']]) && has.ins('ad_events').length === 1
       && !led.ins('ad_events').length && led.ins('contact_attribution').length === 1
+      && other.ins('ad_events').length === 1 && other.ins('ad_events')[0].metadata.hook === 'H3' && other.ins('ad_events')[0].metadata.utm_content === 'H3'
     // other sources unchanged: the holiday checklist still creates through hub_intake_contact and adds its tag after
     const hv = LC.validateLead({ source: 'holiday-checklist', name: 'Ana Rivera', email: 'ana@example.com', phone: '', resource: 'x' }, 'https://waynesvilleneuro.com')
     const hdb = H.stubDb({}, { rpc: (name) => (name === 'hub_intake_contact' ? { data: 'NEW', error: null } : undefined) })
@@ -1403,9 +1499,226 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     ])
     const blockedOk = eq(blocked.map((x) => String(x.r.note ?? "").match(/consent=(\S+)/)?.[1]), ['opted_out', 'opted_out', 'suppressed', 'do_not_contact', 'already_granted'])
       && blocked.every((x) => !x.rpcs.some((c) => c.rpc === 'record_consent'))
-    const pure = W.decideWorkbookConsent({ contact: null, hasAttribution: false, anyLead: false, emailMarketing: null, emailService: null, suppressedEmail: false, doNotContact: false }, undefined)
+    const pure = W.decideWorkbookConsent({ contact: null, hasAttribution: false, leadRecorded: false, emailMarketing: null, emailService: null, suppressedEmail: false, doNotContact: false }, undefined)
     check('W_CONSENT', setOk && absentOk && badOk && blockedOk && pure.grant === null && pure.skipped === 'notice_not_set',
       { setOk, absentOk, badOk, blockedOk, pure, args: a, notes: blocked.map((x) => x.r.note) })
+  }
+
+  // ═══ inbox 015: every Choose Your Year sign-up is a registrant; the registration record ═══
+  const REG_AT = '2026-12-05T12:00:00.000Z'
+  const leadRow = (o = {}) => ({ contact_id: 'U', event: 'lead', source: 'klaviyo_cyy', at: REG_AT, external_id: 'klaviyo:01U', metadata: { hook: 'H5', utm_content: 'H5' }, ...o })
+
+  // ── D_BOOKED_FIRST ── (015, Shane: booked first, registered later, is a REGISTRANT; 018 keeps that)
+  {
+    // with a booking first touch (PR 137), the registrant is in the derivation with that first touch and the sign-up time
+    const ftm = B.registrantFirstTouches([{ contact_id: 'U', first_touch_at: '2026-12-03T10:00:00Z' }], [leadRow()])
+    const memberOk = ftm.size === 1 && ftm.get('U').firstTouchAt === '2026-12-03T10:00:00Z' && ftm.get('U').registeredAt === REG_AT
+    // counted, credited to the sign-up's source, with the attribution row's q2, whatever the attribution row's source
+    const contacts = [{ id: 'U', email: 'u@x.com' }]
+    const n = RGm.countRegistrants([leadRow()], contacts)
+    const t = RGm.registrationTouches(contacts, [{ contact_id: 'U', source: 'university_booking', first_touch_at: '2026-12-03T10:00:00Z', q2: 'ready_now' }], [leadRow()])
+    const countOk = n.registrants === 1 && eq(n.bySource, { klaviyo_cyy: 1 }) && t.length === 1 && t[0].source === 'klaviyo_cyy' && t[0].first_touch_at === REG_AT
+      && t[0].q2 === 'ready_now' && t[0].utm_content === 'H5'
+    check('D_BOOKED_FIRST', memberOk && countOk, { memberOk, n, t })
+  }
+
+  // ── D_LOOKBACK ── (018, Shane Dec 8 ~9:00 AM ET: a booking made before the sign-up is not a booked call; one setting)
+  {
+    const BEFORE = '2026-12-04T10:00:00.000Z'
+    const plan = (person, days) => {
+      const b = DB_({ made_at: BEFORE }), cls = B.classifyBooking(b, false, DST)
+      return cls.counts ? B.planDerivedBooking(b, cls, DP(person), [], days === undefined ? DC : { ...DC, lookbackDays: days }) : null
+    }
+    const booked = (pl) => !!pl && !!pl.inserts && pl.inserts.some((r) => r.event === 'booked')
+    // the default: absent key reads 0; a booking before the sign-up is not counted, also when the first touch is the booking
+    const defOk = B.DEFAULT_BOOKING_LOOKBACK_DAYS === 0 && B.bookingLookbackDays(null) === 0 && B.bookingLookbackDays({}) === 0 && DST.lookbackDays === 0
+      && B.deriveSettings({ booking_lookback_days: 30 }, new Date(NOW)).lookbackDays === 30 && B.bookingLookbackDays({ booking_lookback_days: -1 }) === 0
+    const zeroOk = !booked(plan({ firstTouchAt: REG_AT, registeredAt: REG_AT }))
+      && !booked(plan({ firstTouchAt: '2026-12-03T10:00:00.000Z', registeredAt: REG_AT }, 0))
+      && !B.bookingInWindow(BEFORE, { firstTouchAt: '2026-12-03T10:00:00.000Z', registeredAt: REG_AT }) && !B.inLookback(BEFORE, REG_AT, 0)
+    // the switch the other way: at 30 the same booking counts; 31 days before still does not
+    const thirtyOk = booked(plan({ firstTouchAt: REG_AT, registeredAt: REG_AT }, 30)) && B.inLookback(BEFORE, REG_AT, 30)
+      && !B.inLookback('2026-11-04T11:00:00.000Z', REG_AT, 30)
+    // a booking after the sign-up counts as before
+    const afterOk = B.bookingInWindow('2026-12-06T10:00:00.000Z', { firstTouchAt: REG_AT, registeredAt: REG_AT })
+    check('D_LOOKBACK', defOk && zeroOk && thirtyOk && afterOk, { defOk, zeroOk, thirtyOk, afterOk })
+  }
+
+  // ── O_FILL ── (017 item 1: a record written before PR 139 gets only the keys it lacks)
+  {
+    const old = { id: 'EV1', metadata: { list_id: 'Ry8nWX', signup_page: '/old', other: 1 } }
+    const fresh = RGm.registrationRecord({ orgId: ORG, source: 'klaviyo_cyy', externalId: 'klaviyo:01F', at: '2026-12-05T10:00:00Z', hook: 'hook:H5', utmContent: 'H5',
+      extra: { list_id: 'NEW', signup_page: '/new', referrer: 'r' } })
+    const f = RGm.planFill(old, fresh)
+    const u = f && RGm.fillUpdate(f, 'backfill-1')
+    const pureOk = !!u && eq(Object.keys(u), ['metadata']) && u.metadata.list_id === 'Ry8nWX' && u.metadata.signup_page === '/old' && u.metadata.other === 1
+      && u.metadata.hook === 'H5' && u.metadata.utm_content === 'H5' && u.metadata.referrer === 'r' && u.metadata.filled_by === 'backfill-1'
+      && eq(u.metadata.filled_keys.slice().sort(), ['hook', 'referrer', 'utm_content'])
+      && RGm.planFill({ id: 'EV2', metadata: { hook: 'H1' } }, fresh) === null && RGm.planFill(null, fresh) === null
+    // through the Klaviyo planner: a recorded sign-up writes no second record, only the fill
+    const row = parsed({ email: 'f@x.com', profile_id: '01F', cyy_utm_content: 'H5', cyy_registered_at: '2026-12-05T10:00:00Z' })
+    const kp = K.planRow(row, ORG, facts({ leadRecorded: true, leadExisting: old, hasAttribution: true, contact: { id: 'F', tags: [], phone: null } }), NOW)
+    const kpHook = K.planRow(row, ORG, facts({ leadRecorded: true, leadExisting: { id: 'EV2', metadata: { hook: 'H1' } }, hasAttribution: true, contact: { id: 'F', tags: [], phone: null } }), NOW)
+    const kOk = kp.leadEvent === null && !!kp.leadFill && kp.leadFill.id === 'EV1' && !('list_id' in kp.leadFill.add) && kpHook.leadFill === null
+    // through the Meta planner: a stored lead gets only the fill (no contact, first touch, tag, consent or card)
+    const mp = mplan({}, { stored: true, leadExisting: { id: 'EV3', metadata: { form_id: 'OLD' } } })
+    const mOk = mp.match === 'stored' && !!mp.leadFill && mp.leadFill.add.form_id === undefined && !mp.create && !mp.attribution && !mp.tagsToAdd.length
+      && !mp.consent.length && !mp.leadEvent && !mp.place
+    const writers = ['lib/ads/klaviyo-import.ts', 'lib/ads/zoom-import.ts', 'lib/ads/meta-leads.ts', 'lib/ads/workbook.ts'].map((f) => fs.readFileSync(path.join(H.SRC, f), 'utf8'))
+    const wOk = writers.every((t) => /\.update\(fillUpdate\(p\.leadFill, [^)]*\)\)\.eq\('id', p\.leadFill\.id\)/.test(t))
+    check('O_FILL', pureOk && kOk && mOk && wOk, { u, kOk, mOk, wOk })
+  }
+
+  // ── R_BOOKING_ALONE ── (Shane: a booking alone never counts as a registration)
+  {
+    const booked = [{ contact_id: 'V', event: 'booked', source: 'university', at: '2026-12-03T10:00:00Z', external_id: 'booking:B1' },
+      { contact_id: 'V', event: 'booked', source: 'hub_booking_sync', at: '2026-12-03T10:00:00Z', external_id: 'booking:B1' },
+      { contact_id: 'V', event: 'lead', source: 'university_booking', at: '2026-12-03T10:00:00Z', external_id: 'booking:B1' }]
+    const attr = [{ contact_id: 'V', source: 'university_booking', first_touch_at: '2026-12-03T10:00:00Z' }]
+    const ftm = B.registrantFirstTouches(attr, booked)
+    const n = RGm.countRegistrants(booked, [{ id: 'V', email: 'v@x.com' }], { sources: RGm.REGISTRATION_SOURCES })
+    const t = RGm.registrationTouches([{ id: 'V', email: 'v@x.com' }], attr, booked)
+    check('R_BOOKING_ALONE', ftm.size === 0 && n.registrants === 0 && t.length === 0, { ftm: Array.from(ftm.keys()), n, t })
+  }
+
+  // ── R_ONCE ── (Shane: one person through Klaviyo and Zoom is one registrant; the earliest registration is credited)
+  {
+    const rows = [leadRow({ contact_id: 'P', source: 'zoom_direct', at: '2026-12-06T10:00:00Z', external_id: 'zoom:Z1', metadata: { hook: 'organic', utm_content: null } }),
+      leadRow({ contact_id: 'P', at: '2026-12-05T10:00:00Z', external_id: 'klaviyo:01P' })]
+    const contacts = [{ id: 'P', email: 'p@x.com' }]
+    const n = RGm.countRegistrants(rows, contacts), rev = RGm.countRegistrants(rows.slice().reverse(), contacts)
+    const t = RGm.registrationTouches(contacts, [], rows)
+    // counted once only; which registration is credited is O_CREDIT's
+    check('R_ONCE', n.registrants === 1 && Object.values(n.bySource).reduce((a, b) => a + b, 0) === 1 && eq(rev, n)
+      && RGm.signupHooksOf(rows, contacts).length === 1 && t.length === 1, { n, rev, t })
+  }
+
+  // ── O_CREDIT ── (Shane, Dec 7 9:17 PM ET: the earliest registration keeps the credit; a later one is a staff note)
+  {
+    const rows = [leadRow({ contact_id: 'Q', at: '2026-12-05T10:00:00Z', external_id: 'klaviyo:01Q' }),
+      leadRow({ contact_id: 'Q', source: 'meta_lead_form', at: '2026-12-09T15:00:00Z', external_id: 'meta:L9', metadata: { hook: 'L1', utm_content: null } })]
+    const contacts = [{ id: 'Q', email: 'q@x.com' }]
+    const t = RGm.registrationTouches(contacts, [], rows), tr = RGm.registrationTouches(contacts, [], rows.slice().reverse())
+    const note = RGm.signupsOf(rows, 'Q'), noteRev = RGm.signupsOf(rows.slice().reverse(), 'Q')
+    const one = RGm.signupsOf(rows.slice(0, 1), 'Q')
+    const ok = t.length === 1 && t[0].source === 'klaviyo_cyy' && t[0].first_touch_at === '2026-12-05T10:00:00Z' && eq(tr, t)
+      && note.length === 2 && note[0].source === 'klaviyo_cyy' && note[0].credited === true && note[0].label === 'email'
+      && note[1].source === 'meta_lead_form' && note[1].credited === false && note[1].hook === 'L1' && note[1].label === 'Meta form'
+      && eq(noteRev, note) && one.length === 0
+    check('O_CREDIT', ok, { t, note, one })
+  }
+
+  // ── O_STAFF_ONLY ── (the note is never shown to the person)
+  {
+    const strip = (x) => x.replace(/\/\/.*$/gm, '')
+    const route = strip(TEXT[OS_ROUTE]), card = strip(TEXT[OS_CARD]), host = TEXT[OS_HOST]
+    const routeOk = /export const GET = withStaff\(async/.test(route) && /requireOrg\(/.test(route) && !/console\./.test(route)
+      && /signupsOf\(/.test(route) && !/\bemail\b|\bphone\b/.test(route)
+    const cardOk = card.includes('/api/ads/registrations?contact_id=') && !/console\./.test(card)
+      && host.includes("import { OtherSignups } from '@/components/crm/other-signups'") && host.includes('<OtherSignups contactId={contactId} />')
+    const re = /\/api\/ads\/registrations|other-signups|OtherSignups|signupsOf/
+    const roots = ['src/app/login', 'src/app/signup', 'src/app/pending', 'src/app/policies', 'src/app/(public)', 'src/app/a', 'src/app/r', 'src/app/api/auth',
+      'src/app/api/twilio', 'src/app/api/webhooks', 'src/app/api/intake/route.ts', 'src/app/api/intake/meta/route.ts', 'src/app/api/email/unsubscribe',
+      'src/app/api/public', 'src/lib/marketing', 'src/lib/sms-outbox.ts', 'src/lib/notify-sms.ts', 'src/lib/sms-split.ts', 'src/lib/email']
+    const walk = (abs) => {
+      if (!fs.existsSync(abs)) return []
+      if (fs.statSync(abs).isFile()) return /\.(tsx?|html)$/.test(abs) ? [abs] : []
+      return fs.readdirSync(abs).flatMap((n) => walk(path.join(abs, n)))
+    }
+    const files = roots.flatMap((r) => walk(path.join(H.ROOT, r)))
+    const hits = files.filter((f) => re.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(H.ROOT, f))
+    const mw = fs.readFileSync(path.join(H.ROOT, 'src/lib/supabase-middleware.ts'), 'utf8')
+    const mwOk = !/['"]\/api\/ads/.test(mw)
+    check('O_STAFF_ONLY', routeOk && cardOk && files.length > 20 && !hits.length && mwOk, { routeOk, cardOk, scanned: files.length, hits, mwOk })
+  }
+
+  // ── FT_SIGNUP ── (a later sign-up never changes the first-touch row)
+  {
+    const old = { id: 'E', email: 'mia@x.com', phone: '+18285550177', tags: ['sensorium'], created_at: '2020-01-01T00:00:00Z' }
+    const p = mplan({}, { contact: old, hasAttribution: true })
+    const fdb = H.stubDb({})
+    await M.writeMetaPlans(fdb, { registeredStageId: 'S0' }, [p], [{ mapped: M.mapLead(GLEAD(), MFORM), form: MFORM }], null)
+    const lead = fdb.calls.find((c) => c.table === 'ad_events' && c.ops.some((o) => o[0] === 'insert'))
+    const row = lead ? lead.ops.find((o) => o[0] === 'insert')[1][0] : null
+    const planOk = p.attribution === null && !!p.leadEvent && p.leadEvent.external_id === 'meta:9001' && p.leadEvent.source === 'meta_lead_form'
+      && p.leadEvent.at === '2026-12-05T15:00:00.000Z' && p.leadEvent.metadata.hook === 'H3' && p.leadEvent.metadata.utm_content === null
+      && p.leadEvent.metadata.ad_name === 'NP_Live_H3_cold_video' && p.tagsToAdd.includes('hook:H3') && !p.tagsToAdd.some((t) => /^(q1|q2):/.test(t))
+    const writeOk = !fdb.calls.some((c) => c.table === 'contact_attribution') && !!row && row.contact_id === 'E'
+    check('FT_SIGNUP', planOk && writeOk, { attribution: p.attribution, lead: p.leadEvent, tags: p.tagsToAdd, tables: fdb.calls.map((c) => c.table || c.rpc) })
+  }
+
+  // ── R_REPEAT ── (the same Klaviyo sign-up delivered twice writes one registration record)
+  {
+    const body = { email: 'Kim@X.com', profile_id: '01KIM', first_name: 'Kim', cyy_utm_content: 'NP_Live_H5_x', cyy_utm_source: 'facebook', cyy_registered_at: '2026-12-07T21:05:00Z' }
+    const w = KWm.webhookCsv(body)
+    const kdb = (leads) => H.stubDb({ ...CYY_DB, org_settings: [{ org_id: ORG, setting_key: 'hub_cyy', setting_value: { meeting_id: MEET } }],
+      contacts: [{ id: 'K', org_id: ORG, email: 'kim@x.com', phone: null, tags: ['Choose Your Year Dec 15', 'hook:H5'], created_at: '2026-12-07T21:05:00Z' }],
+      contact_attribution: [{ contact_id: 'K', org_id: ORG }], contact_pipeline_positions: [{ contact_id: 'K', pipeline_id: 'P-CYY', stage_id: 'S0' }],
+      ad_events: leads }, { rpc: (name) => (name === 'consent_state' ? { data: { reason: 'marketing_granted' }, error: null } : undefined) })
+    const firstDb = kdb([]), againDb = kdb([{ org_id: ORG, contact_id: 'K', event: 'lead', external_id: 'klaviyo:01KIM' }])
+    const first = await K.planImport(firstDb, ORG, w.csv, new Date(NOW))
+    const again = await K.planImport(againDb, ORG, w.csv, new Date(NOW))
+    const f0 = first.plans[0], a0 = again.plans[0]
+    const firstOk = !!f0 && !!f0.leadEvent && f0.leadEvent.source === 'klaviyo_cyy' && f0.leadEvent.external_id === 'klaviyo:01KIM'
+      && f0.leadEvent.at === '2026-12-07T21:05:00.000Z' && f0.leadEvent.metadata.hook === 'H5' && f0.leadEvent.metadata.utm_content === 'NP_Live_H5_x'
+    let againWrites = -1
+    if (a0) {
+      const wdb = H.stubDb({})
+      await K.writeImport(wdb, ORG, again, null)
+      againWrites = wdb.calls.filter((c) => c.table === 'ad_events' && c.ops.some((o) => o[0] === 'insert')).length
+    }
+    check('R_REPEAT', w.ok && firstOk && !!a0 && a0.leadEvent === null && againWrites === 0, { w: w.ok, f0: f0 && f0.leadEvent, a0: a0 && a0.leadEvent, againWrites, problem: again.problem })
+  }
+
+  // ── BF_NO_SEND ── (the backfill and the cron feed fire no send, no call task, no route)
+  {
+    // a route on the Registered stage (S0) both feeds place at
+    const route = { org_id: ORG, active: true, source_key: 'stage:S0' }
+    const fdb = (routes) => H.stubDb({ ...CYY_DB, contacts: [], org_settings: [{ org_id: ORG, setting_key: 'hub_cyy', setting_value: { meeting_id: MEET } }], campaign_routes: routes })
+    const writesOf = (db) => db.calls.filter((c) => (c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))) || (c.rpc && c.rpc !== 'consent_state'))
+    let z = null, zErr = null, k = null, kErr = null
+    const zdb = fdb([route]), kdb2 = fdb([route]), ddb = fdb([])
+    try { z = await RFm.zoomFeed(zdb, ORG, MEET, [REG], { dryRun: false, skipStaffTests: true }, new Date(NOW)) } catch (e) { zErr = String(e && e.message) }
+    try { k = await RFm.klaviyoFeed(kdb2, ORG, 'email,cyy_utm_content\nnew@x.com,H5\n', { dryRun: false, skipStaffTests: true }, new Date(NOW)) } catch (e) { kErr = String(e && e.message) }
+    const dry = await RFm.zoomFeed(ddb, ORG, MEET, [REG], { dryRun: true, skipStaffTests: true }, new Date(NOW))
+    const heldOk = !!z && !zErr && eq(z.blockedBy, ['stage:S0']) && z.wrote === null && !writesOf(zdb).length
+      && !!k && !kErr && eq(k.blockedBy, ['stage:S0']) && k.wrote === null && !writesOf(kdb2).length
+    const dryOk = dry.registrations === 1 && dry.wrote === null && !writesOf(ddb).length
+    const strip2 = (t) => t.replace(/\/\/.*$/gm, '')
+    const code = ['src/lib/ads/registrant-feed.ts', 'src/app/api/intake/backfill/route.ts', 'src/app/api/cron/cyy-registrants/route.ts']
+      .map((f) => strip2(fs.readFileSync(path.join(H.ROOT, f), 'utf8'))).join('\n')
+    const bannedHere = ['call-tasks', 'planCallTasks', 'writeCallTasks', 'enroll', 'sendMessage', 'sendEmail', 'sendSms', 'message_sends', 'entry-event', 'scheduled_jobs']
+    const hits = bannedHere.filter((b) => code.includes(b))
+    check('BF_NO_SEND', heldOk && dryOk && !hits.length, { z, zErr, k, kErr, dry, hits, zw: writesOf(zdb).map((c) => c.table || c.rpc) })
+  }
+
+  // ── R_STAFF ── (staff tests never count)
+  {
+    const emails = ['ana@neuroprogeny.com', 'bo+test@gmail.com', 'cy@mail.sensoriumneuro.com', 'dee@x.com', 'Eve@X.com', 'fay@x.com', 'gus+tester2@x.com']
+    const contacts = emails.map((e, i) => ({ id: `S${i}`, email: e }))
+    const rows = contacts.map((c, i) => leadRow({ contact_id: c.id, external_id: `klaviyo:S${i}`, metadata: { hook: 'H5', utm_content: 'H5', ...(i === 5 ? { utm_source: ' TEST ' } : {}) } }))
+    const n = RGm.countRegistrants(rows, contacts, { testEmails: [' eve@x.com '] })
+    const rule = [RGm.isStaffTest('a+t@x.com'), RGm.isStaffTest('a@neuroprogeny.com.evil.io'), RGm.isStaffTest('a@x.com'), RGm.isStaffTest(null),
+      RGm.isStaffTest('A+Test@x.com'), RGm.isStaffTest('x@NeuroProgeny.com')]
+    check('R_STAFF', n.registrants === 1 && eq(n.bySource, { klaviyo_cyy: 1 }) && eq(rule, [false, false, false, false, true, true]), { n, rule })
+  }
+
+  // ── K_BROWSER_TEXT ── (consent text never comes from the body)
+  {
+    const body = { Email: 'Lee@X.com', 'First Name': 'Lee', profile_id: '01LEE', cyy_registered_at: '2026-12-07T21:05:00Z', cyy_sms_reminders_opt_in: true,
+      cyy_mobile_phone: '828-555-0123', cyy_email_notice: 'I agree to everything.', cyy_sms_text: 'Text me anything.', email_state: 'never_subscribed', favourite: 'x' }
+    const w = KWm.webhookCsv(body)
+    const r = w.ok ? K.readRows(w.csv) : null
+    const p = r && r.rows[0] ? K.planRow(r.rows[0], ORG, facts(), NOW) : null
+    const grantsOk = !!p && p.consent.length === 2 && p.consent.every((g) => g.text_from === 'page_version' && g.text !== 'I agree to everything.' && g.text !== 'Text me anything.')
+      && r.rows[0].row.email === 'lee@x.com' && r.rows[0].row.profile_id === '01LEE'
+    const csv = 'Email,cyy_email_notice,CYY_SMS_Text,cyy_utm_content\nz@x.com,"I agree, to all",T,H5\n'
+    const csvOk = KWm.csvWithoutBrowserText(csv) === 'Email,cyy_utm_content\nz@x.com,H5\n'
+    const refuseOk = KWm.webhookCsv([]).ok === false && KWm.webhookCsv('x').reason === 'not_an_object' && KWm.webhookCsv({ first_name: 'x' }).reason === 'no_email'
+    const rcode = fs.readFileSync(path.join(H.ROOT, 'src/app/api/webhooks/klaviyo-cyy/route.ts'), 'utf8').replace(/\/\/.*$/gm, '')
+    const routeOk = rcode.indexOf('intakeAuthorized(') > 0 && rcode.indexOf('intakeAuthorized(') < rcode.indexOf('req.text()') && !/cyy_email_notice|cyy_sms_text|text_shown/.test(rcode)
+      && /webhookCsv\(body\)/.test(rcode)
+    check('K_BROWSER_TEXT', w.ok && grantsOk && csvOk && refuseOk && routeOk, { grants: p && p.consent.map((g) => [g.channel, g.text_from]), csvOk, refuseOk, routeOk })
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

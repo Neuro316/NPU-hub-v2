@@ -29,6 +29,7 @@ import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
+import { registrationTouches, signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
   outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE,
@@ -162,9 +163,14 @@ async function loadBroadcasts(db: SupabaseClient, ads: HubAds, signupsWaiting: P
     }
     const signupHooks: (string | null)[] = []
     for (const hook of Array.from(new Set(list.map((b) => hookFor(b.name)).filter((h): h is string => !!h)))) {
-      const r = must<{ utm_content: string | null }[]>('sign-ups', await db.from('contact_attribution').select('utm_content')
-        .eq('org_id', NP_ORG).ilike('utm_content', hook.replace(/[\\%_]/g, (c) => `\\${c}`)))
-      signupHooks.push(...r.map((x) => x.utm_content))
+      // sign-ups are registration records (src/lib/ads/registrations.ts), one per registrant, credited to the earliest
+      const r = must<RegistrationRow[]>('sign-ups', await db.from('ad_events').select('contact_id, event, source, at, external_id, metadata')
+        .eq('org_id', NP_ORG).eq('event', REGISTRATION_EVENT).ilike('metadata->>utm_content', hook.replace(/[\\%_]/g, (c) => `\\${c}`)))
+      const who: { id: string; email: string | null }[] = []
+      for (const ch of chunked(Array.from(new Set(r.map((x) => x.contact_id))))) {
+        who.push(...must<{ id: string; email: string | null }[]>('sign-ups', await db.from('contacts').select('id, email').in('id', ch)))
+      }
+      signupHooks.push(...signupHooksOf(r, who))
     }
     const rows = broadcastRows(list, sends, revokes, bookings, { fallbackRate: ads.complaint_alert_rate, signupsWaiting: await signupsWaiting, signupHooks })
     return { state: 'ready', rows, campaign_ids: campaignIds }
@@ -309,16 +315,19 @@ async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promis
         read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
         read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
           .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at, zoom_registrant_id, q2').in('contact_id', ch).order('contact_id').range(x, y)),
-        read<ScoreEvent>('events', (x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id, metadata, created_at')
+        read<ScoreEvent & { source: string }>('events', (x, y) => db.from('ad_events').select('contact_id, event, source, at, value, external_id, metadata, created_at')
           .in('contact_id', ch).in('event', ['lead', ...SCORE_EVENTS]).order('id').range(x, y)),
         read<CallRow>('calls', (x, y) => db.from('call_logs').select('contact_id, started_at')
           .eq('direction', 'outbound').in('contact_id', ch).order('id').range(x, y)),
       ])
       contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
     }
-    const card = scorecard(contacts, attribution, events, ads.attribution_window_days, spend, ads)
+    // registrants are contacts with a registration record, credited to the source of the earliest one
+    const touches = registrationTouches(contacts, attribution, events as (ScoreEvent & { source: string })[],
+      { testEmails: readTestEmails((cfg as any)?.setting_value?.test_emails) })
+    const card = scorecard(contacts, touches, events, ads.attribution_window_days, spend, ads)
     const now = new Date()
-    const speed = speedToFirstCall(contacts, attribution, events, calls, now)
+    const speed = speedToFirstCall(contacts, touches, events, calls, now)
     const state = scoreState(card.row.registrants, card.row.attendees, startAt, now)
     return { ...head, start_at: startAt, state, webinar_spend: spend, speed, ...card }
   } catch (e) {

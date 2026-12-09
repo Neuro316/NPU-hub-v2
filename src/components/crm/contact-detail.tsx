@@ -31,6 +31,7 @@ import { LeadValueEditor } from '@/components/crm/lead-value'
 import { AddNamePrompt } from '@/components/crm/add-name-prompt'
 import { needsName } from '@/lib/call-new-number'
 import { BookingAnswers } from '@/components/crm/booking-answers'
+import { OtherSignups } from '@/components/crm/other-signups'
 import { CommunicationsHistory, type CommsFilter } from '@/components/crm/communications-history'
 import { useCommunications } from '@/components/crm/use-communications'
 import { RecentEmail } from '@/components/crm/recent-email'
@@ -1539,6 +1540,8 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
                   )}
 
                   {contactId && <BookingAnswers contactId={contactId} />}
+
+                  {contactId && <OtherSignups contactId={contactId} />}
 
                   {contactId && <SendResources contactId={contactId} />}
 
