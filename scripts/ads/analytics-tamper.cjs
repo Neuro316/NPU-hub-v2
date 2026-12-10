@@ -115,6 +115,13 @@
 //                under its keyword, never in W1, and the hook Total leaves them out
 //   O_GSPEND     a Google row's cost per call and per enrolment read "spend not imported", never 0
 //   O_WNW        a person with a card in a WNW pipeline is left out of every count and counted in wnw_left_out
+//   G_GUARD      the Google import refuses before any database call when the WNW id is not among the manager's
+//                customer_client rows, and names the ids it found (google-spend.ts)
+//   G_MICROS     12,340,000 cost micros store 12.34
+//   G_TOTAL      a day whose rows do not add up to the account's cost writes nothing and records the difference
+//   G_BRAND      WNW Google spend stays out of the NP keyword rows and NP total, and is reported on its own
+//   G_JOIN       Google spend on "Neurofeedback Asheville" joins the Hub keyword row "neurofeedback asheville"
+//   G_SECRET     Google's error text is recorded without a planted private key or access token
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -182,6 +189,12 @@
 //   google      the Google test is skipped, so a Google visitor lands in a Meta hook row            {O_GOOGLE}
 //   gspend      a Google row's cost reads 0 instead of spend not imported                           {O_GSPEND}
 //   wnw         WNW persons are counted                                                             {O_WNW}
+//   gguard      the guard always passes                                                              {G_GUARD}
+//   gmicros     spend is cost_micros without the division                                           {G_MICROS}
+//   gtotal      an unbalanced day is still written                                                  {G_TOTAL}
+//   gbrand      WNW spend is counted as NP                                                          {G_BRAND}
+//   gjoin       the keyword join is case sensitive                                                  {G_JOIN}
+//   gsecret     Google's error message is recorded unscrubbed                                       {G_SECRET}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -195,7 +208,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const OUT = 'lib/ads/outcomes.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
+const OUT = 'lib/ads/outcomes.ts', GSP = 'lib/ads/google-spend.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -273,6 +286,13 @@ const TAMPERS = {
   google: [[OUT, '    if (isGoogle(first)) {\n', '    if (false) {\n']],
   gspend: [[OUT, "(spend === 'not imported' ? SPEND_NOT_IMPORTED :", "(spend === 'not imported' ? 0 :"]],
   wnw: [[OUT, '    if (g.some((c) => wnwContactIds.has(c.id))) { wnw++; continue }\n', '    if (g.some((c) => wnwContactIds.has(c.id))) { wnw++ }\n']],
+  gguard: [[GSP, '  return missing.length ? { ok: false, found: Array.from(have).sort(), missing } : { ok: true }\n', '  return { ok: true }\n']],
+  gmicros: [[GSP, '  return Number.isFinite(m) ? Math.round(m / 10_000) / 100 : 0\n', '  return Number.isFinite(m) ? m : 0\n']],
+  gtotal: [[GSP, '  return { rows: rows.filter((r) => !bad.has(r.date)), unbalanced }\n', '  return { rows, unbalanced: [] }\n']],
+  gbrand: [[OUT, "    const b = brands[String(r.ad_id ?? '').split(':')[0]]\n",
+    "    const b0 = brands[String(r.ad_id ?? '').split(':')[0]]\n    if (b0 === 'wnw') wnw += sp\n    const b = b0 === 'wnw' ? 'np' : b0\n"]],
+  gjoin: [[OUT, "const keyOf = (v: unknown) => String(v ?? '').trim().toLowerCase()", "const keyOf = (v: unknown) => String(v ?? '').trim()"]],
+  gsecret: [[GSP, '    message: scrubGoogle(String(first?.message ?? err.message ?? `HTTP ${http}`), secrets),', '    message: String(first?.message ?? err.message ?? `HTTP ${http}`),']],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -294,14 +314,15 @@ const RED_OF = {
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
   h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'],
-  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
+  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'],
+  gguard: ['G_GUARD'], gmicros: ['G_MICROS'], gtotal: ['G_TOTAL'], gbrand: ['G_BRAND'], gjoin: ['G_JOIN'], gsecret: ['G_SECRET'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, OUT, SP, CAPI, CONTRACT, BC]) {
+for (const rel of [ROI, OUT, SP, GSP, CAPI, CONTRACT, BC]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -321,6 +342,7 @@ const capi = load(CAPI)
 const contract = load(CONTRACT)
 const bc = load(BC)
 const outc = load(OUT)
+const gsp = load(GSP)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -1186,6 +1208,63 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       [A('w1', { utm_content: 'W1' }), A('w2', { utm_content: 'W1' }), A('n1', { utm_content: 'W1' })],
       [E('w2', 'lead', '2026-11-03T12:00:00.000Z'), E('n1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(['w1']), NOLISTS, R)
     run('O_WNW', [['W1 leads', tw.byHook.W1.leads, 1], ['left out as WNW', tw.wnw_left_out, 1]])
+  }
+
+  // ── Google Ads spend import and the keyword join (hub-analytics inbox 012 Part B) ──
+  {
+    const ENV = { GOOGLE_ADS_SERVICE_ACCOUNT_JSON: '{}', GOOGLE_ADS_CUSTOMER_ID_NP: '936-419-9090', GOOGLE_ADS_CUSTOMER_ID_WNW: '503-993-2468', GOOGLE_ADS_LOGIN_CUSTOMER_ID: '406-043-4519' }
+    let dbCalls = 0
+    const db = new Proxy({}, { get: () => { dbCalls++; throw new Error('database touched') } })
+    const fetchImpl = async () => ({ status: 200, json: async () => [{ results: [{ customerClient: { id: '4060434519' } }, { customerClient: { id: '9364199090' } }] }] })
+    let res
+    try { res = await gsp.importGoogleSpend(db, { env: ENV, tokenImpl: async () => 'ya29.test-token-value', fetchImpl, sleep: async () => {} }) } catch (e) { res = { rows: -1, detail: { thrown: String(e && e.message) } } }
+    run('G_GUARD', [
+      ['no database call', dbCalls, 0],
+      ['refused, nothing written', res.rows, 0],
+      ['names the ids found', (res.detail.found || []).join(','), '4060434519,9364199090'],
+      ['names the missing id', (res.detail.missing || []).join(','), '5039932468'],
+    ])
+  }
+
+  run('G_MICROS', [['12,340,000 micros', gsp.microsToDollars(12340000), 12.34]])
+
+  {
+    const kw = (date, crit, micros) => ({ segments: { date }, campaign: { id: '1', name: 'NP Search' }, adGroup: { id: '7', name: 'Ad group' }, adGroupCriterion: { criterionId: crit, keyword: { text: 'neurofeedback' } }, metrics: { costMicros: String(micros), impressions: '10', clicks: '1' } })
+    const acct = (date, micros) => ({ segments: { date }, metrics: { costMicros: String(micros) } })
+    // Dec 2: keywords 5.00 against an account cost of 7.50 (and no campaign row covering the rest)
+    const d = gsp.planDays('9364199090', [kw('2026-12-02', '11', 5000000)], [], [acct('2026-12-02', 7500000)], 'org', '2026-12-10T00:00:00.000Z')
+    run('G_TOTAL', [
+      ['the unbalanced day writes nothing', d.rows.filter((r) => r.date === '2026-12-02').length, 0],
+      ['the difference is recorded', d.unbalanced.some((u) => u.date === '2026-12-02' && u.difference !== 0), true],
+    ])
+  }
+
+  {
+    const brands = { '9364199090': 'np', '5039932468': 'wnw' }
+    const line = (ad_id, ad_name, spend) => ({ ad_id, ad_name, spend, impressions: 100, clicks: 5 })
+    const j = outc.joinGoogle([line('9364199090:7:11', 'neurofeedback', 10), line('5039932468:8:12', 'neurofeedback', 5)], brands,
+      [{ keyword: 'neurofeedback', leads: 1, calls: 0, enrolments: 0 }])
+    run('G_BRAND', [
+      ['NP keyword row spend', j.rows.find((r) => r.keyword === 'neurofeedback')?.spend, 10],
+      ['NP total', j.np_spend, 10],
+      ['WNW shown on its own', j.wnw_spend, 5],
+    ])
+    const k = outc.joinGoogle([line('9364199090:7:13', 'Neurofeedback Asheville', 20)], brands, [{ keyword: 'neurofeedback asheville', leads: 1, calls: 0, enrolments: 0 }])
+    run('G_JOIN', [
+      ['one row', k.rows.length, 1],
+      ['spend joined to the Hub row', k.rows[0] && `${k.rows[0].keyword}:${k.rows[0].spend}:${k.rows[0].leads}`, 'neurofeedback asheville:20:1'],
+    ])
+  }
+
+  {
+    const planted = 'ya29.PLANTEDTOKENVALUE123'
+    const info = gsp.errorInfo(400, { error: { code: 3, message: 'The request was invalid.', details: [{ errors: [{ errorCode: { authorizationError: 'USER_PERMISSION_DENIED' },
+      message: `denied for Bearer ${planted} with -----BEGIN PRIVATE KEY-----MIIEplantedkey-----END PRIVATE KEY----- "private_key": "abc"` }] }] } }, [planted])
+    run('G_SECRET', [
+      ['no token', info.message.includes('PLANTEDTOKENVALUE'), false],
+      ['no key', /MIIEplantedkey|BEGIN PRIVATE KEY/.test(info.message), false],
+      ['the code is kept', info.code, 'authorizationError.USER_PERMISSION_DENIED'],
+    ])
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
