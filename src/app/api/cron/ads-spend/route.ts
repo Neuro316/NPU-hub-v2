@@ -5,12 +5,15 @@
 // Fails closed on CRON_SECRET. Safe to re-run: the upsert replaces a day, it never doubles it.
 // After the import, the Conversions API queue (src/lib/ads/capi.ts) runs in its own job_runs row (job ads-capi), so a
 // failure there never fails the import. It sends nothing while hub_ads.capi_enabled is off (the default).
+// Then the Google Ads spend import (src/lib/ads/google-spend.ts) in its own job_runs row (job ads-spend-google), so a
+// Google failure never fails the Meta import; it returns skipped until its four env names are set.
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabase } from '@/lib/supabase'
 import { cronAuthorized } from '@/lib/cron-auth'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { importSpend, spendDue, JOB, BACKFILL_DAYS, NP_ORG } from '@/lib/ads/spend'
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
+import { importGoogleSpend, GOOGLE_JOB } from '@/lib/ads/google-spend'
 import { parseHubAds } from '@/lib/ads/roi'
 
 export const maxDuration = 120
@@ -30,6 +33,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ skipped: 'not the 6 AM hour in New York' })
   }
   const db = createAdminSupabase()
+  const t0 = Date.now()
   try {
     const r = await withJobRun(db, JOB, () => importSpend(db, { days }))
     let capi: Record<string, unknown>
@@ -43,7 +47,20 @@ export async function GET(req: NextRequest) {
       console.error(`[cron/ads-spend] capi failed: ${e?.name ?? 'Error'}`)
       capi = { error: 'capi run failed' }
     }
-    return NextResponse.json({ rows: r.rows, ...r.detail, capi })
+    let google: Record<string, unknown>
+    try {
+      // inside this route's 120 seconds: the Google import gets what the Meta import and the CAPI run left
+      const left = 105_000 - (Date.now() - t0)
+      if (left < 15_000) google = { skipped: 'no time left after the Meta import; the next run or Run Google import continues' }
+      else {
+        const g = await withJobRun(db, GOOGLE_JOB, () => importGoogleSpend(db, { budgetMs: left - 10_000 }))
+        google = { rows: g.rows, ...g.detail }
+      }
+    } catch (e: any) {
+      console.error(`[cron/ads-spend] google failed: ${e?.name ?? 'Error'}`)
+      google = { error: 'google run failed' }
+    }
+    return NextResponse.json({ rows: r.rows, ...r.detail, capi, google })
   } catch (e: any) {
     console.error(`[cron/ads-spend] failed: ${e?.name ?? 'Error'}`)
     return NextResponse.json({ error: 'run failed' }, { status: 500 })
