@@ -1,0 +1,44 @@
+-- 2026-12-10_home_kpi_targets.sql  (data fix, not a migration)
+--
+-- STATUS: PROPOSED, NOT RUN. Every statement below is commented out, so this file runs nothing on its own.
+-- Shane or Cameron gives the go in the Hub chat; the Hub chat runs the COUNT, then the FIX (uncommented), nonprod first
+-- (cpasntagxhxitavivwlb), then production (htfrfaxlcuyawtlztxxm), and reads the result back.
+--
+-- hub-analytics inbox 012 Part C ("Key numbers to watch" on the Hub home). Three target rows from Cameron's numbers, for
+-- December 2026 (a later month with no row of its own carries these forward, src/lib/metrics/targets.ts targetFor):
+--   speed_to_lead  60 minutes   lower   amber 1.00 (the default)   red 10     red over 600 minutes (see LIMIT)
+--   close_rate     25 (%)       higher  amber 0.90 (the default)   red 0.60   red under 15%
+--   show_rate      60 (%)       higher  amber 0.90 (the default)   red 0.6666 red under 40% (40 itself is amber)
+-- Thresholds are shares of the target, as hub_235_metric_targets_direction defines them:
+--   higher  green at or above amber x target, amber at or above red x target, else red  (0 < red <= amber <= 1)
+--   lower   green at or below amber x target, amber at or below red x target, else red  (0 < amber <= red <= 10)
+--
+-- LIMIT: Cameron's "act over 24 hours" for speed to lead is 1,440 minutes, 24 times the 60 minute target. hub_235's
+-- constraint hub_metric_targets_thresholds caps a lower-is-better red share at 10, so the nearest it can store is red
+-- over 600 minutes (10 hours). Storing red at 1,440 needs either a target of 144 minutes or more (and amber 60/144),
+-- or a migration that raises the cap. This file proposes red 10 and says so; it changes no constraint.
+--
+-- No schema change. Only these three rows; every other target row is untouched. Before this, none of the three metrics
+-- has a row in any month (read 2026-12-10).
+
+-- ── COUNT (read only; expect 0) ───────────────────────────────────────────────────────────────────────────────────
+-- select count(*) as existing from public.hub_metric_targets
+--   where metric_key in ('speed_to_lead', 'close_rate', 'show_rate');
+
+-- ── FIX ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+-- begin;
+-- insert into public.hub_metric_targets (metric_key, month, target_value, direction, amber_threshold, red_threshold) values
+--   ('speed_to_lead', '2026-12-01', 60, 'lower',  1.00, 10),
+--   ('close_rate',    '2026-12-01', 25, 'higher', 0.90, 0.60),
+--   ('show_rate',     '2026-12-01', 60, 'higher', 0.90, 0.6666);
+-- commit;
+
+-- ── READ BACK ─────────────────────────────────────────────────────────────────────────────────────────────────────
+-- select metric_key, month, target_value, direction, amber_threshold, red_threshold from public.hub_metric_targets
+--   where metric_key in ('speed_to_lead', 'close_rate', 'show_rate') order by metric_key, month;
+
+-- ── ROLLBACK ──────────────────────────────────────────────────────────────────────────────────────────────────────
+-- begin;
+-- delete from public.hub_metric_targets
+--   where month = '2026-12-01' and metric_key in ('speed_to_lead', 'close_rate', 'show_rate');
+-- commit;

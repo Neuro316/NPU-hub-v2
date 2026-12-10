@@ -6,11 +6,12 @@ import { createClient } from '@/lib/supabase-browser'
 import { readOrgSettingValue, saveTeamSetting } from '@/lib/org-settings-client'
 import Link from 'next/link'
 import { HubHealthCard } from '@/components/health/hub-health-tiles'
+import { HomeKpis } from '@/components/home/home-kpis'
 import {
   Route, CheckSquare, Megaphone, Target, Brain, Image, BarChart3, Users,
   Lightbulb, ArrowRight, Sparkles, TrendingUp, Zap, Pencil, X, Save,
   Plus, Trash2, Quote, Heart, Globe, Rocket, Eye, Contact2, Activity,
-  FolderOpen,
+  FolderOpen, ChevronDown,
 } from 'lucide-react'
 
 /* --- Types --- */
@@ -48,6 +49,8 @@ export default function DashboardPage() {
   /* --- Company Overview state --- */
   const [overview, setOverview] = useState<CompanyOverview>(EMPTY_OVERVIEW)
   const [editing, setEditing] = useState(false)
+  // collapsed by default (hub-analytics inbox 012 Part C); Edit Values opens it
+  const [overviewOpen, setOverviewOpen] = useState(false)
   const [draft, setDraft] = useState<CompanyOverview>(EMPTY_OVERVIEW)
   const [saving, setSaving] = useState(false)
   const [newCompVal, setNewCompVal] = useState('')
@@ -161,10 +164,60 @@ export default function DashboardPage() {
       {/* Hub Health (q23): superadmins only; renders nothing for anyone else */}
       <HubHealthCard />
 
+      {/* Key numbers to watch: superadmins and Neuro Progeny org admins only; renders nothing for anyone else */}
+      <HomeKpis />
+
+      {/* ======= QUICK ACTIONS ======= */}
+      <div className="mb-8">
+        <h2 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Quick Actions</h2>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {[
+            { label: 'New Contact', icon: Contact2, href: '/crm/contacts', color: '#2A9D8F' },
+            { label: 'View Pipeline', icon: Target, href: '/crm/pipelines', color: '#386797' },
+            { label: 'Create Post', icon: Megaphone, href: '/social', color: '#E4405F' },
+            { label: 'Add Task', icon: CheckSquare, href: '/tasks', color: '#F59E0B' },
+          ].map((action, i) => (
+            <Link key={i} href={action.href}
+              className="bg-white border border-gray-100 rounded-xl p-4 flex items-center gap-3 hover:shadow-sm hover:border-gray-200 transition-all">
+              <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ backgroundColor: action.color + '15' }}>
+                <action.icon className="w-4 h-4" style={{ color: action.color }} />
+              </div>
+              <span className="text-xs font-semibold text-np-dark">{action.label}</span>
+            </Link>
+          ))}
+        </div>
+      </div>
+
+      {/* ======= STATS GRID ======= */}
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-8">
+        {[
+          { label: 'Contacts', value: stats.contacts, icon: Contact2, color: '#2A9D8F', href: '/crm/contacts' },
+          { label: 'Sessions', value: stats.sessions, icon: Activity, color: '#228DC4', href: '/ehr/sessions' },
+          { label: 'Journey Cards', value: stats.journeyCards, icon: Route, color: '#386797', href: '/journeys' },
+          { label: 'Active Tasks', value: stats.tasks, icon: CheckSquare, color: '#F59E0B', href: '/tasks' },
+          { label: 'Campaigns', value: stats.campaigns, icon: Megaphone, color: '#8B5CF6', href: '/campaigns' },
+          { label: 'Social Posts', value: stats.posts, icon: Target, color: '#E4405F', href: '/social' },
+        ].map((stat, i) => (
+          <Link key={i} href={stat.href}
+            className="bg-white border border-gray-100 rounded-xl p-4 hover:shadow-md hover:border-gray-200 transition-all">
+            <div className="flex items-center justify-between mb-3">
+              <stat.icon className="w-5 h-5" style={{ color: stat.color }} />
+              <ArrowRight className="w-3.5 h-3.5 text-gray-300" />
+            </div>
+            <p className="text-2xl font-bold text-np-dark">{stat.value}</p>
+            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mt-0.5">{stat.label}</p>
+          </Link>
+        ))}
+      </div>
+
       {/* ======= COMPANY OVERVIEW ======= */}
       <div className="bg-white border border-gray-100 rounded-2xl mb-8 overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-gray-50">
-          <h2 className="text-sm font-bold text-np-dark">Company Overview</h2>
+          <button type="button" onClick={() => setOverviewOpen((o) => !o)} aria-expanded={overviewOpen || editing}
+            className="text-sm font-bold text-np-dark flex items-center gap-1.5">
+            <ChevronDown className={`w-4 h-4 text-gray-400 transition-transform ${overviewOpen || editing ? '' : '-rotate-90'}`} aria-hidden="true" />
+            Company Overview
+          </button>
           {!editing ? (
             <button onClick={startEdit}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-500 hover:text-np-dark bg-gray-50 hover:bg-gray-100 rounded-lg transition-colors">
@@ -185,7 +238,7 @@ export default function DashboardPage() {
         </div>
 
         {/* --- VIEW MODE --- */}
-        {!editing && (
+        {!editing && overviewOpen && (
           <div className="px-6 py-5">
             {!hasContent ? (
               <div className="text-center py-8">
@@ -352,27 +405,6 @@ export default function DashboardPage() {
         )}
       </div>
 
-      {/* ======= STATS GRID ======= */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-8">
-        {[
-          { label: 'Contacts', value: stats.contacts, icon: Contact2, color: '#2A9D8F', href: '/crm/contacts' },
-          { label: 'Sessions', value: stats.sessions, icon: Activity, color: '#228DC4', href: '/ehr/sessions' },
-          { label: 'Journey Cards', value: stats.journeyCards, icon: Route, color: '#386797', href: '/journeys' },
-          { label: 'Active Tasks', value: stats.tasks, icon: CheckSquare, color: '#F59E0B', href: '/tasks' },
-          { label: 'Campaigns', value: stats.campaigns, icon: Megaphone, color: '#8B5CF6', href: '/campaigns' },
-          { label: 'Social Posts', value: stats.posts, icon: Target, color: '#E4405F', href: '/social' },
-        ].map((stat, i) => (
-          <Link key={i} href={stat.href}
-            className="bg-white border border-gray-100 rounded-xl p-4 hover:shadow-md hover:border-gray-200 transition-all">
-            <div className="flex items-center justify-between mb-3">
-              <stat.icon className="w-5 h-5" style={{ color: stat.color }} />
-              <ArrowRight className="w-3.5 h-3.5 text-gray-300" />
-            </div>
-            <p className="text-2xl font-bold text-np-dark">{stat.value}</p>
-            <p className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mt-0.5">{stat.label}</p>
-          </Link>
-        ))}
-      </div>
 
       {/* ======= ACTIVE PROJECTS ======= */}
       {activeProjects.length > 0 && (
@@ -412,27 +444,6 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
-
-      {/* ======= QUICK ACTIONS ======= */}
-      <div className="mb-8">
-        <h2 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Quick Actions</h2>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          {[
-            { label: 'New Contact', icon: Contact2, href: '/crm/contacts', color: '#2A9D8F' },
-            { label: 'View Pipeline', icon: Target, href: '/crm/pipelines', color: '#386797' },
-            { label: 'Create Post', icon: Megaphone, href: '/social', color: '#E4405F' },
-            { label: 'Add Task', icon: CheckSquare, href: '/tasks', color: '#F59E0B' },
-          ].map((action, i) => (
-            <Link key={i} href={action.href}
-              className="bg-white border border-gray-100 rounded-xl p-4 flex items-center gap-3 hover:shadow-sm hover:border-gray-200 transition-all">
-              <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ backgroundColor: action.color + '15' }}>
-                <action.icon className="w-4 h-4" style={{ color: action.color }} />
-              </div>
-              <span className="text-xs font-semibold text-np-dark">{action.label}</span>
-            </Link>
-          ))}
-        </div>
-      </div>
 
       {/* ======= BOTTOM PANELS ======= */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
