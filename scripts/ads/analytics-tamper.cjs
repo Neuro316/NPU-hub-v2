@@ -121,7 +121,12 @@
 //   G_TOTAL      a day whose rows do not add up to the account's cost writes nothing and records the difference
 //   G_BRAND      WNW Google spend stays out of the NP keyword rows and NP total, and is reported on its own
 //   G_JOIN       Google spend on "Neurofeedback Asheville" joins the Hub keyword row "neurofeedback asheville"
-//   G_SECRET     Google's error text is recorded without a planted private key or access token
+//   G_SECRET     Google's error text is recorded without a planted private key, OIDC token, STS token or access token
+//   G_OIDC       with no Vercel OIDC token the import is skipped with NO_OIDC: no request (fetch never called), no write
+//   G_STS        the STS audience is the provider's full name by project NUMBER, and generateAccessToken asks for the
+//                adwords scope (a fake fetch records both)
+//   G_BRANDUTM   a Google visitor's brand from their utm_campaign: "wnw-search-local" is WNW (in the left-out count, in
+//                no NP row); an NP campaign id is NP and joins NP spend; an unrecognised campaign is NP and counted
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -195,6 +200,9 @@
 //   gbrand      WNW spend is counted as NP                                                          {G_BRAND}
 //   gjoin       the keyword join is case sensitive                                                  {G_JOIN}
 //   gsecret     Google's error message is recorded unscrubbed                                       {G_SECRET}
+//   goidc       with no OIDC token the import goes on                                               {G_OIDC}
+//   gsts        the STS audience is built from the project id                                       {G_STS}
+//   gbrandutm   utm_campaign "wnw-search-local" is counted as NP                                    {G_BRANDUTM}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -293,6 +301,9 @@ const TAMPERS = {
     "    const b0 = brands[String(r.ad_id ?? '').split(':')[0]]\n    if (b0 === 'wnw') wnw += sp\n    const b = b0 === 'wnw' ? 'np' : b0\n"]],
   gjoin: [[OUT, "const keyOf = (v: unknown) => String(v ?? '').trim().toLowerCase()", "const keyOf = (v: unknown) => String(v ?? '').trim()"]],
   gsecret: [[GSP, '    message: scrubGoogle(String(first?.message ?? err.message ?? `HTTP ${http}`), secrets),', '    message: String(first?.message ?? err.message ?? `HTTP ${http}`),']],
+  goidc: [[GSP, '  if (!oidc && !opts.tokenImpl) return { rows: 0, detail: { skipped: NO_OIDC } }\n', '']],
+  gsts: [[GSP, '`//iam.googleapis.com/projects/${String(env.GCP_PROJECT_NUMBER', '`//iam.googleapis.com/projects/${String(env.GCP_PROJECT_ID']],
+  gbrandutm: [[OUT, "  if (v.toLowerCase() === WNW_UTM_CAMPAIGN) return 'wnw'\n", '']],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -315,7 +326,7 @@ const RED_OF = {
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
   h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'],
   hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'],
-  gguard: ['G_GUARD'], gmicros: ['G_MICROS'], gtotal: ['G_TOTAL'], gbrand: ['G_BRAND'], gjoin: ['G_JOIN'], gsecret: ['G_SECRET'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
+  gguard: ['G_GUARD'], gmicros: ['G_MICROS'], gtotal: ['G_TOTAL'], gbrand: ['G_BRAND'], gjoin: ['G_JOIN'], gsecret: ['G_SECRET'], goidc: ['G_OIDC'], gsts: ['G_STS'], gbrandutm: ['G_BRANDUTM'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -1197,6 +1208,22 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       ['not in W1', tg.byHook.W1.leads, 0],
       ['not in the hook Total', hookTotal(tg).leads, 0],
     ])
+    // inbox 013: brand by utm_campaign. A WNW visitor and an NP visitor share the keyword; a third has an unknown campaign.
+    const tb = outcomeTables([C('u1', 'u1@example.com'), C('u2', 'u2@example.com'), C('u3', 'u3@example.com')], [
+      A('u1', { utm_source: 'google', utm_term: 'neurofeedback', utm_campaign: ' WNW-Search-Local ' }),
+      A('u2', { utm_source: 'google', utm_term: 'neurofeedback', utm_campaign: '24598383741' }),
+      A('u3', { utm_source: 'google', utm_term: 'brain training', utm_campaign: 'spring-promo' }),
+    ], [E('u1', 'lead', '2026-11-03T12:00:00.000Z'), E('u2', 'lead', '2026-11-03T12:00:00.000Z'), E('u3', 'lead', '2026-11-03T12:00:00.000Z')], new Set(), NOLISTS, R)
+    const leadsAll = Object.values(tb.byHook).reduce((n, c) => n + c.leads, 0) + tb.google.reduce((n, g) => n + g.leads, 0)
+    const npOnly = outc.joinGoogle([{ ad_id: '9364199090:7:11', ad_name: 'neurofeedback', spend: 12, impressions: 50, clicks: 4 }], { '9364199090': 'np' }, tb.google)
+    const nfRow = npOnly.rows.find((r) => r.keyword === 'neurofeedback')
+    run('G_BRANDUTM', [
+      ['the WNW visitor is left out', tb.wnw_left_out, 1],
+      ['in no NP count (2 NP-counted leads)', leadsAll, 2],
+      ['no Google row holds 2 leads', tb.google.some((g) => g.leads > 1), false],
+      ['the keyword row joins NP spend with the NP lead only', nfRow ? `${nfRow.spend}:${nfRow.leads <= 1}` : 'none', '12:true'],
+      ['the unrecognised campaign is counted', tb.google_unrecognised, 1],
+    ])
     const gc = outcomeCells({ leads: 1, calls: 1, enrolments: 1 }, 'not imported')
     run('O_GSPEND', [
       ['cost per call', gc.cost_per_call, 'spend not imported'],
@@ -1210,9 +1237,51 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     run('O_WNW', [['W1 leads', tw.byHook.W1.leads, 1], ['left out as WNW', tw.wnw_left_out, 1]])
   }
 
-  // ── Google Ads spend import and the keyword join (hub-analytics inbox 012 Part B) ──
+  // ── Google Ads spend import and the keyword join (hub-analytics inbox 012 Part B, 013, 014) ──
+  const GENV = {
+    GCP_PROJECT_ID: 'npu-hub-mail', GCP_PROJECT_NUMBER: '84214152839', GCP_SERVICE_ACCOUNT_EMAIL: 'reader@npu-hub-mail.iam.gserviceaccount.com',
+    GCP_WORKLOAD_IDENTITY_POOL_ID: 'vercel', GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID: 'vercel',
+    GOOGLE_ADS_CUSTOMER_ID_NP: '936-419-9090', GOOGLE_ADS_CUSTOMER_ID_WNW: '503-993-2468', GOOGLE_ADS_LOGIN_CUSTOMER_ID: '406-043-4519',
+  }
   {
-    const ENV = { GOOGLE_ADS_SERVICE_ACCOUNT_JSON: '{}', GOOGLE_ADS_CUSTOMER_ID_NP: '936-419-9090', GOOGLE_ADS_CUSTOMER_ID_WNW: '503-993-2468', GOOGLE_ADS_LOGIN_CUSTOMER_ID: '406-043-4519' }
+    // no OIDC token (none passed, none in env): skipped, no fetch, no database
+    let fetches = 0, dbCalls = 0
+    const db = new Proxy({}, { get: () => { dbCalls++; throw new Error('database touched') } })
+    let res
+    try { res = await gsp.importGoogleSpend(db, { env: GENV, oidcToken: null, fetchImpl: async () => { fetches++; return { status: 500, json: async () => ({}) } }, sleep: async () => {} }) } catch (e) { res = { rows: -1, detail: { thrown: String(e && e.message) } } }
+    run('G_OIDC', [
+      ['skipped with the reason', res.detail.skipped, gsp.NO_OIDC],
+      ['fetch never called', fetches, 0],
+      ['no database call', dbCalls, 0],
+      ['nothing written', res.rows, 0],
+    ])
+  }
+  {
+    // the exchange, recorded: STS audience and the generateAccessToken scope
+    const seen = { audience: null, scope: null, stsAuth: 'unset', genUrl: null }
+    const fetchImpl = async (url, init) => {
+      if (url.startsWith('https://sts.googleapis.com/')) {
+        const f = new URLSearchParams(init.body)
+        seen.audience = f.get('audience'); seen.stsAuth = init.headers.authorization ?? null
+        return { status: 200, json: async () => ({ access_token: 'ya29.sts-federated-token', token_type: 'Bearer' }) }
+      }
+      if (url.startsWith('https://iamcredentials.googleapis.com/')) {
+        seen.scope = JSON.parse(init.body).scope; seen.genUrl = url
+        return { status: 200, json: async () => ({ accessToken: 'ya29.sa-access-token', expireTime: '2026-12-10T20:00:00Z' }) }
+      }
+      // the Ads API: the manager lists NP only, so the guard refuses before any database call
+      return { status: 200, json: async () => [{ results: [{ customerClient: { id: '9364199090' } }] }] }
+    }
+    try { await gsp.importGoogleSpend(new Proxy({}, { get: () => { throw new Error('database touched') } }), { env: GENV, oidcToken: 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2ln', fetchImpl, sleep: async () => {} }) } catch {}
+    run('G_STS', [
+      ['audience by project number', seen.audience, '//iam.googleapis.com/projects/84214152839/locations/global/workloadIdentityPools/vercel/providers/vercel'],
+      ['no Authorization header on STS', seen.stsAuth, null],
+      ['scope adwords', JSON.stringify(seen.scope), '["https://www.googleapis.com/auth/adwords"]'],
+      ['generateAccessToken URL', seen.genUrl, 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/reader%40npu-hub-mail.iam.gserviceaccount.com:generateAccessToken'],
+    ])
+  }
+  {
+    const ENV = GENV
     let dbCalls = 0
     const db = new Proxy({}, { get: () => { dbCalls++; throw new Error('database touched') } })
     const fetchImpl = async () => ({ status: 200, json: async () => [{ results: [{ customerClient: { id: '4060434519' } }, { customerClient: { id: '9364199090' } }] }] })
@@ -1258,10 +1327,15 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
 
   {
     const planted = 'ya29.PLANTEDTOKENVALUE123'
+    const oidcTok = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJQTEFOVEVET0lEQyJ9.UExBTlRFRFNJRw'
+    const stsTok = 'ya29.PLANTEDSTSTOKEN456', accessTok = 'PLANTEDACCESSTOKEN789xyz'
     const info = gsp.errorInfo(400, { error: { code: 3, message: 'The request was invalid.', details: [{ errors: [{ errorCode: { authorizationError: 'USER_PERMISSION_DENIED' },
-      message: `denied for Bearer ${planted} with -----BEGIN PRIVATE KEY-----MIIEplantedkey-----END PRIVATE KEY----- "private_key": "abc"` }] }] } }, [planted])
+      message: `denied for Bearer ${planted} with -----BEGIN PRIVATE KEY-----MIIEplantedkey-----END PRIVATE KEY----- "private_key": "abc" subject_token=${oidcTok} sts ${stsTok} access ${accessTok}` }] }] } }, [planted, oidcTok, stsTok, accessTok])
     run('G_SECRET', [
       ['no token', info.message.includes('PLANTEDTOKENVALUE'), false],
+      ['no OIDC token', /eyJzdWIiOiJQTEFOVEVET0lEQyJ9|UExBTlRFRFNJRw/.test(info.message), false],
+      ['no STS token', info.message.includes('PLANTEDSTSTOKEN'), false],
+      ['no access token', info.message.includes('PLANTEDACCESSTOKEN'), false],
       ['no key', /MIIEplantedkey|BEGIN PRIVATE KEY/.test(info.message), false],
       ['the code is kept', info.code, 'authorizationError.USER_PERMISSION_DENIED'],
     ])
