@@ -36,6 +36,7 @@ export type OutcomesBlock = { state: 'unavailable'; reason: string } | {
   google: GoogleCells[]
   google_spend?: { imported: boolean; np_spend: number; wnw_spend: number; other_spend: number; brands: Record<string, 'np' | 'wnw'> }
   wnw_left_out: number
+  google_unrecognised?: number
 }
 
 export const OUTCOME_HEAD = ['Calls booked', 'Cost per call ($)', 'Enrolments', 'Cost per enrolment ($)', 'Lead-to-call rate (%)', 'Hub leads']

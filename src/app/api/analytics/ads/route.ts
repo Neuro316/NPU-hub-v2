@@ -18,8 +18,8 @@
 //     whether they sit in a WNW pipeline. Counts only; WNW persons are left out and counted.
 //   POST { action: 'capi' }: runs the Conversions API queue now (job ads-capi); sends nothing while hub_ads.capi_enabled
 //     is off, and with a test event code it sends to Meta's Test Events without marking any row.
-//   POST { action: 'import_google' }: runs the Google Ads spend import now (job ads-spend-google); skipped until its
-//     env names are set.
+//   POST { action: 'import_google' }: runs the Google Ads spend import now (job ads-spend-google), keyless through this
+//     request's Vercel OIDC token; skipped until its eight env names are set, and outside a Vercel function.
 //   POST { action: 'import', days?: 1..90 }: runs the spend import now, recorded in job_runs as ads-spend. Without days
 //     it runs the scheduled plan (last 7 days, then the backfill from where it stopped).
 // The Neuro Progeny org is the only one with an ad account (META_AD_ACCOUNT_ID), so every read is for it.
@@ -35,7 +35,7 @@ import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
 import { registrationTouches, signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
-  outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE, brandMap, joinGoogle, googleCells,
+  outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE, brandMap, joinGoogle, googleCells, campaignIdsOf,
   type OutcomeContact, type OutcomeAttribution, type OutcomeCells, type Counts, type GoogleCells, type GoogleSpendLine,
 } from '@/lib/ads/outcomes'
 import {
@@ -202,6 +202,8 @@ type OutcomeBlock = { state: 'unavailable'; reason: string } | {
   /** Google spend in the range: whether NP rows exist, the NP total, and WNW and unmapped spend kept out of the tables */
   google_spend: { imported: boolean; np_spend: number; wnw_spend: number; other_spend: number; brands: Record<string, 'np' | 'wnw'> }
   wnw_left_out: number
+  /** Google visitors counted as NP whose utm_campaign was not recognised */
+  google_unrecognised: number
 }
 
 /**
@@ -226,7 +228,7 @@ async function loadOutcomes(db: SupabaseClient, since: string, settings: HubAds,
       const [c, at, ev, pos] = await Promise.all([
         readAll<OutcomeContact>((x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags, archived_at, merged_into_id').in('id', ch).order('id').range(x, y)),
         readAll<OutcomeAttribution>((x, y) => db.from('contact_attribution')
-          .select('contact_id, first_touch_at, ad_id, ad_name, adset_name, campaign_name, utm_source, utm_content, utm_term').in('contact_id', ch).order('contact_id').range(x, y)),
+          .select('contact_id, first_touch_at, ad_id, ad_name, adset_name, campaign_name, utm_source, utm_content, utm_term, utm_campaign').in('contact_id', ch).order('contact_id').range(x, y)),
         readAll<ScoreEvent>((x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id')
           .eq('org_id', NP_ORG).in('event', ['lead', 'booked', 'enrolled']).in('contact_id', ch).order('id').range(x, y)),
         wnwPipes.length
@@ -236,12 +238,13 @@ async function loadOutcomes(db: SupabaseClient, since: string, settings: HubAds,
       contacts.push(...c.rows); attribution.push(...at.rows); events.push(...ev.rows)
       for (const p of pos.rows) wnw.add(p.contact_id)
     }
-    const t = outcomeTables(contacts, attribution, events, wnw, settings,
-      { from, to: null, windowDays: settings.attribution_window_days })
-    // Google spend (platform 'google'), joined to the keyword rows by keyword text; only NP spend enters these tables
-    const gSpend = await readAll<GoogleSpendLine>((x, y) => db.from('ad_spend_daily').select('ad_id, ad_name, spend, impressions, clicks')
+    // Google spend (platform 'google'), joined to the keyword rows by keyword text; only NP spend enters these tables.
+    // Its campaign ids, by brand, also tell a Google visitor's brand from their utm_campaign (inbox 013).
+    const gSpend = await readAll<GoogleSpendLine>((x, y) => db.from('ad_spend_daily').select('ad_id, ad_name, campaign_id, spend, impressions, clicks')
       .eq('org_id', NP_ORG).eq('platform', 'google').gte('date', since).order('id').range(x, y))
     const brands = brandMap(settings.google_customer_brands, process.env.GOOGLE_ADS_CUSTOMER_ID_NP, process.env.GOOGLE_ADS_CUSTOMER_ID_WNW)
+    const t = outcomeTables(contacts, attribution, events, wnw, settings,
+      { from, to: null, windowDays: settings.attribution_window_days }, campaignIdsOf(gSpend.rows, brands))
     const gj = joinGoogle(gSpend.rows, brands, t.google)
     const zero: Counts = { leads: 0, calls: 0, enrolments: 0 }
     const hooks: Record<string, OutcomeCells> = {}
@@ -252,7 +255,7 @@ async function loadOutcomes(db: SupabaseClient, since: string, settings: HubAds,
       state: 'ready', hooks, organic: outcomeCells(t.byHook.organic, null), total: outcomeCells(hookTotal(t), spendOf.totals.spend), ads,
       google: gj.rows.map((g) => googleCells(g, gj.imported)),
       google_spend: { imported: gj.imported, np_spend: gj.np_spend, wnw_spend: gj.wnw_spend, other_spend: gj.other_spend, brands },
-      wnw_left_out: t.wnw_left_out,
+      wnw_left_out: t.wnw_left_out, google_unrecognised: t.google_unrecognised,
     }
   } catch {
     return { state: 'unavailable', reason: 'The calls and enrolments could not be read.' }
@@ -432,10 +435,10 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       return NextResponse.json({ error: 'The Conversions API run failed. The job record has the reason.' }, { status: 500 })
     }
   }
-  // the Google Ads spend import (src/lib/ads/google-spend.ts), its own job; skipped until its four env names are set
+  // the Google Ads spend import (src/lib/ads/google-spend.ts), its own job; skipped until its eight env names are set
   if (body?.action === 'import_google') {
     try {
-      const r = await withJobRun(ctx.db, GOOGLE_JOB, () => importGoogleSpend(ctx.db))
+      const r = await withJobRun(ctx.db, GOOGLE_JOB, () => importGoogleSpend(ctx.db, { oidcToken: req.headers.get('x-vercel-oidc-token') }))
       return NextResponse.json({ rows: r.rows, ...r.detail })
     } catch {
       return NextResponse.json({ error: 'The Google import failed. The job record has the reason.' }, { status: 500 })

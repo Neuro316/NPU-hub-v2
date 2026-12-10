@@ -6,7 +6,8 @@
 // After the import, the Conversions API queue (src/lib/ads/capi.ts) runs in its own job_runs row (job ads-capi), so a
 // failure there never fails the import. It sends nothing while hub_ads.capi_enabled is off (the default).
 // Then the Google Ads spend import (src/lib/ads/google-spend.ts) in its own job_runs row (job ads-spend-google), so a
-// Google failure never fails the Meta import; it returns skipped until its four env names are set.
+// Google failure never fails the Meta import; it returns skipped until its eight env names are set, and outside a
+// Vercel function (no x-vercel-oidc-token header).
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabase } from '@/lib/supabase'
 import { cronAuthorized } from '@/lib/cron-auth'
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
       const left = 105_000 - (Date.now() - t0)
       if (left < 15_000) google = { skipped: 'no time left after the Meta import; the next run or Run Google import continues' }
       else {
-        const g = await withJobRun(db, GOOGLE_JOB, () => importGoogleSpend(db, { budgetMs: left - 10_000 }))
+        const g = await withJobRun(db, GOOGLE_JOB, () => importGoogleSpend(db, { budgetMs: left - 10_000, oidcToken: req.headers.get('x-vercel-oidc-token') }))
         google = { rows: g.rows, ...g.detail }
       }
     } catch (e: any) {

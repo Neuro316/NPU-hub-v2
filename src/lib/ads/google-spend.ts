@@ -6,8 +6,17 @@
 // Google Ads API, confirmed against developers.google.com on Dec 10 2026 (pages quoted in the PR and report):
 //   version v26 (sunset-dates: "v26 (Latest)", released Oct 14 2026); REST POST https://googleads.googleapis.com/<version>/customers/<id>/googleAds:searchStream
 //     with {"query": GAQL}; the response is an array of batches, each with results in camelCase.
-//   authentication: a service account added as a user on the accounts (no domain-wide delegation); its access token
-//     comes from the JWT bearer grant at https://oauth2.googleapis.com/token, scope https://www.googleapis.com/auth/adwords.
+//   authentication, keyless (hub-analytics inbox 014; the org policy iam.disableServiceAccountKeyCreation forbids keys):
+//     1. the Vercel OIDC token, which Vercel sets "to the x-vercel-oidc-token header on the Function's Request object"
+//        (vercel.com/docs/oidc/access-other-services); the caller passes it in, VERCEL_OIDC_TOKEN is the fallback.
+//        None: the run is skipped (NO_OIDC) before any request, so a run outside Vercel writes nothing.
+//     2. Google STS, POST https://sts.googleapis.com/v1/token, form-encoded as Google's REST example: grant_type
+//        token-exchange, audience //iam.googleapis.com/projects/<GCP_PROJECT_NUMBER>/locations/global/
+//        workloadIdentityPools/<pool>/providers/<provider>, scope cloud-platform, requested_token_type access_token,
+//        subject_token_type jwt, subject_token; no Authorization header. Reads access_token.
+//     3. IAM Credentials, POST https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/<email>:generateAccessToken
+//        with "Authorization: Bearer <STS token>" and {"scope": ["https://www.googleapis.com/auth/adwords"], "lifetime":
+//        "3600s"}. Reads accessToken: the token the Ads API calls carry.
 //   no developer-token header: developer tokens were sunset Sep 9 2026; access is per Cloud project.
 //   login-customer-id: the manager's id, digits only, on every request (the accounts are reached through the manager).
 //
@@ -27,9 +36,8 @@
 // Window and runs as the Meta import (spend.ts planRun): the first run backfills 90 days, then the last 7 days each run,
 // in chunks inside the time budget, upserting on the existing key; a chunk is written only once all of it is in hand.
 //
-// Nothing secret is ever logged, returned or stored: the service account key and the access token never leave this
-// file, and Google's error text is scrubbed (scrubGoogle) before it is recorded.
-import { createSign } from 'node:crypto'
+// Nothing secret is ever logged, returned or stored: the OIDC token, the STS token and the access token never leave
+// this file, and Google's error text is scrubbed (scrubGoogle) of all three before it is recorded.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { nyParts } from '@/lib/notify/rules'
 import { planRun, BACKFILL_DAYS, SPEND_CONFLICT, NP_ORG, type Chunk } from '@/lib/ads/spend'
@@ -37,9 +45,15 @@ import { planRun, BACKFILL_DAYS, SPEND_CONFLICT, NP_ORG, type Chunk } from '@/li
 export const GOOGLE_JOB = 'ads-spend-google'
 export const ADS_API_VERSION = 'v26'
 export const ADS_SCOPE = 'https://www.googleapis.com/auth/adwords'
-export const TOKEN_URL = 'https://oauth2.googleapis.com/token'
+export const STS_URL = 'https://sts.googleapis.com/v1/token'
+export const STS_SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
+export const IAM_CREDENTIALS = 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'
+export const NO_OIDC = 'No Vercel OIDC token: the Google import runs only inside a Vercel production or preview function.'
 const ADS_BASE = 'https://googleads.googleapis.com/'
-export const GOOGLE_ENV = ['GOOGLE_ADS_SERVICE_ACCOUNT_JSON', 'GOOGLE_ADS_CUSTOMER_ID_NP', 'GOOGLE_ADS_CUSTOMER_ID_WNW', 'GOOGLE_ADS_LOGIN_CUSTOMER_ID'] as const
+export const GOOGLE_ENV = [
+  'GCP_PROJECT_ID', 'GCP_PROJECT_NUMBER', 'GCP_SERVICE_ACCOUNT_EMAIL', 'GCP_WORKLOAD_IDENTITY_POOL_ID', 'GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID',
+  'GOOGLE_ADS_CUSTOMER_ID_NP', 'GOOGLE_ADS_CUSTOMER_ID_WNW', 'GOOGLE_ADS_LOGIN_CUSTOMER_ID',
+] as const
 export const NO_KEYWORD_AD_NAME = '(no keyword)'
 const REQUEST_TIMEOUT_MS = 20_000
 const TRIES = 3
@@ -49,7 +63,7 @@ const UPSERT_BATCH = 500
 /** A customer id as the API takes it: digits only (936-419-9090 is 9364199090). */
 export const digits = (v: unknown): string => String(v ?? '').replace(/\D/g, '')
 
-/** The first of the four env names that is not set, or null. */
+/** The first of the eight env names that is not set, or null. */
 export function missingGoogleEnv(env: Record<string, string | undefined>): string | null {
   for (const k of GOOGLE_ENV) if (!String(env[k] ?? '').trim()) return k
   return null
@@ -168,7 +182,9 @@ export function scrubGoogle(text: string, secrets: readonly string[] = []): stri
   return t
     .replace(/-----BEGIN [A-Z ]*-----[\s\S]*?(-----END [A-Z ]*-----|$)/g, '[key]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [token]')
-    .replace(/(access_token|assertion|private_key|refresh_token|client_secret)("?\s*[:=]\s*"?)[^"&\s,}]+/gi, '$1$2[secret]')
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[jwt]')
+    .replace(/ya29\.[A-Za-z0-9._-]+/g, '[token]')
+    .replace(/(access_token|accessToken|subject_token|subjectToken|assertion|private_key|refresh_token|client_secret)("?\s*[:=]\s*"?)[^"&\s,}]+/gi, '$1$2[secret]')
     .replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[credentials]@')
     .slice(0, 500)
 }
@@ -189,26 +205,6 @@ export function errorInfo(http: number, body: unknown, secrets: readonly string[
 
 type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ status: number; json(): Promise<any> }>
 type Sleep = (ms: number) => Promise<void>
-export interface ServiceAccount { client_email: string; private_key: string }
-
-/** The service account JSON read strictly; null when it is not one. Never logged. */
-export function readServiceAccount(json: string): ServiceAccount | null {
-  try {
-    const v = JSON.parse(json)
-    return v && typeof v.client_email === 'string' && typeof v.private_key === 'string' ? { client_email: v.client_email, private_key: v.private_key } : null
-  } catch { return null }
-}
-
-const b64url = (x: Buffer | string) => Buffer.from(x).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')
-
-/** The signed JWT for the bearer grant (RS256; iss, scope, aud, iat, exp at most one hour later). */
-export function signedAssertion(sa: ServiceAccount, nowSec: number): string {
-  const head = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
-  const claims = b64url(JSON.stringify({ iss: sa.client_email, scope: ADS_SCOPE, aud: TOKEN_URL, iat: nowSec, exp: nowSec + 3600 }))
-  const sig = createSign('RSA-SHA256').update(`${head}.${claims}`).sign(sa.private_key)
-  return `${head}.${claims}.${b64url(sig)}`
-}
-
 async function post(url: string, headers: Record<string, string>, body: string, secrets: readonly string[], fetchImpl: Fetch, sleep: Sleep): Promise<any> {
   let last: GoogleErrorInfo | null = null
   for (let i = 0; i < TRIES; i++) {
@@ -263,19 +259,39 @@ export interface GoogleImportOpts {
   env?: Record<string, string | undefined>
   fetchImpl?: Fetch
   sleep?: Sleep
-  /** tests: an access token instead of the JWT exchange */
+  /** the Vercel OIDC token from the request's x-vercel-oidc-token header; VERCEL_OIDC_TOKEN when absent */
+  oidcToken?: string | null
+  /** tests: an access token instead of the OIDC, STS and generateAccessToken exchange */
   tokenImpl?: () => Promise<string>
 }
-export interface GoogleImportResult { rows: number; detail: Record<string, unknown> }
 
-async function accessToken(sa: ServiceAccount, fetchImpl: Fetch, sleep: Sleep): Promise<string> {
-  const assertion = signedAssertion(sa, Math.floor(Date.now() / 1000))
-  const body = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }).toString()
-  const json = await post(TOKEN_URL, { 'content-type': 'application/x-www-form-urlencoded' }, body, [assertion, sa.private_key], fetchImpl, sleep)
-  const t = typeof json?.access_token === 'string' ? json.access_token : ''
-  if (!t) throw new GoogleAdsError({ http: null, status: 'no_token', code: null, message: 'the token response had no access_token' })
-  return t
+/** The STS audience: the workload identity provider's full name, by project NUMBER (never the project id). */
+export const stsAudience = (env: Record<string, string | undefined>): string =>
+  `//iam.googleapis.com/projects/${String(env.GCP_PROJECT_NUMBER ?? '').trim()}/locations/global/workloadIdentityPools/${String(env.GCP_WORKLOAD_IDENTITY_POOL_ID ?? '').trim()}/providers/${String(env.GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID ?? '').trim()}`
+
+/** OIDC token to STS token to the service account's access token (scope adwords). Every token joins `secrets`. */
+async function federatedAccessToken(env: Record<string, string | undefined>, oidc: string, fetchImpl: Fetch, sleep: Sleep, secrets: string[]): Promise<string> {
+  const sts = await post(STS_URL, { 'content-type': 'application/x-www-form-urlencoded' }, new URLSearchParams({
+    audience: stsAudience(env),
+    grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+    requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+    scope: STS_SCOPE,
+    subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
+    subject_token: oidc,
+  }).toString(), secrets, fetchImpl, sleep)
+  const stsToken = typeof sts?.access_token === 'string' ? sts.access_token : ''
+  if (!stsToken) throw new GoogleAdsError({ http: null, status: 'no_token', code: null, message: 'the STS response had no access_token' })
+  secrets.push(stsToken)
+  const email = String(env.GCP_SERVICE_ACCOUNT_EMAIL ?? '').trim()
+  const gen = await post(`${IAM_CREDENTIALS}${encodeURIComponent(email)}:generateAccessToken`,
+    { authorization: `Bearer ${stsToken}`, 'content-type': 'application/json' },
+    JSON.stringify({ scope: [ADS_SCOPE], lifetime: '3600s' }), secrets, fetchImpl, sleep)
+  const token = typeof gen?.accessToken === 'string' ? gen.accessToken : ''
+  if (!token) throw new GoogleAdsError({ http: null, status: 'no_token', code: null, message: 'generateAccessToken returned no accessToken' })
+  secrets.push(token)
+  return token
 }
+export interface GoogleImportResult { rows: number; detail: Record<string, unknown> }
 
 async function lastReached(db: SupabaseClient): Promise<string | null> {
   const { data, error } = await db.from('job_runs').select('detail').eq('job', GOOGLE_JOB).eq('ok', true)
@@ -292,8 +308,9 @@ export async function importGoogleSpend(db: SupabaseClient, opts: GoogleImportOp
   const env = opts.env ?? (process.env as Record<string, string | undefined>)
   const missing = missingGoogleEnv(env)
   if (missing) return { rows: 0, detail: { skipped: `${missing} is not set` } }
-  const sa = readServiceAccount(String(env.GOOGLE_ADS_SERVICE_ACCOUNT_JSON))
-  if (!sa && !opts.tokenImpl) return { rows: 0, detail: { skipped: 'GOOGLE_ADS_SERVICE_ACCOUNT_JSON is not a service account key' } }
+  // fail closed outside Vercel: no OIDC token, no request and no write
+  const oidc = String(opts.oidcToken ?? env.VERCEL_OIDC_TOKEN ?? '').trim()
+  if (!oidc && !opts.tokenImpl) return { rows: 0, detail: { skipped: NO_OIDC } }
   const np = digits(env.GOOGLE_ADS_CUSTOMER_ID_NP), wnw = digits(env.GOOGLE_ADS_CUSTOMER_ID_WNW), manager = digits(env.GOOGLE_ADS_LOGIN_CUSTOMER_ID)
   const orgId = opts.orgId ?? NP_ORG
   const now = opts.now ?? new Date()
@@ -301,11 +318,11 @@ export async function importGoogleSpend(db: SupabaseClient, opts: GoogleImportOp
   const budget = opts.budgetMs ?? 60_000
   const fetchImpl: Fetch = opts.fetchImpl ?? ((url, init) => fetch(url, { ...init, cache: 'no-store' }))
   const sleep: Sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
-  const secrets: string[] = sa ? [sa.private_key] : []
+  const secrets: string[] = oidc ? [oidc] : []
 
   let token: string
   try {
-    token = opts.tokenImpl ? await opts.tokenImpl() : await accessToken(sa!, fetchImpl, sleep)
+    token = opts.tokenImpl ? await opts.tokenImpl() : await federatedAccessToken(env, oidc, fetchImpl, sleep, secrets)
   } catch (e) {
     if (e instanceof GoogleAdsError) return { rows: 0, detail: { google_error: { step: 'token', ...e.info } } }
     throw e

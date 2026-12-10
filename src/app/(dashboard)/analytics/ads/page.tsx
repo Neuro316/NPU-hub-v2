@@ -192,8 +192,9 @@ function OutcomeNotes({ o }: { o: OutcomesBlock | undefined }) {
   return (<>
     <p className="text-[10px] text-gray-400 mt-2">{OUTCOME_HELP} Organic shows counts only. The Total sums the hook rows H0 to W1, never organic or Google. The webinar scorecard is not changed by these columns.</p>
     <p className="text-[10px] text-gray-400 mt-1">Google Ads: a person whose first touch has utm_source google or adwords, one row per keyword (utm_term), sorted by leads. They never count in a Meta hook row, even when their utm_content looks like a hook. Google spend joins its keyword row by the keyword text, case ignored; NP Google spend with no Hub keyword row is a row of its own with zero leads. The Link CTR column on a Google row is clicks over impressions (Google has no separate link clicks), and its cost per lead is spend over Hub leads.</p>
+    {(o.google_unrecognised ?? 0) > 0 && <p className="text-[10px] text-gray-400 mt-1">Google visitors with an unrecognised campaign: {int(o.google_unrecognised)} (counted as Neuro Progeny; a new campaign or a changed URL suffix shows here).</p>}
     {o.google_spend && <p className="text-[10px] text-gray-400 mt-1">WNW Google spend in this range: {usd(o.google_spend.wnw_spend)} (not in these tables).{o.google_spend.other_spend > 0 ? ` Google spend on a customer id with no brand: ${usd(o.google_spend.other_spend)} (not in these tables).` : ''}</p>}
-    <p className="text-[10px] text-gray-400 mt-1">Waynesville Neuro Wellness: {int(o.wnw_left_out)} {o.wnw_left_out === 1 ? 'person' : 'persons'} with a lead, call or enrolment in this range left out as WNW (a card in the Waynesville Neuro Wellness pipeline). WNW needs its own view.</p>
+    <p className="text-[10px] text-gray-400 mt-1">Waynesville Neuro Wellness: {int(o.wnw_left_out)} {o.wnw_left_out === 1 ? 'person' : 'persons'} with a lead, call or enrolment in this range left out as WNW (a card in the Waynesville Neuro Wellness pipeline, or a Google visit from a WNW campaign: utm_campaign wnw-search-local or a WNW campaign id). WNW needs its own view.</p>
   </>)
 }
 
@@ -262,7 +263,7 @@ export default function AdsDashboardPage() {
     }
   }, [importDays])
 
-  // the Google Ads spend import (job ads-spend-google): skipped until its env names are set
+  // the Google Ads spend import (job ads-spend-google): skipped until its env names are set, and outside Vercel
   const runGoogle = async () => {
     setRunning(true); setRunMsg(null)
     try {
