@@ -101,7 +101,8 @@ export const BOOKING_LINK_CID_KEY = 'cid'
 export const ATTRIBUTION = { model: 'first_touch', windowDays: 30 } as const
 
 /** contact_attribution.source: where the lead came from. */
-export const LEAD_SOURCES = ['meta_lead_form', 'zoom_direct', 'live_page', 'university', 'participant_import', 'klaviyo_cyy'] as const
+export const LEAD_SOURCES = ['meta_lead_form', 'zoom_direct', 'live_page', 'university', 'participant_import', 'klaviyo_cyy',
+  'website_workbook'] as const
 export type LeadSource = (typeof LEAD_SOURCES)[number]
 
 /** Meta's platform value; contact_attribution.platform is this for a Meta lead and null otherwise. */
@@ -134,12 +135,44 @@ export interface HubCyySettings {
   /** Optional override of HELD_STATUSES: booking status values that mean the call was held. */
   held_statuses?: string[]
   /**
+   * Days BEFORE the sign-up a discovery booking may be made and still count as a Choose Your Year booked call. Absent
+   * means 0 (Shane, Dec 8 2026 ~9:00 AM ET, hub-ingest inbox 018: a booking made before someone registers does not
+   * count; the person still counts as a registrant). Any value above 0 re-enables the lookback.
+   */
+  booking_lookback_days?: number
+  /**
    * Optional: the sign-up page's consent wording by time, oldest first (PageVersion). When set it REPLACES
    * CYY_PAGE_VERSIONS whole. Malformed, the Klaviyo import refuses to write and says why (readPageVersions).
    */
   page_versions?: PageVersion[]
   /** Optional: more hook codes accepted from utm_content, beyond HOOK_CODES (exact value, trimmed, case ignored). */
   extra_hook_codes?: string[]
+  /**
+   * Optional: the Meta instant form ids whose leads are Choose Your Year leads (campaign tag, card at Registered).
+   * A lead from any other form is still captured, tagged meta_form:<form id>. Absent or empty: every form is other.
+   * Malformed, the Meta lead write refuses and says why (readMetaFormIds).
+   */
+  meta_form_ids?: string[]
+  /**
+   * Optional: what a ticked SMS box grants, per Meta form id: service or marketing. Set by a person from the box's
+   * wording, never inferred. A ticked box on a form with no entry records nothing (sms_kind_not_set).
+   */
+  meta_form_sms_kinds?: Record<string, ConsentKind>
+  /**
+   * Optional: the exact words of the email notice on neuroprogeny.com/workbook, as the visitor saw them, written by the
+   * coordinator from the website chat's copy. The workbook source records email consent only when this is set (a
+   * non-empty string); a text sent by the browser is never evidence. Absent: nothing recorded (notice_not_set).
+   * Malformed: nothing recorded (notice_malformed), the sign-up itself is still written (readWorkbookNotice).
+   */
+  workbook_notice_text?: string
+  /**
+   * Optional: true turns on the Choose Your Year registrant pull, GET /api/cron/cyy-registrants every 5 minutes (Zoom
+   * registrants of meeting_id, and the last 2 days of leads of meta_form_ids). Absent or anything but true: off.
+   * Hub Ingest inbox 015. Set by a person.
+   */
+  auto_pull?: boolean
+  /** Optional: extra staff test emails, never counted as registrants and left out of the backfill (registrations.ts isStaffTest). */
+  test_emails?: string[]
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -162,8 +195,12 @@ export type PipelineStageName = (typeof PIPELINE_STAGES)[number]['name']
 
 // ─── Tags (free text on contacts.tags; no registry, nothing has to exist before it is assigned) ──────────────────
 
-/** H0 to H6 are hooks; W1 is both a hook row and an audience (it gives hook:W1 and warm:W1). */
-export const HOOKS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const
+/**
+ * H0 to H7 are hooks; W1 is both a hook row and an audience (it gives hook:W1 and warm:W1). H7 replaced H4 in the live
+ * ads on Dec 5 2026 (coordinator-inbox 045, ad NP_Live_H7_Overstimulated_US-CA_woodsvideo, utm_content H7); H2, H3 and
+ * H4 stay for history.
+ */
+export const HOOKS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const
 export type Hook = (typeof HOOKS)[number]
 export type HookTag = `hook:${Hook}` | 'hook:organic'
 
@@ -183,11 +220,11 @@ export const HOOK_TAGS: readonly HookTag[] = [...HOOKS.map((h) => `hook:${h}` as
 export const FLAG_TAGS = [TAGS.noShow, TAGS.giveawayEligible, TAGS.giveawayWinnerPhase1,
   TAGS.existingClient, TAGS.doNotCall] as const
 
-const AD_NAME_HOOK = /^NP_Live_(H[0-6]|W1)(?:_|$)/i
+const AD_NAME_HOOK = /^NP_Live_(H[0-7]|W1)(?:_|$)/i
 
 /**
  * Ad names follow NP_Live_H#_<audience>_<format>, or NP_Live_W1_... for the W1 row; the hook is parsed from ad_name
- * (there is no hook field). hook:H0 to hook:H6, hook:W1, or hook:organic when there is no ad or the name does not match.
+ * (there is no hook field). hook:H0 to hook:H7, hook:W1, or hook:organic when there is no ad or the name does not match.
  */
 export function hookFromAdName(adName: string | null | undefined): HookTag {
   const m = AD_NAME_HOOK.exec(String(adName ?? '').trim())
@@ -196,11 +233,16 @@ export function hookFromAdName(adName: string | null | undefined): HookTag {
 
 /**
  * Hook codes that are not an ad hook: the utm_content of a link in an email or a post, matched as the WHOLE value
- * (trimmed, case ignored) and kept in lower case. sensorium_dec9: the Dec 9 Sensorium email's sign-up link
- * (hub-ingest-chat-inbox 012 item 4). Not W1, no warm tag. hub_cyy.extra_hook_codes adds more with no code change.
+ * (trimmed, case ignored) and kept in lower case, BEFORE the H0 to H7 token rule. sensorium_dec9: the Dec 9 Sensorium
+ * email's sign-up link (hub-ingest-chat-inbox 012 item 4). email_dec9_h0, _h1, _h4, _h5, _h6: the Dec 9 email's five
+ * batches, one per hook (coordinator-inbox 040, Dec 4 2026, relayed in hub-ingest inbox 011); email_dec9_h7: the H4 batch
+ * became H7 (coordinator-inbox 045 item 3, Dec 5 2026), and email_dec9_h4 stays for history. Built in because the
+ * token rule would otherwise read "h0" in email_dec9_h0 as the paid ad hook H0. Not W1, no warm tag.
+ * hub_cyy.extra_hook_codes adds more with no code change.
  */
-export const HOOK_CODES = ['sensorium_dec9'] as const
-/** An ad hook (H0 to H6, W1), a hook code in lower case, or 'organic'. */
+export const HOOK_CODES = ['sensorium_dec9', 'email_dec9_h0', 'email_dec9_h1', 'email_dec9_h4', 'email_dec9_h5', 'email_dec9_h6',
+  'email_dec9_h7'] as const
+/** An ad hook (H0 to H7, W1), a hook code in lower case, or 'organic'. */
 export type HookValue = Hook | string
 
 const normCode = (s: unknown) => String(s ?? '').trim().toLowerCase()
@@ -226,7 +268,7 @@ export function hookCodes(extra?: unknown): string[] {
 /**
  * THE hook from a utm_content value, for every reader (the Klaviyo import, the University events route): a known hook
  * code (HOOK_CODES or `extraCodes`), matched as the whole value, trimmed and case ignored, comes back in lower case.
- * Otherwise the first token (split on anything not a letter or digit) that is H0 to H6 or W1. Else 'organic'.
+ * Otherwise the first token (split on anything not a letter or digit) that is H0 to H7 or W1. Else 'organic'.
  * Reads an ad name (NP_Live_H3_...) or a bare value (h3, W1) alike.
  */
 export function hookFromUtm(utmContent: string | null | undefined, extraCodes: readonly string[] = []): HookValue | 'organic' {
@@ -341,6 +383,9 @@ export function qualifierTags(q: Qualifiers): string[] {
 export type ConsentTick = boolean
 
 // ─── Payload 1: Meta lead (instant form "NP Choose Your Year Dec 15 | Registration v1") ────────────────────────────
+// Read from the Graph API by the webhook (POST /api/intake/meta) and the staff pull (src/lib/ads/meta-leads.ts). The
+// answers are mapped by the form's question keys (META_FIELD_MAP); consent comes from what the FORM showed (its notice
+// and its checkboxes, read from the form), never from a tick field of the lead alone.
 
 export interface MetaLead {
   full_name: string
@@ -349,7 +394,13 @@ export interface MetaLead {
   phone?: string | null
   q1?: string | null
   q2?: string | null
+  /** Answers to form questions META_FIELD_MAP does not know, under their own question keys. Never guessed into q1 or q2. */
+  qualifiers?: Record<string, string>
+  /** The custom disclaimer checkboxes as the lead answered them (checkbox key, ticked or not). */
+  checkboxes?: Array<{ key: string; checked: boolean }>
+  /** Not used by the webhook: consent comes from the form (meta-leads.ts decideMetaConsent). */
   email_consent?: ConsentTick
+  /** Not used by the webhook: consent comes from the form (meta-leads.ts decideMetaConsent). */
   sms_consent?: ConsentTick
   form_id: string
   /** Meta's lead id (leadgen_id). Unique per lead; the idempotency key (ad_events.external_id for the lead event). */
@@ -365,6 +416,69 @@ export interface MetaLead {
   platform: MetaPlatform
   /** Meta's is_organic: true when the lead did not come from an ad (gives hook:organic). */
   is_organic?: boolean | null
+}
+
+/** POST /api/intake/meta: Meta's webhook (Page object, leadgen field). Public, exact path; its own checks. */
+export const META_WEBHOOK_PATH = '/api/intake/meta'
+/** contact_attribution.source and the lead event's source for a Meta lead. */
+export const META_LEAD_SOURCE = 'meta_lead_form'
+/** contacts.source for a contact a Meta lead creates: an import source, so metrics never count it twice. */
+export const META_CONTACT_SOURCE = 'import_meta_lead'
+/** The tag a lead from a form outside hub_cyy.meta_form_ids gets: meta_form:<form id>. */
+export const META_FORM_TAG_PREFIX = 'meta_form:'
+/** ad_events.external_id of a Meta lead: meta:<leadgen id>. */
+export const metaExternalId = (leadId: string) => `meta:${String(leadId).trim()}`
+
+/**
+ * Pure: hub_cyy.meta_form_ids read strictly. Absent or null is [] (every form is other). Anything that is not an array
+ * of non-empty strings is a problem stated in words; the Meta lead write refuses on it.
+ */
+export function readMetaFormIds(v: unknown): { ids: string[]; problem: string | null } {
+  if (v === undefined || v === null) return { ids: [], problem: null }
+  if (!Array.isArray(v)) return { ids: [], problem: 'hub_cyy.meta_form_ids must be an array of form id strings.' }
+  const bad = v.findIndex((x) => typeof x !== 'string' || !x.trim())
+  if (bad !== -1) return { ids: [], problem: `hub_cyy.meta_form_ids[${bad}] must be a non-empty string.` }
+  return { ids: Array.from(new Set(v.map((x: string) => x.trim()))), problem: null }
+}
+
+/**
+ * Pure: hub_cyy.meta_form_sms_kinds read strictly. Absent or null is {}. Present, an object of form id to service or
+ * marketing; anything else is a problem stated in words, and the Meta lead write refuses on it.
+ */
+export function readMetaSmsKinds(v: unknown): { kinds: Record<string, ConsentKind>; problem: string | null } {
+  if (v === undefined || v === null) return { kinds: {}, problem: null }
+  if (typeof v !== 'object' || Array.isArray(v)) return { kinds: {}, problem: 'hub_cyy.meta_form_sms_kinds must be an object of form id to service or marketing.' }
+  const out: Record<string, ConsentKind> = {}
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (!k.trim()) return { kinds: {}, problem: 'hub_cyy.meta_form_sms_kinds has an empty form id.' }
+    if (x !== 'service' && x !== 'marketing') return { kinds: {}, problem: `hub_cyy.meta_form_sms_kinds.${k.trim()} must be service or marketing.` }
+    out[k.trim()] = x
+  }
+  return { kinds: out, problem: null }
+}
+
+// ─── The Choose Your Year workbook (neuroprogeny.com/workbook, hub-ingest inbox 012 Part 2) ───────────────────────
+
+/** contact_attribution.source and ad_events.source for a workbook request. */
+export const WORKBOOK_LEAD_SOURCE = 'website_workbook'
+/** The lead-capture source name the website sends. */
+export const WORKBOOK_SOURCE_ID = 'np-cyy-workbook'
+/** The contact's source key, and the consent source of an email grant. */
+export const WORKBOOK_SOURCE_KEY = 'website:np-cyy-workbook'
+export const WORKBOOK_TAG = 'Choose Your Year workbook'
+export const WORKBOOK_LANDED_VIA = 'neuroprogeny.com/workbook'
+export const WORKBOOK_PAGE_URL = 'https://neuroprogeny.com/workbook'
+/** The lead row's external_id: workbook: and the lower-cased email. */
+export const workbookExternalId = (email: string) => `workbook:${String(email ?? '').trim().toLowerCase()}`
+
+/**
+ * Pure: hub_cyy.workbook_notice_text read strictly. Absent or null: no text, no problem (consent stays off,
+ * notice_not_set). A non-empty string: the text, trimmed. Anything else: no text and the problem in words.
+ */
+export function readWorkbookNotice(v: unknown): { text: string | null; problem: string | null } {
+  if (v === undefined || v === null) return { text: null, problem: null }
+  if (typeof v !== 'string' || !v.trim()) return { text: null, problem: 'hub_cyy.workbook_notice_text must be a non-empty string.' }
+  return { text: v.trim(), problem: null }
 }
 
 // ─── Payload 2: Zoom registrant (API add, and the daily registrant pull) ─────────────────────────────────────────
@@ -598,6 +712,14 @@ export interface KlaviyoProfileRow {
   cyy_email_notice?: string | null
   /** The SMS box text the page showed, sent with cyy_consent_version: preferred over the version's sms_text. */
   cyy_sms_text?: string | null
+  /** Page v6 (coordinator-inbox 045 item 1, Dec 5 2026): whether the person typed a question for the call. */
+  cyy_has_question?: boolean | null
+  /**
+   * Page v6: the person's question, free text, trimmed and cut to 1,000 characters. Kept only in
+   * contact_attribution.qualifiers.question (first touch) and shown on the call task and /ads/calls. Never a tag, never
+   * logged, never sent to Meta.
+   */
+  cyy_question?: string | null
 }
 
 /**
@@ -768,7 +890,8 @@ export interface ContactAttributionRow {
   utm_term: string | null
   q1: string | null
   q2: string | null
-  qualifiers: Qualifiers
+  /** q1 and q2 as shown, and for a Meta lead the answers to questions META_FIELD_MAP does not know, by question key. */
+  qualifiers: Qualifiers & Record<string, string | null>
   booking_answers: Record<string, unknown> | null
   zoom_registrant_id: string | null
   zoom_join_url: string | null

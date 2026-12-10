@@ -183,11 +183,20 @@ const LEAD_CAPTURE_FILES = new Set(['src/lib/supabase-middleware.ts'])
 // own constant-time Bearer check is proved by scripts/ads/ingest-tamper.cjs events-auth)
 const EVENTS_BASE = process.env.EVENTS_BASE || '59b80fe'
 const EVENTS_FILES = new Set(['src/lib/supabase-middleware.ts'])
+// The ads ingest added the exact public path /api/intake/meta, the Meta lead ads webhook (same ruling; its verify token and
+// raw-body signature checks are proved by scripts/ads/ingest-tamper.cjs meta-verify and meta-signature)
+const META_WEBHOOK_BASE = process.env.META_WEBHOOK_BASE || '281e9a4'
+const META_WEBHOOK_FILES = new Set(['src/lib/supabase-middleware.ts'])
 // No reply needed (hub_250, 2026-11-23) put the Resolve button in the Conversations thread header (scope text_waiting,
 // opened by ?resolve=1 from #np-follow-ups) and then a header that wraps at phone width, on purpose, so the page is compared
 // with the commit of that layout fix instead of its earlier pin.
 const RESOLVE_BASE = process.env.RESOLVE_BASE || '1771964'
 const RESOLVE_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx'])
+// The follow-ups redesign (hub-ops inbox 004, 8839c4a) put the drafted reply in the Conversations reply box and made
+// /api/sms/send close that draft as sent (and skip SMS consent only for a reply to their waiting text), on purpose, so
+// both are compared with that commit. No call path moved.
+const FOLLOWUPS_BASE = process.env.FOLLOWUPS_BASE || '8839c4a'
+const FOLLOWUPS_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx', 'src/app/api/sms/send/route.ts'])
 const base = (f, ref = BASE) => {
   if (MULTI_PIPELINE_FILES.has(f)) ref = MULTI_PIPELINE_BASE
   if (ORG_VAULT_FILES.has(f)) ref = ORG_VAULT_BASE
@@ -198,7 +207,9 @@ const base = (f, ref = BASE) => {
   if (MAIL_SEARCH_FILES.has(f)) ref = MAIL_SEARCH_BASE
   if (LEAD_CAPTURE_FILES.has(f)) ref = LEAD_CAPTURE_BASE
   if (EVENTS_FILES.has(f)) ref = EVENTS_BASE
+  if (META_WEBHOOK_FILES.has(f)) ref = META_WEBHOOK_BASE
   if (RESOLVE_FILES.has(f)) ref = RESOLVE_BASE
+  if (FOLLOWUPS_FILES.has(f)) ref = FOLLOWUPS_BASE
   try { return norm(execFileSync('git', ['show', `${ref}:${f}`], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
   catch (e) { console.error(`git show ${ref}:${f} failed (is the history fetched?)`); process.exit(2) }
 }

@@ -2,9 +2,10 @@
 // of the export"). Built in the browser from the data already on the page; escaping is csvCell/toCsv in roi.ts.
 // Each file opens with two metadata lines as ordinary cells (range and dates, export time in New York, newest import,
 // include and exclude lists, the spend the exclude list left out of the range), then the column header, then the rows.
-import { toCsv, type AdLine, type NoLeadFlag } from '@/lib/ads/roi'
+import { toCsv, type AdLine, type NoLeadFlag, type WorkbookDownloads, type WorkbookBucket } from '@/lib/ads/roi'
 import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
+import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells } from '@/lib/ads/outcomes'
 
 interface SpendLine {
   spend: number; impressions: number; link_ctr: number | null; hold_rate: number | null; frequency: number | null
@@ -17,6 +18,8 @@ export interface ExportData {
   settings: { campaign_name_include: string[]; campaign_name_exclude: string[] }
   left_out: { amount: number; campaigns: number }
   no_leads: NoLeadFlag[]
+  workbook?: ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
+  outcomes?: OutcomesBlock
   status: { lastImportedAt: string | null }
   hooks: (SpendLine & { row: string })[]; totals: SpendLine
   ads: AdLine[]
@@ -24,6 +27,25 @@ export interface ExportData {
   broadcasts?: { state: 'ready'; rows: BroadcastRow[] } | { state: 'unavailable'; reason: string }
 }
 type Cell = string | number | null
+
+/** /api/analytics/ads outcomes: calls, enrolments, costs and lead-to-call by first touch (src/lib/ads/outcomes.ts). */
+export type OutcomesBlock = { state: 'unavailable'; reason: string } | {
+  state: 'ready'
+  hooks: Record<string, OutcomeCells>; organic: OutcomeCells; total: OutcomeCells
+  ads: Record<string, OutcomeCells>
+  google: ({ keyword: string; leads: number } & OutcomeCells)[]
+  wnw_left_out: number
+}
+
+export const OUTCOME_HEAD = ['Calls booked', 'Cost per call ($)', 'Enrolments', 'Cost per enrolment ($)', 'Lead-to-call rate (%)', 'Hub leads']
+/** The outcome cells as words where words are meant: a dash is an empty cell, never 0. */
+export function outcomeCsv(o: OutcomesBlock | undefined, c: OutcomeCells | null | undefined): Cell[] {
+  if (!o || o.state !== 'ready') return ['unavailable', 'unavailable', 'unavailable', 'unavailable', 'unavailable', 'unavailable']
+  if (!c) return [0, null, 0, null, null, 0]
+  const cost = (v: OutcomeCells['cost_per_call']): Cell => (v === SPEND_NOT_IMPORTED ? SPEND_NOT_IMPORTED : money(v))
+  return [c.calls, cost(c.cost_per_call), c.enrolments, cost(c.cost_per_enrolment),
+    c.lead_to_call === WAITING_ON_IMPORT ? WAITING_ON_IMPORT : pct(c.lead_to_call), c.hub_leads]
+}
 
 const money = (v: number | null | undefined): Cell => (v == null ? null : Math.round(v * 100) / 100)
 const pct = (v: number | null | undefined): Cell => (v == null ? null : Math.round(v * 10000) / 100)
@@ -49,12 +71,15 @@ function meta(d: ExportData, stamp: string): Cell[][] {
 }
 
 const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Link clicks above clicks (ad-days)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
+/** A Google row's spend columns: spend, impressions, clicks and costs read spend not imported; the Meta-only ones are empty. */
+const GOOGLE_SPEND: Cell[] = [SPEND_NOT_IMPORTED, SPEND_NOT_IMPORTED, SPEND_NOT_IMPORTED, null, null, null, null, SPEND_NOT_IMPORTED]
 const spendCells = (l: SpendLine | null): Cell[] => (l
   ? [money(l.spend), l.impressions, pct(l.link_ctr), l.link_over_clicks ?? 0, pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
   : [null, null, null, null, null, null, null, null])
 
 /**
- * Export by hook: H0 to H6, W1, organic and Total. The last four columns come from the scorecard (whole webinar) and
+ * Export by hook: H0 to H7, W1, organic, other (workbook downloads only), Total (hook rows only), then the Google Ads
+ * keyword rows (source Google). The outcome columns close each line. The last four columns come from the scorecard (whole webinar) and
  * follow its state: empty while waiting on import; attend rate empty until the state is ready.
  */
 export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
@@ -67,24 +92,32 @@ export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: 
     if (!c) return [null, null, null, null]
     return [c.registrants, live.state === 'ready' ? pct(c.show_rate) : null, pct(c.registrants ? c.booked / c.registrants : null), money(c.cost_per_booked_call)]
   }
+  // workbook downloads in the range, per hook: their own column, never added to registrants or leads
+  const wb = d.workbook && d.workbook.state === 'ready' ? d.workbook : null
+  const wbOf = (h: WorkbookBucket | null): Cell => (wb ? (h === null ? wb.total : wb.byHook[h] ?? 0) : 'unavailable')
+  const o = d.outcomes, ready = o && o.state === 'ready' ? o : null
   const lines: Cell[][] = [
     ...meta(d, now.stamp),
-    ['Hook', ...SPEND_HEAD, `Registrants (${w?.label ?? 'webinar'}, whole webinar)`, 'Attend rate (%)', 'Booked rate (%)', 'Cost per booked call ($)'],
-    ...d.hooks.map((h) => [h.row, ...spendCells(h), ...scoreOf(h.row)]),
-    ['organic', ...spendCells(null), ...scoreOf('organic')],
-    ['Total', ...spendCells(d.totals), ...scoreOf(null)],
+    ['Hook', 'Source', ...SPEND_HEAD, `Registrants (${w?.label ?? 'webinar'}, whole webinar)`, 'Attend rate (%)', 'Booked rate (%)', 'Cost per booked call ($)', 'Workbook downloads (people, range)', ...OUTCOME_HEAD],
+    ...d.hooks.map((h) => [h.row, 'Meta', ...spendCells(h), ...scoreOf(h.row), wbOf(h.row as WorkbookBucket), ...outcomeCsv(o, ready?.hooks[h.row])]),
+    ['organic', 'Meta', ...spendCells(null), ...scoreOf('organic'), wbOf('organic'), ...outcomeCsv(o, ready?.organic)],
+    ['other', 'Meta', ...spendCells(null), null, null, null, null, wbOf('other'), null, null, null, null, null, null],
+    ['Total', 'Meta', ...spendCells(d.totals), ...scoreOf(null), wbOf(null), ...outcomeCsv(o, ready?.total)],
+    // Google Ads keyword rows: never in the hook Total; spend reads spend not imported until a Google import exists
+    ...(ready?.google ?? []).map((g) => [`Google Ads: ${g.keyword}`, 'Google', ...GOOGLE_SPEND, null, null, null, null, null, ...outcomeCsv(o, g)]),
   ]
   return { name: `ads-by-hook-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }
 
-/** Export by ad: the By ad table as shown, with the readiness marks. */
+/** Export by ad: the By ad table as shown, with the readiness marks and the outcome columns by first-touch ad_id. */
 export function byAdCsv(d: ExportData, at = new Date()): { name: string; csv: string } {
   const now = nyNow(at)
   const lines: Cell[][] = [
     ...meta(d, now.stamp),
-    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness', 'No leads recorded since'],
+    ['Ad name', 'Row', 'Ad set', 'Campaign', ...SPEND_HEAD, 'First day with spend', 'Last day with spend', 'Live', 'Readiness', 'No leads recorded since', ...OUTCOME_HEAD],
     ...d.ads.map((a) => [a.ad_name ?? a.ad_id, a.row, a.adset_name, a.campaign_name, ...spendCells(a), a.first_day, a.last_day, a.live, a.marks.join('; '),
-      d.no_leads.find((f) => (f.campaign_name ?? '') === (a.campaign_name ?? ''))?.since ?? null]),
+      d.no_leads.find((f) => (f.campaign_name ?? '') === (a.campaign_name ?? ''))?.since ?? null,
+      ...outcomeCsv(d.outcomes, d.outcomes?.state === 'ready' ? d.outcomes.ads[a.ad_id] : null)]),
   ]
   return { name: `ads-by-ad-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }

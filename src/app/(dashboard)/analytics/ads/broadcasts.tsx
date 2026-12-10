@@ -4,7 +4,7 @@
 // the webinar scorecard and What we kept. Read-only. Data: the broadcasts block of GET /api/analytics/ads, computed
 // in src/lib/ads/broadcasts.ts from the send rows and message_sends, never from the counters on hub_broadcasts.
 import { Download } from 'lucide-react'
-import type { BroadcastRow } from '@/lib/ads/broadcasts'
+import { hookTestRows, HOOK_TESTS, type BroadcastRow, type HookTest } from '@/lib/ads/broadcasts'
 
 export type BroadcastsBlock = ({ state: 'ready'; rows: BroadcastRow[] } | { state: 'unavailable'; reason: string }) & { window_days: number }
 
@@ -20,6 +20,49 @@ const words = (v: string) => <span className="text-gray-400 italic">{v}</span>
 function CountRate({ n, r, d = 1 }: { n: number | string | null; r: number | string | null; d?: number }) {
   if (typeof n === 'string') return words(n)
   return <>{int(n)}{n != null ? <span className="text-gray-400"> ({typeof r === 'string' ? r : pct(r, d)})</span> : null}</>
+}
+
+/**
+ * Hook test summary (inbox 008): one row per hook in the test's fixed order, facts only. Never sorted by result, no
+ * winner named, no row highlighted.
+ */
+function HookTestTable({ rows, test }: { rows: BroadcastRow[]; test: HookTest }) {
+  const lines = hookTestRows(rows, test)
+  if (!lines) return null
+  const cell = (v: number | string | null, rate: number | string | null) =>
+    typeof v === 'string' ? words(v) : v == null ? DASH : <>{int(v)}{rate != null && typeof rate === 'number' ? <span className="text-gray-400"> ({pct(rate)})</span> : null}</>
+  return (
+    <div className="pt-2 space-y-1">
+      <p className="text-[11px] font-semibold text-np-dark">Hook test: {test.label}</p>
+      <div className="overflow-x-auto">
+        <table className="w-full">
+          <thead>
+            <tr className="border-b border-gray-100">
+              <th className={`${TH} text-left`}>Hook</th>
+              <th className={TH}>Sent (group size)</th>
+              <th className={TH}>Delivered</th>
+              <th className={TH}>Clicked (rate over delivered)</th>
+              <th className={TH}>Choose Your Year sign-ups (rate over sent)</th>
+              <th className={TH}>Discovery calls booked</th>
+            </tr>
+          </thead>
+          <tbody>
+            {lines.map((l) => (
+              <tr key={l.hook} className="border-b border-gray-50">
+                <td className={`${TD} text-left`}><span className="font-semibold">{l.hook_label}</span><span className="text-[10px] text-gray-400"> {l.hook}</span></td>
+                <td className={TD}>{int(l.sent)}</td>
+                <td className={TD}>{int(l.delivered)}</td>
+                <td className={TD}>{cell(l.clicked, l.click_rate)}</td>
+                <td className={TD}>{cell(l.signups, l.signup_rate)}</td>
+                <td className={TD}>{int(l.booked)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-[10px] text-gray-500">Groups are random fifths of one list sent at the same time. Sign-ups reach the Hub with the Klaviyo import after Dec 15, so on Dec 10 compare clicks; compare sign-ups after the import.</p>
+    </div>
+  )
 }
 
 export function BroadcastsSection({ block, onExport, lastFile }: { block: BroadcastsBlock | undefined; onExport: () => void; lastFile: string | null }) {
@@ -61,7 +104,7 @@ export function BroadcastsSection({ block, onExport, lastFile }: { block: Broadc
                     <td className={`${TD} text-left whitespace-normal`}>
                       <span className="font-semibold">{r.name}</span>
                       <span className="block text-[10px] text-gray-500">
-                        {r.dry_run ? 'dry run' : `${r.kind.replace('_', '-')}, ${r.sending ? 'sending' : r.status}, ${ny(r.first_sent_at)} to ${ny(r.last_sent_at)} ET`}
+                        {r.dry_run ? `dry run${r.hook ? `, hook ${r.hook}` : ''}` : `${r.kind.replace('_', '-')}, ${r.sending ? 'sending' : r.status}, ${ny(r.first_sent_at)} to ${ny(r.last_sent_at)} ET`}
                       </span>
                     </td>
                     {r.dry_run ? (
@@ -89,6 +132,7 @@ export function BroadcastsSection({ block, onExport, lastFile }: { block: Broadc
                 ))}
               </tbody>
             </table>
+            {HOOK_TESTS.map((t) => <HookTestTable key={t.label} rows={block.rows} test={t} />)}
           </div>
         )}
       <div className="text-[10px] text-gray-500 space-y-0.5">

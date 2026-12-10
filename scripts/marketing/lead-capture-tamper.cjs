@@ -39,6 +39,16 @@ const RED_OF = { anyorigin: ['L_ORIGIN'], nohoneypot: ['L_HONEYPOT'], anysource:
   loosephone: ['L_PHONE'], blankwins: ['L_KEEP'], rawlike: ['L_MATCH'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-leadcap')
+// lead-capture.ts imports the workbook source's files from lib/ads (hub-ingest inbox 012), which the shared compiler's
+// folder list does not include: transpile them, untampered, into the same tree
+{
+  const path = require('path'), ts = require('typescript')
+  for (const rel of ['lib/ads/contract.ts', 'lib/ads/registrations.ts', 'lib/ads/klaviyo-import.ts', 'lib/ads/workbook.ts']) {
+    const js = ts.transpileModule(fs.readFileSync(path.join(H.SRC, rel), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText
+    fs.mkdirSync(path.join(out, 'lib/ads'), { recursive: true })
+    fs.writeFileSync(path.join(out, rel.replace(/\.ts$/, '.js')), js)
+  }
+}
 const load = H.install(out)
 const lc = load(F)
 

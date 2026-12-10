@@ -12,7 +12,8 @@
 //   resolveContact writes the row, clears for its scope in the same call, and writes ONE contact_timeline entry
 //   (event_type contact_resolved: who, scope, the reason chip text, the note), which is how both accounts see it.
 //   liveResolutions is the ONE check the monitors call (text-alerts.ts, touchpoints/run.ts, src/lib/touch): a resolve
-//   holds until the contact sends something new (a text, a call or an email after resolved_at); that new inbound sets
+//   holds until the contact sends something new after resolved_at, on a channel that reopens its scope (check.ts
+//   REOPEN_CHANNELS: text_waiting only a text or a call; the others a text, a call or an email); that new inbound sets
 //   reopened_at with reopened_reason 'new_inbound', and the monitors raise again as normal. Reopen (manual) does the same
 //   with 'manual'. Nothing is deleted or archived, and nothing on the contact changes.
 // Until hub_250 is applied the table is missing: nothing is resolved and resolveContact answers 503.
@@ -21,6 +22,7 @@ import { closeTasks } from '@/lib/lifecycle/ledger'
 import { SITUATIONS } from '@/lib/touchpoints/rules'
 import { clearSituation, columnId, TABLE as SITUATIONS_TABLE } from '@/lib/touchpoints/run'
 import { TEXT_WAIT_KIND } from '@/lib/touchpoints/text-alerts'
+import { textNotNeeded } from '@/lib/touchpoints/text-state'
 
 import { REASONS, REASON_TEXT, RESOLUTIONS, SCOPES, covers, liveResolutions, peopleOf, reopenOne, reopenRow, resolvedClearReason, type Reason, type Scope } from './check'
 import { cardsOf } from '@/lib/contacts/same-person'
@@ -54,11 +56,13 @@ async function staffName(db: SupabaseClient, orgId: string, userId: string): Pro
   return String((p as any)?.full_name ?? '').trim() || 'A teammate'
 }
 
-/** text_waiting: the open text_waiting_1h situation is cleared (the next alert run lists nothing for them). */
-async function clearText(db: SupabaseClient, orgId: string, contactId: string, why: string, now: number): Promise<number> {
+/** text_waiting: the open text_waiting_1h situation is cleared (the next alert run lists nothing for them), and its
+ *  pending drafted reply is skipped with the not-needed lesson (hub-ops inbox 004 step 3). */
+async function clearText(db: SupabaseClient, orgId: string, contactId: string, why: string, now: number, reasonText = 'no reply needed'): Promise<number> {
   const { data, error } = await db.from(SITUATIONS_TABLE).update({ cleared_at: iso(now), cleared_reason: why.slice(0, 200), updated_at: iso(now) })
     .eq('org_id', orgId).eq('contact_id', contactId).eq('kind', TEXT_WAIT_KIND).is('cleared_at', null).select('id')
   if (error) throw new Error(`text situation clear: ${error.code ?? 'unknown'}`)
+  await textNotNeeded(db, ((data ?? []) as any[]).map((r) => r.id), reasonText, now).catch(() => 0)
   return (data ?? []).length
 }
 
@@ -86,7 +90,7 @@ async function applyResolve(db: SupabaseClient, orgId: string, contactId: string
   // what it clears is marked with this resolution's id, so Reopen can put it back
   const why = resolvedClearReason(row.id, REASON_TEXT[reason], name)
   const cleared: Record<string, number> = {}
-  if (scope === 'text_waiting' || scope === 'all') cleared.text_waiting = await clearText(db, orgId, contactId, why, now)
+  if (scope === 'text_waiting' || scope === 'all') cleared.text_waiting = await clearText(db, orgId, contactId, why, now, REASON_TEXT[reason])
   if (scope === 'touchpoint' || scope === 'all') cleared.touchpoint = await clearTouchpoints(db, orgId, contactId, why, now)
   if (scope === 'speed_to_lead' || scope === 'all') cleared.speed_to_lead = await clearSpeedToLead(db, orgId, contactId)
   const other = contactId !== person.resolvedOn

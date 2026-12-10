@@ -3,7 +3,7 @@
 // (scripts/ads/analytics-tamper.cjs) tests them directly. Two imports, both pure: the same-person rule (groupPeople) and
 // the shared qualified-lead rule (isQualifiedLead, src/lib/ads/contract.ts).
 //
-// Rows: H0 to H6 and W1 are the hook rows. A spend row whose ad name has no hook is "baseline" (earlier and other
+// Rows: H0 to H7 and W1 are the hook rows (H7 replaced H4 in the ads published Dec 5 2026; H2, H3 and H4 stay for history). A spend row whose ad name has no hook is "baseline" (earlier and other
 // campaigns, shown by campaign_name, never added into the hook totals). A contact with no ad, or an ad name with no
 // hook, is "organic".
 //
@@ -13,16 +13,16 @@
 import { groupPeople } from '@/lib/contacts/same-person'
 import { isQualifiedLead } from '@/lib/ads/contract'
 
-export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const
+export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const
 export type HookRow = (typeof HOOK_ROWS)[number]
 export type AdsRow = HookRow | 'organic' | 'baseline'
 
-const H_TOKEN = /^H[0-6]$/
+const H_TOKEN = /^H[0-7]$/
 const tokens = (s: string | null | undefined): string[] =>
   (s ?? '').split(/[^A-Za-z0-9]+/).filter(Boolean).map((t) => t.toUpperCase())
 
 /**
- * The row for an ad name (and its ad set name). W1 wins when either name has a W1 token; otherwise the first H0 to H6
+ * The row for an ad name (and its ad set name). W1 wins when either name has a W1 token; otherwise the first H0 to H7
  * token of the ad name; otherwise baseline for a spend row and organic for a contact. Tokens are split on anything
  * that is not a letter or a digit, without regard to case, so H7, H10 and W12 are not hooks. A bare "H0" or "W1"
  * (the Klaviyo cyy_utm_content form) parses the same way.
@@ -283,7 +283,7 @@ export interface SpendTables {
 }
 
 /**
- * Hook rows H0 to H6 then W1 (always all eight, zeros when there is no spend), the hook totals, and the baseline by
+ * Hook rows H0 to H7 then W1 (always all nine, zeros when there is no spend), the hook totals, and the baseline by
  * campaign_name (sorted by spend), from spend rows that count (countsCampaign). Baseline is never in the hook totals.
  */
 export function spendTables(rows: readonly SpendLike[], lists: CampaignLists): SpendTables {
@@ -293,12 +293,14 @@ export function spendTables(rows: readonly SpendLike[], lists: CampaignLists): S
   for (const r of rows) {
     if (!countsCampaign(r.campaign_name, lists)) continue
     const row = rowOf(r.ad_name, r.adset_name, 'spend')
-    if (row === 'baseline' || row === 'organic') {
+    // a hook token with no row in HOOK_ROWS is never dropped: it is counted under its campaign, like baseline
+    const hook = row === 'baseline' || row === 'organic' ? undefined : hooks.get(row)
+    if (!hook) {
       const k = r.campaign_name ?? '(no campaign name)'
       if (!base.has(k)) base.set(k, empty())
       add(base.get(k)!, r); add(baseTot, r)
     } else {
-      add(hooks.get(row)!, r); add(tot, r)
+      add(hook, r); add(tot, r)
     }
   }
   return {
@@ -583,7 +585,7 @@ export function personHook(a: Pick<ScoreAttribution, 'ad_name' | 'adset_name' | 
 export interface WebinarSpend { total: number; byHook: Record<HookRow, number> }
 
 /**
- * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H6 or W1, dated on or before lastDate (the
+ * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H7 or W1, dated on or before lastDate (the
  * New York date of the webinar's start_at). Baseline-named rows are never in it. Independent of the page's range.
  */
 export function webinarSpend(rows: readonly DatedSpend[], lists: CampaignLists, lastDate: string): WebinarSpend {
@@ -729,7 +731,7 @@ export interface Scorecard {
 }
 
 /**
- * The eight columns for one webinar, and the same per hook (H0 to H6, W1, organic; they add up to the row for every
+ * The eight columns for one webinar, and the same per hook (H0 to H7, W1, organic; they add up to the row for every
  * count). contacts are every contact with a card in the webinar's pipeline; attribution and events are theirs.
  * A person is in the row when one of their cards has an attribution row from ROW_SOURCES. One person counts once:
  * cards are grouped with the same-person rule (groupPeople, on these rows only). Their first touch is the earliest
@@ -772,6 +774,48 @@ export function scorecard(contacts: readonly ScoreContact[], attribution: readon
     walk_ins: walkIns(contacts, attribution, events),
     events_as_of: asOf === null ? null : new Date(asOf).toISOString(),
   }
+}
+
+// ── Workbook downloads (Shane's ruling Dec 5 2026, 12:33 PM CST) ───────────────────────────────────────────────────
+// Choose Your Year workbook requests (neuroprogeny.com/workbook, lead-capture source np-cyy-workbook, Hub Ingest PR
+// #128) get their own line on the Ads page. They are never webinar registrants (website_workbook is not in
+// ROW_SOURCES), never in the webinar scorecard, never Meta-reported leads and never in cost per lead. No cost per
+// download: the spend is shared.
+//
+// The count: persons (same-person rule) with at least one contact_timeline online_resource_requested row whose
+// metadata.source is np-cyy-workbook in the range. That row is written on EVERY request. The workbook lead row
+// (workbook:<email>) and the website_workbook first touch are written only for a contact that had none, so counting
+// either would lose everyone who registered or came from an ad first. A person who downloads twice counts once.
+// Only live contacts count: archived_at and merged_into_id both null, the person rule used elsewhere on the page (a
+// test download on a contact that was then archived is left out; so is a request recorded on a card later merged).
+// The hook is the person's first touch (earliest contact_attribution row on any of their cards, any source): an H0 to
+// H7 or W1 hook as rowOf reads it; "other" when the first touch carries an ad name or utm_content that is not a hook;
+// "organic" when it carries neither or the person has no attribution row.
+
+export type WorkbookBucket = HookRow | 'organic' | 'other'
+export interface WorkbookRequest { contact_id: string; source: string | null }
+export interface WorkbookDownloads { total: number; byHook: Record<WorkbookBucket, number> }
+
+export type WorkbookContact = ScoreContact & { archived_at?: string | null; merged_into_id?: string | null }
+
+export function workbookDownloads(requests: readonly WorkbookRequest[], sourceId: string, contacts: readonly WorkbookContact[],
+  attribution: readonly Pick<ScoreAttribution, 'contact_id' | 'first_touch_at' | 'ad_name' | 'adset_name' | 'utm_content'>[]): WorkbookDownloads {
+  const byHook = Object.fromEntries([...HOOK_ROWS, 'organic', 'other'].map((h) => [h, 0])) as Record<WorkbookBucket, number>
+  const asked = new Set(requests.filter((r) => String(r.source ?? '').trim() === sourceId).map((r) => r.contact_id))
+  const cards = contacts.filter((c) => asked.has(c.id))
+    .filter((c) => c.archived_at == null && c.merged_into_id == null)
+  const touches = new Map<string, (typeof attribution)[number][]>()
+  for (const a of attribution) { const l = touches.get(a.contact_id) ?? []; l.push(a); touches.set(a.contact_id, l) }
+  let total = 0
+  for (const person of groupPeople(cards.slice())) {
+    total++
+    const first = person.flatMap((c) => touches.get(c.id) ?? [])
+      .sort((a, b) => Date.parse(String(a.first_touch_at)) - Date.parse(String(b.first_touch_at)))[0]
+    const named = !!first && !!(String(first.ad_name ?? '').trim() || String(first.utm_content ?? '').trim())
+    const hook = first ? personHook(first) : 'organic'
+    byHook[hook !== 'organic' ? hook : named ? 'other' : 'organic']++
+  }
+  return { total, byHook }
 }
 
 // ── speed to first call ───────────────────────────────────────────────────────────────────────────────────────────

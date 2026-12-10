@@ -44,6 +44,8 @@ const G1_REVIEWED_PUBLIC = {
   'src/app/lead-device/[slug]/submit/route.ts': 'exact public host only, origin check, rate limit, honeypot, Turnstile that refuses when unset',
   'src/app/lead-device/[slug]/track/route.ts': 'exact public host only, rate limit, event name only',
   'src/app/api/intake/events/route.ts': 'exact path; constant-time Bearer HUB_INTAKE_SERVER_SECRET before the body is read, fails closed when unset (scripts/ads/ingest-tamper.cjs events-auth)',
+  'src/app/api/webhooks/klaviyo-cyy/route.ts': 'under /api/webhooks; constant-time Bearer HUB_KLAVIYO_WEBHOOK_SECRET before the body is read, fails closed when unset or short; consent text never read from the body (scripts/ads/ingest-tamper.cjs consent-from-browser)',
+  'src/app/api/intake/meta/route.ts': 'exact path; GET: constant-time META_WEBHOOK_VERIFY_TOKEN, refuses when unset; POST: X-Hub-Signature-256 HMAC of the raw body with META_APP_SECRET before parsing or any read (scripts/ads/ingest-tamper.cjs meta-verify, meta-signature)',
   'src/app/api/twilio/intelligence/route.ts': 'Twilio signature, fail closed, verified in handleIntelligenceCallback before any write (scripts/tests/voice-intelligence.test.mjs)',
   // not withStaff on purpose: withStaff trusts team_profiles, which cannot vouch for writes to itself (2026-11-09)
   'src/app/api/team/members/route.ts': 'session user; every write checks strictOrgAdmin (org_members owner/admin, or profiles admin/superadmin with membership) or own-row harmless fields only',

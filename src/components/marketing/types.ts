@@ -7,6 +7,8 @@ export interface FunnelCampaign {
   sequence_id: string | null; live_enabled: boolean; live_enabled_at: string | null
   planning_campaign_id: string | null; created_at: string
   ai_run_id?: string | null; ai_reviewed_at?: string | null
+  /** hub_262: 'review' (default) holds each live step for a person; 'auto' sends. Absent before hub_262 is applied. */
+  send_mode?: 'review' | 'auto'
 }
 export interface Pipeline { id: string; name: string; legacy_key: string; position: number; archived_at: string | null }
 export interface Stage { id: string; pipeline_id: string; name: string; position: number; color: string | null; archived_at: string | null }

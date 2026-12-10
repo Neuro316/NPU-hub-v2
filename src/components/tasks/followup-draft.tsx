@@ -1,7 +1,8 @@
 'use client'
 
-// q35 Part 2: the follow-up draft, inline on a Follow-ups to review card. Approve and send is the only way it goes out;
-// Edit saves the text in the Hub; Skip sends nothing and clears the card. Clicks here never open or drag the card.
+// q35 Part 2: the follow-up draft, inline on a Follow-ups to review card, and (hub-ops 017) on the contact's Waiting on us
+// block for an email follow-up no Inbox thread can hold. Send is the only way it goes out (the same checks either way);
+// Edit saves the text in the Hub; Not needed sends nothing and clears it. Clicks here never open or drag the card.
 import { useCallback, useEffect, useState } from 'react'
 import { Loader2, Mail, MessageSquare, Send, Pencil, SkipForward } from 'lucide-react'
 
@@ -53,7 +54,7 @@ export function FollowupDraft({ situationId, onCleared }: { situationId: string;
   if (draft.hidden) return <div className="mb-2 text-[10px] text-gray-400 flex items-center gap-1"><Icon size={10} /> {label} drafted from a mailbox only its owner can use.</div>
   if (done || draft.status === 'sent' || draft.status === 'skipped') {
     const s = done ?? draft.status
-    return <div className="mb-2 text-[10px] text-gray-500 flex items-center gap-1"><Icon size={10} /> {s === 'sent' ? `${label} sent.` : 'Follow-up skipped.'}</div>
+    return <div className="mb-2 text-[10px] text-gray-500 flex items-center gap-1"><Icon size={10} /> {s === 'sent' ? `${label} sent.` : 'Marked not needed.'}</div>
   }
   if (draft.status !== 'pending' && draft.status !== 'needs_person') return null
 
@@ -75,7 +76,7 @@ export function FollowupDraft({ situationId, onCleared }: { situationId: string;
           </div>
         </div>
       ) : draft.needs_person ? (
-        <p className="text-[11px] text-gray-500">No usable draft came back. Write one with Edit, or Skip.</p>
+        <p className="text-[11px] text-gray-500">No usable draft came back. Write one with Edit, or choose Not needed.</p>
       ) : (
         <>
           {draft.channel === 'email' && draft.subject ? <p className="text-[11px] font-medium text-np-dark mb-0.5">{draft.subject}</p> : null}
@@ -88,11 +89,11 @@ export function FollowupDraft({ situationId, onCleared }: { situationId: string;
         <div className="flex flex-wrap gap-1 mt-1.5">
           <button className={btn} disabled={!!busy || !!draft.needs_person || !!draft.block} onClick={() => act('send')}
             title="Sends it now through the Hub. Nothing is sent until you press this.">
-            {busy === 'send' ? <Loader2 size={10} className="animate-spin" /> : <Send size={10} />} Approve and send
+            {busy === 'send' ? <Loader2 size={10} className="animate-spin" /> : <Send size={10} />} Send
           </button>
           <button className={btn} disabled={!!busy} onClick={() => { setText(draft.text ?? ''); setSubject(draft.subject ?? ''); setEditing(true) }}><Pencil size={10} /> Edit</button>
-          <button className={btn} disabled={!!busy} onClick={() => act('skip')} title="Sends nothing and clears the card.">
-            {busy === 'skip' ? <Loader2 size={10} className="animate-spin" /> : <SkipForward size={10} />} Skip
+          <button className={btn} disabled={!!busy} onClick={() => act('skip')} title="Sends nothing and clears this follow-up.">
+            {busy === 'skip' ? <Loader2 size={10} className="animate-spin" /> : <SkipForward size={10} />} Not needed
           </button>
         </div>
       )}
