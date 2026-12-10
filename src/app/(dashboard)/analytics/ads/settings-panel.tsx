@@ -32,7 +32,7 @@ const toForm = (s: HubAds): Form => ({
 const n = (v: string) => (v.trim() === '' ? NaN : Number(v))
 const usd = (v: number | null) => (v == null || !Number.isFinite(v) ? '-' : `$${v.toLocaleString('en-US', { maximumFractionDigits: 2 })}`)
 
-export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: string; settings: HubAds; campaigns: CampaignSpend[]; onSaved: () => void }) {
+export function SettingsPanel({ orgId, settings, campaigns, googleBrands, onSaved }: { orgId: string; settings: HubAds; campaigns: CampaignSpend[]; googleBrands?: Record<string, 'np' | 'wnw'>; onSaved: () => void }) {
   const [open, setOpen] = useState(false)
   const [f, setF] = useState<Form>(() => toForm(settings))
   const [saving, setSaving] = useState(false)
@@ -148,6 +148,13 @@ export function SettingsPanel({ orgId, settings, campaigns, onSaved }: { orgId: 
                 {!canTest && <span className="text-[11px] text-gray-400">Fill in and save a test event code first.</span>}
                 {testMsg && <span className="text-[11px]" style={{ color: testMsg.ok ? GOOD : ERROR }}>{testMsg.text}</span>}
               </div>
+            </div>
+            <div className="text-[11px] text-gray-600 space-y-0.5">
+              <p className="font-medium">Google Ads customers (read-only, hub_ads.google_customer_brands)</p>
+              {googleBrands && Object.keys(googleBrands).length
+                ? Object.entries(googleBrands).map(([id, b]) => <p key={id}>{id.replace(/^(\d{3})(\d{3})(\d{4})$/, '$1-$2-$3')}: {b === 'np' ? 'Neuro Progeny' : 'Waynesville Neuro Wellness'}</p>)
+                : <p className="text-gray-400">No Google Ads customer ids yet (set GOOGLE_ADS_CUSTOMER_ID_NP and GOOGLE_ADS_CUSTOMER_ID_WNW, or the setting).</p>}
+              <p className="text-gray-400">{Object.keys(settings.google_customer_brands ?? {}).length ? 'From the saved setting.' : 'From the two env ids (the setting is empty).'}</p>
             </div>
             <div className="flex items-center gap-2">
               <button onClick={save} disabled={saving} className="px-3 py-1.5 text-xs rounded-lg bg-np-blue text-white inline-flex items-center gap-1 disabled:opacity-50">

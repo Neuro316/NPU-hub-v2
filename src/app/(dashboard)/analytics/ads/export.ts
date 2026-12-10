@@ -5,7 +5,7 @@
 import { toCsv, type AdLine, type NoLeadFlag, type WorkbookDownloads, type WorkbookBucket } from '@/lib/ads/roi'
 import { broadcastCsvLines, BROADCAST_CSV_HEAD, BROADCAST_WINDOW_DAYS, type BroadcastRow } from '@/lib/ads/broadcasts'
 import { STATE_LABEL, type ScorecardEntry } from './scorecard'
-import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells } from '@/lib/ads/outcomes'
+import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells, type GoogleCells } from '@/lib/ads/outcomes'
 
 interface SpendLine {
   spend: number; impressions: number; link_ctr: number | null; hold_rate: number | null; frequency: number | null
@@ -33,7 +33,8 @@ export type OutcomesBlock = { state: 'unavailable'; reason: string } | {
   state: 'ready'
   hooks: Record<string, OutcomeCells>; organic: OutcomeCells; total: OutcomeCells
   ads: Record<string, OutcomeCells>
-  google: ({ keyword: string; leads: number } & OutcomeCells)[]
+  google: GoogleCells[]
+  google_spend?: { imported: boolean; np_spend: number; wnw_spend: number; other_spend: number; brands: Record<string, 'np' | 'wnw'> }
   wnw_left_out: number
 }
 
@@ -71,8 +72,14 @@ function meta(d: ExportData, stamp: string): Cell[][] {
 }
 
 const SPEND_HEAD = ['Spend ($)', 'Impressions', 'Link CTR (%)', 'Link clicks above clicks (ad-days)', 'Hold rate (%)', 'Frequency (at least)', 'Meta-reported leads', 'Cost per lead, Meta-reported ($)']
-/** A Google row's spend columns: spend, impressions, clicks and costs read spend not imported; the Meta-only ones are empty. */
-const GOOGLE_SPEND: Cell[] = [SPEND_NOT_IMPORTED, SPEND_NOT_IMPORTED, SPEND_NOT_IMPORTED, null, null, null, null, SPEND_NOT_IMPORTED]
+/**
+ * A Google row's spend columns in SPEND_HEAD order: spend, impressions, CTR (clicks over impressions; Google has no
+ * separate link clicks), then empty for the Meta-only ones, then cost per lead over Hub leads. Spend not imported as words.
+ */
+const googleSpendCells = (g: GoogleCells): Cell[] => {
+  const w = (v: number | null | string, f: (x: number | null) => Cell): Cell => (v === SPEND_NOT_IMPORTED ? SPEND_NOT_IMPORTED : f(v as number | null))
+  return [w(g.spend, money), w(g.impressions, (x) => x), w(g.ctr, pct), null, null, null, null, w(g.cost_per_lead, money)]
+}
 const spendCells = (l: SpendLine | null): Cell[] => (l
   ? [money(l.spend), l.impressions, pct(l.link_ctr), l.link_over_clicks ?? 0, pct(l.hold_rate), dec(l.frequency), l.leads_reported, money(l.cost_per_lead)]
   : [null, null, null, null, null, null, null, null])
@@ -104,7 +111,8 @@ export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: 
     ['other', 'Meta', ...spendCells(null), null, null, null, null, wbOf('other'), null, null, null, null, null, null],
     ['Total', 'Meta', ...spendCells(d.totals), ...scoreOf(null), wbOf(null), ...outcomeCsv(o, ready?.total)],
     // Google Ads keyword rows: never in the hook Total; spend reads spend not imported until a Google import exists
-    ...(ready?.google ?? []).map((g) => [`Google Ads: ${g.keyword}`, 'Google', ...GOOGLE_SPEND, null, null, null, null, null, ...outcomeCsv(o, g)]),
+    ...(ready?.google ?? []).map((g) => [`Google Ads: ${g.keyword}`, 'Google', ...googleSpendCells(g), null, null, null, null, null, ...outcomeCsv(o, g)]),
+    ...(ready?.google_spend ? [['Google Ads WNW spend (not in these tables)', 'Google', money(ready.google_spend.wnw_spend)]] : []),
   ]
   return { name: `ads-by-hook-${d.range}d-${now.file}.csv`, csv: toCsv(lines) }
 }

@@ -11,7 +11,7 @@ import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
 import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, HOOK_ROWS, type HubAds, type AdLine, type NoLeadFlag, type WorkbookDownloads } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
-import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells } from '@/lib/ads/outcomes'
+import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells, type GoogleCells } from '@/lib/ads/outcomes'
 import type { OutcomesBlock } from './export'
 
 interface Line { spend: number; impressions: number; link_clicks: number; leads_reported: number; link_ctr: number | null; cpm: number | null; cost_per_lead: number | null; hold_rate: number | null; frequency: number | null; clicks: number; link_over_clicks: number }
@@ -157,27 +157,32 @@ function OutcomeTds({ o, c }: { o: OutcomesBlock | undefined; c: OutcomeCells | 
     <td className={TD} title={`${z.calls} of ${z.hub_leads} Hub leads`}>{z.lead_to_call === WAITING_ON_IMPORT ? words(WAITING_ON_IMPORT) : pct(z.lead_to_call)}</td>
   </>)
 }
-const notImported = () => <td className={TD}>{words(SPEND_NOT_IMPORTED)}</td>
+function GoogleRow({ o, g }: { o: OutcomesBlock; g: GoogleCells }) {
+  const cell = (v: number | null | string, f: (x: number | null) => string) => <td className={TD}>{v === SPEND_NOT_IMPORTED ? words(SPEND_NOT_IMPORTED) : f(v as number | null)}</td>
+  return (
+    <tr className="border-b border-gray-50">
+      <td className={`${TD} text-left`}>{g.keyword}</td><td className={`${TD} text-left`}>Google</td>
+      {cell(g.spend, usd)}{cell(g.impressions, int)}<td className={TD} title="Clicks over impressions: Google has no separate link clicks">{g.ctr === SPEND_NOT_IMPORTED ? words(SPEND_NOT_IMPORTED) : pct(g.ctr as number | null)}</td>
+      {cell(g.spend === SPEND_NOT_IMPORTED ? SPEND_NOT_IMPORTED : null, usd)}
+      <td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td>
+      <td className={TD} title="Google spend over Hub leads">{g.cost_per_lead === SPEND_NOT_IMPORTED ? words(SPEND_NOT_IMPORTED) : usd(g.cost_per_lead as number | null)}</td>
+      <OutcomeTds o={o} c={g} />
+    </tr>
+  )
+}
 
 /**
- * Google Ads keyword rows (one per utm_term of the person's first touch), under the Meta hook rows and never in their
- * Total. Spend, impressions, clicks and every cost read spend not imported until a Google spend import exists.
+ * Google Ads keyword rows (one per utm_term of the person's first touch, and one per keyword with NP Google spend and
+ * no Hub row), under the Meta hook rows and never in their Total. Spend joins by keyword text, case ignored; spend,
+ * impressions, clicks and costs read spend not imported only while no NP Google spend row exists for the range.
  */
 function GoogleRows({ o }: { o: OutcomesBlock | undefined }) {
   if (!o || o.state !== 'ready') return null
   return (<>
     <tr><td colSpan={15} className="text-[10px] text-gray-500 font-medium uppercase tracking-wider px-2 pt-3 pb-1">Google Ads (not in the Total)</td></tr>
     {o.google.length === 0
-      ? <tr><td colSpan={15} className="text-xs text-gray-400 px-2 py-1.5">No Google Ads visitor with a lead, call or enrolment in this range.</td></tr>
-      : o.google.map((g) => (
-        <tr key={g.keyword} className="border-b border-gray-50">
-          <td className={`${TD} text-left`}>{g.keyword}</td><td className={`${TD} text-left`}>Google</td>
-          {notImported()}{notImported()}{notImported()}{notImported()}
-          <td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td>
-          {notImported()}
-          <OutcomeTds o={o} c={g} />
-        </tr>
-      ))}
+      ? <tr><td colSpan={15} className="text-xs text-gray-400 px-2 py-1.5">No Google Ads visitor or Google spend in this range.</td></tr>
+      : o.google.map((g) => <GoogleRow key={g.keyword} o={o} g={g} />)}
   </>)
 }
 
@@ -186,7 +191,8 @@ function OutcomeNotes({ o }: { o: OutcomesBlock | undefined }) {
   if (o.state === 'unavailable') return <p className="text-[11px] mt-2" style={{ color: ERROR }}>Calls and enrolments unavailable: {o.reason}</p>
   return (<>
     <p className="text-[10px] text-gray-400 mt-2">{OUTCOME_HELP} Organic shows counts only. The Total sums the hook rows H0 to W1, never organic or Google. The webinar scorecard is not changed by these columns.</p>
-    <p className="text-[10px] text-gray-400 mt-1">Google Ads: a person whose first touch has utm_source google or adwords, one row per keyword (utm_term), sorted by leads. They never count in a Meta hook row, even when their utm_content looks like a hook.</p>
+    <p className="text-[10px] text-gray-400 mt-1">Google Ads: a person whose first touch has utm_source google or adwords, one row per keyword (utm_term), sorted by leads. They never count in a Meta hook row, even when their utm_content looks like a hook. Google spend joins its keyword row by the keyword text, case ignored; NP Google spend with no Hub keyword row is a row of its own with zero leads. The Link CTR column on a Google row is clicks over impressions (Google has no separate link clicks), and its cost per lead is spend over Hub leads.</p>
+    {o.google_spend && <p className="text-[10px] text-gray-400 mt-1">WNW Google spend in this range: {usd(o.google_spend.wnw_spend)} (not in these tables).{o.google_spend.other_spend > 0 ? ` Google spend on a customer id with no brand: ${usd(o.google_spend.other_spend)} (not in these tables).` : ''}</p>}
     <p className="text-[10px] text-gray-400 mt-1">Waynesville Neuro Wellness: {int(o.wnw_left_out)} {o.wnw_left_out === 1 ? 'person' : 'persons'} with a lead, call or enrolment in this range left out as WNW (a card in the Waynesville Neuro Wellness pipeline). WNW needs its own view.</p>
   </>)
 }
@@ -256,6 +262,24 @@ export default function AdsDashboardPage() {
     }
   }, [importDays])
 
+  // the Google Ads spend import (job ads-spend-google): skipped until its env names are set
+  const runGoogle = async () => {
+    setRunning(true); setRunMsg(null)
+    try {
+      const r = await fetch('/api/analytics/ads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'import_google' }) })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) setRunMsg(d.error || 'The Google import failed.')
+      else if (d.skipped) setRunMsg(`Google import skipped: ${d.skipped}.`)
+      else if (d.refused) setRunMsg(`Google import refused: ${d.refused}.`)
+      else if (d.google_error) setRunMsg(`Google refused the import (${d.google_error.status ?? d.google_error.http ?? 'unknown'}): ${d.google_error.message}`)
+      else setRunMsg(`Google import: ${int(d.rows)} rows.${d.unbalanced ? ` ${d.unbalanced.length} day(s) did not add up to the account's cost and were not written.` : ''}`)
+    } catch {
+      setRunMsg('The Google import failed.')
+    } finally {
+      setRunning(false); setReload((n) => n + 1)
+    }
+  }
+
   if (allowed === false) return <div className="p-6 text-sm text-gray-500">The Ads dashboard is for superadmins.</div>
 
   const noLeadBanner = (data?.no_leads ?? []).filter((f) => f.banner)
@@ -283,6 +307,9 @@ export default function AdsDashboardPage() {
           </select>
           <button onClick={runImport} disabled={running} className="px-2.5 py-1 text-[11px] rounded-lg bg-np-blue text-white inline-flex items-center gap-1 disabled:opacity-50">
             {running ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />} Run import now
+          </button>
+          <button onClick={runGoogle} disabled={running} className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 inline-flex items-center gap-1 disabled:opacity-50">
+            <RefreshCw size={11} /> Run Google import
           </button>
         </div>
       </div>
@@ -428,7 +455,7 @@ export default function AdsDashboardPage() {
           </div>
           {data.truncated && <p className="text-[10px] text-gray-400">Some rows were left out of this view because the range is very large.</p>}
 
-          <SettingsPanel orgId={data.orgId} settings={data.settings} campaigns={data.campaigns} onSaved={() => setReload((n) => n + 1)} />
+          <SettingsPanel orgId={data.orgId} settings={data.settings} campaigns={data.campaigns} googleBrands={outReady?.google_spend?.brands} onSaved={() => setReload((n) => n + 1)} />
         </>
       )}
     </div>

@@ -156,3 +156,77 @@ export function hookTotal(t: OutcomeTables): Counts {
   for (const h of HOOK_ROWS) { s.leads += t.byHook[h].leads; s.calls += t.byHook[h].calls; s.enrolments += t.byHook[h].enrolments }
   return s
 }
+
+// ── Google Ads spend on the keyword rows (hub-analytics inbox 012 Part B) ─────────────────────────────────────────────
+// ad_spend_daily rows of platform 'google' (src/lib/ads/google-spend.ts), ad_id <customer>:<ad group>:<criterion> or
+// <customer>:campaign:<campaign>. The customer id says the brand (hub_ads.google_customer_brands, else the two env ids):
+// only NP spend joins the Neuro Progeny keyword rows; WNW spend is a total shown apart, never in these tables.
+// The join is on the keyword text, case and outer spaces ignored; spend with no Hub keyword row is a line of its own.
+
+export type Brand = 'np' | 'wnw'
+const ids = (v: unknown) => String(v ?? '').replace(/\D/g, '')
+
+/** The brand of each Google customer id: the stored map when it has entries, else NP and WNW from the env ids. */
+export function brandMap(stored: Record<string, Brand> | null | undefined, npId: string | null | undefined, wnwId: string | null | undefined): Record<string, Brand> {
+  if (stored && Object.keys(stored).length) return { ...stored }
+  const out: Record<string, Brand> = {}
+  if (ids(npId)) out[ids(npId)] = 'np'
+  if (ids(wnwId)) out[ids(wnwId)] = 'wnw'
+  return out
+}
+
+export interface GoogleSpendLine { ad_id: string; ad_name: string | null; spend: number | string; impressions: number | string; clicks: number | string }
+export interface GoogleRow extends Counts { keyword: string; spend: number; impressions: number; clicks: number }
+export interface GoogleJoin {
+  rows: GoogleRow[]
+  /** NP Google spend rows exist for the range */
+  imported: boolean
+  np_spend: number
+  wnw_spend: number
+  /** spend on a customer id with no brand */
+  other_spend: number
+}
+
+const keyOf = (v: unknown) => String(v ?? '').trim().toLowerCase()
+const cents = (x: number) => Math.round(x * 100) / 100
+const num0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
+
+export function joinGoogle(spend: readonly GoogleSpendLine[], brands: Record<string, Brand>, hub: readonly ({ keyword: string } & Counts)[]): GoogleJoin {
+  const rows = new Map<string, GoogleRow>()
+  for (const h of hub) rows.set(keyOf(h.keyword), { keyword: h.keyword, leads: h.leads, calls: h.calls, enrolments: h.enrolments, spend: 0, impressions: 0, clicks: 0 })
+  let np = 0, wnw = 0, other = 0, npRows = 0
+  for (const r of spend) {
+    const sp = num0(r.spend)
+    const b = brands[String(r.ad_id ?? '').split(':')[0]]
+    if (b === 'wnw') { wnw += sp; continue }
+    if (b !== 'np') { other += sp; continue }
+    np += sp; npRows++
+    const kw = String(r.ad_name ?? '').trim() || NO_KEYWORD
+    const k = keyOf(kw)
+    if (!rows.has(k)) rows.set(k, { keyword: kw, leads: 0, calls: 0, enrolments: 0, spend: 0, impressions: 0, clicks: 0 })
+    const row = rows.get(k)!
+    row.spend += sp; row.impressions += num0(r.impressions); row.clicks += num0(r.clicks)
+  }
+  return {
+    rows: Array.from(rows.values()).map((r) => ({ ...r, spend: cents(r.spend) }))
+      .sort((a, b) => b.leads - a.leads || b.spend - a.spend || a.keyword.localeCompare(b.keyword)),
+    imported: npRows > 0, np_spend: cents(np), wnw_spend: cents(wnw), other_spend: cents(other),
+  }
+}
+
+export interface GoogleCells extends OutcomeCells {
+  keyword: string; leads: number
+  spend: number | typeof SPEND_NOT_IMPORTED; impressions: number | typeof SPEND_NOT_IMPORTED; clicks: number | typeof SPEND_NOT_IMPORTED
+  ctr: number | null | typeof SPEND_NOT_IMPORTED; cost_per_lead: number | null | typeof SPEND_NOT_IMPORTED
+}
+
+/** One Google keyword row's cells: spend and costs once NP Google spend exists for the range, else spend not imported. */
+export function googleCells(r: GoogleRow, imported: boolean): GoogleCells {
+  const per = (n: number, d: number) => (d > 0 ? Math.round((n / d) * 10000) / 10000 : null)
+  const ni = SPEND_NOT_IMPORTED
+  return {
+    keyword: r.keyword, leads: r.leads, ...outcomeCells(r, imported ? r.spend : 'not imported'),
+    spend: imported ? r.spend : ni, impressions: imported ? r.impressions : ni, clicks: imported ? r.clicks : ni,
+    ctr: imported ? per(r.clicks, r.impressions) : ni, cost_per_lead: imported ? per(r.spend, r.leads) : ni,
+  }
+}
