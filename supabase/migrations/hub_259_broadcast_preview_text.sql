@@ -1,7 +1,8 @@
 -- hub_259_broadcast_preview_text.sql
 --
--- STATUS: PROPOSED 2026-12-04, NOT APPLIED. Needs a go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back below.
+-- STATUS: APPLIED 2026-12-04 by the Hub chat: nonprod (cpasntagxhxitavivwlb) ledger version 20261204150449, then
+-- production (htfrfaxlcuyawtlztxxm) ledger version 20261204150632, each followed by NOTIFY pgrst and a read-back
+-- (preview_text 0 rows).
 -- Hub band. hub_258 is the last applied (2026-12-03); no file or branch uses 259.
 --
 -- PURPOSE: Cameron's ruling of Dec 4 2026 (hub-campaigns-chat-inbox 014 item 1). One nullable column on hub_broadcasts:
