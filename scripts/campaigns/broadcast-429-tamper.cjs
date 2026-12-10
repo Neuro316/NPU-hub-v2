@@ -58,7 +58,7 @@ const SRC = path.join(ROOT, 'src')
 const MODULES = ['lib/campaigns/broadcasts/types.ts', 'lib/campaigns/broadcasts/rules.ts', 'lib/campaigns/broadcasts/run.ts',
   'lib/campaigns/broadcasts/pacing.ts',
   'lib/marketing/flags.ts', 'lib/marketing/policy.ts', 'lib/marketing/tokens.ts', 'lib/marketing/engine.ts', 'lib/marketing/held.ts', 'lib/marketing/render.ts',
-  'lib/marketing/providers/types.ts', 'lib/marketing/exits.ts', 'lib/marketing/links.ts', 'lib/marketing/checkout-link.ts',
+  'lib/marketing/providers/types.ts', 'lib/marketing/exits.ts', 'lib/marketing/links.ts', 'lib/marketing/checkout-link.ts', 'lib/marketing/live-show.ts',
   'lib/crm-server.ts', 'lib/activity-log.ts', 'lib/sms-split.ts']
 const RUN = 'lib/campaigns/broadcasts/run.ts', RULES = 'lib/campaigns/broadcasts/rules.ts'
 const REQ = 'supabase/data-fixes/2026-12-10_cyy_dec9_requeue_429.sql', REQ_RB = 'supabase/data-fixes/2026-12-10_cyy_dec9_requeue_429.rollback.sql'
