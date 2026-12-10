@@ -3,7 +3,10 @@
 // Choose Your Year Dec 15: the three imports, in the order staff use them. Staff only.
 //   1. Klaviyo list        POST /api/intake/klaviyo   (the CSV export of list Ry8nWX)
 //   2. Zoom registrants    POST /api/intake/zoom      (registrants_preview, registrants_write)
-//   3. Zoom attendance     POST /api/intake/zoom      (participants_preview, participants_write; Zoom API or CSV)
+//   3. Zoom attendance     POST /api/intake/zoom      (participants_preview, participants_write; Zoom API or CSV), in the
+//                          live-day order: run the import, paste the Zoom chat (optional), review suggestions (Confirm,
+//                          pick or search: participants_confirm, participants_undo), eligible list (eligible). A
+//                          suggestion is never written without Confirm; nothing here draws a winner.
 //   5. Meta leads          POST /api/intake/meta/pull (test, preview, write) and /api/intake/meta/subscribe (admin only)
 // Each previews first (saves nothing) and writes only after a click. Running the same input again writes nothing.
 // Nothing here sends or enrolls: no email, no text, no campaign.
@@ -105,6 +108,8 @@ export default function ImportPage() {
   const [aSource, setASource] = useState<'zoom' | 'csv'>('zoom')
   const [aName, setAName] = useState(''), [aCsv, setACsv] = useState('')
   const [aPrev, setAPrev] = useState<any>(null), [aDone, setADone] = useState<any>(null)
+  const [aMeeting, setAMeeting] = useState(''), [aChat, setAChat] = useState(''), [aElig, setAElig] = useState<any>(null), [aNote, setANote] = useState('')
+  const [aPick, setAPick] = useState<Record<string, { id: string; rule: string }>>({}), [aFind, setAFind] = useState<Record<string, string>>({})
   // Discovery bookings and purchases
   const [dPrev, setDPrev] = useState<any>(null), [dDone, setDDone] = useState<any>(null)
   // Meta leads
@@ -165,11 +170,41 @@ export default function ImportPage() {
 
   // ── Attendance ──
   const aChoose = async (f: File | undefined) => { setAPrev(null); setADone(null); setError(''); setAName(f?.name ?? ''); setACsv(f ? await f.text() : '') }
+  // the same input every attendance call sends (the chat only with a preview: it is never saved)
+  const aInput = () => ({ source: aSource, csv: aSource === 'csv' ? aCsv : undefined, meeting_id: aMeeting.trim() || undefined })
   const aRun = async (write: boolean) => {
     const r = await call(write ? 'a-write' : 'a-preview', '/api/intake/zoom', {
-      action: write ? 'participants_write' : 'participants_preview', source: aSource, csv: aSource === 'csv' ? aCsv : undefined, preview_hash: aPrev?.hash })
+      action: write ? 'participants_write' : 'participants_preview', ...aInput(), chat: write ? undefined : aChat || undefined, preview_hash: aPrev?.hash })
     if (!r) return
-    if (!write) { if (r.data?.summary) setAPrev(r.data); setADone(null) } else if (r.ok) setADone(r.data)
+    if (!write) { if (r.data?.summary) { setAPrev(r.data); setAPick({}) } setADone(null) } else if (r.ok) { setADone(r.data); setAElig({ eligible: r.data.eligible, left_out: r.data.left_out }) }
+  }
+  const aConfirm = async (key: string, pick: { id: string; rule: string }) => {
+    setANote('')
+    const r = await call(`a-confirm-${key}`, '/api/intake/zoom', { action: 'participants_confirm', ...aInput(), preview_hash: aPrev?.hash, key, contact_id: pick.id, rule: pick.rule })
+    if (!r?.ok) return
+    setANote(r.data.outcome === 'confirmed' ? 'Confirmed and written.' : r.data.outcome === 'already_confirmed' ? 'Already confirmed: nothing written.'
+      : 'Under 10 minutes in total, so nothing is written (the same as a matched person).')
+    await aRun(false)
+  }
+  const aUndo = async (key: string, contactId: string) => {
+    setANote('')
+    const r = await call(`a-undo-${key}`, '/api/intake/zoom', { action: 'participants_undo', ...aInput(), key, contact_id: contactId })
+    if (!r?.ok) return
+    setANote(r.data.card_left ? 'Undone. The card was added by that confirm and is left in place: move it by hand if needed.' : 'Undone: what that confirm wrote is removed.')
+    await aRun(false)
+  }
+  const aEligible = async () => {
+    const r = await call('a-eligible', '/api/intake/zoom', { action: 'eligible', meeting_id: aMeeting.trim() || undefined })
+    if (r?.ok) setAElig(r.data)
+  }
+  const ruleOfPick = (key: string, id: string): string => {
+    for (const sg of (aPrev?.suggestions?.[key] ?? []) as any[]) if (sg.candidates.some((c: any) => c.id === id)) return sg.rule
+    return 'picked by staff'
+  }
+  const found = (key: string) => {
+    const t = String(aFind[key] ?? '').trim().toLowerCase()
+    if (t.length < 2) return []
+    return ((aPrev?.registrants ?? []) as any[]).filter((r) => String(r.name ?? '').toLowerCase().includes(t) || String(r.email ?? '').toLowerCase().includes(t)).slice(0, 8)
   }
   const as = aPrev?.summary
   const aCanWrite = !!aPrev && !aPrev.problem && !aPrev.blocked_by?.length && !!as && (as.attended > as.alreadyDone || aPrev.call_tasks?.would_create > 0 || aPrev.call_tasks?.would_close > 0) && !aDone && canWriteEnv
@@ -185,7 +220,7 @@ export default function ImportPage() {
     ['name,email,registrant_id,minutes,lines', ...(aPrev?.unmatched ?? []).map((u: any) => [u.name, u.email, u.registrant_id, u.minutes, (u.lines ?? []).join(' ')].map(q).join(','))])
   // a list only: it picks nothing (the winner is not drawn by the Hub)
   const downloadEligible = () => saveCsv('cyy-giveaway-eligible.csv',
-    ['name,email,minutes,stayed_to_end', ...(aDone?.eligible ?? []).map((e: any) => [e.name, e.email, e.minutes === null ? '' : Math.round(e.minutes * 10) / 10, e.stayed_to_end ? 'yes' : 'no'].map(q).join(','))])
+    ['name,email,minutes,stayed_to_end', ...(aElig?.eligible ?? []).map((e: any) => [e.name, e.email, e.minutes === null ? '' : Math.round(e.minutes * 10) / 10, e.stayed_to_end ? 'yes' : 'no'].map(q).join(','))])
 
   // ── Discovery bookings and purchases ──
   const dRun = async (write: boolean) => {
@@ -515,13 +550,27 @@ export default function ImportPage() {
 
       {tab === 'attendance' && (
         <>
+          {aPrev && as && (
+            <div className="bg-white border rounded-lg p-4">
+              <Tiles items={[
+                ['Participants', as.people], ['Matched', as.people - as.unmatched], ['Suggested', Object.keys(aPrev.suggestions ?? {}).length],
+                ['Unmatched', as.unmatched], ['Eligible', aElig?.eligible?.length ?? aPrev.eligible_now ?? 0],
+              ]} />
+            </div>
+          )}
           <div className="bg-white border rounded-lg p-4 space-y-3">
-            <p className="text-sm text-gray-600">After the meeting: marks who attended (10 minutes or more), who stayed to the end and who is giveaway eligible. Run the Klaviyo list and the Zoom registrants first. Unmatched people are listed, never guessed and never created.</p>
+            <h2 className="font-semibold text-gray-900">1. Run participant import</h2>
+            <p className="text-sm text-gray-600">After the meeting ends: Zoom makes the participant report only once the meeting is over (before that it answers 404), so run this after the meeting ends. It marks who attended (10 minutes or more), who stayed to the end and who is giveaway eligible. Unmatched people are listed, never guessed and never created.</p>
             <div className="flex gap-4 text-sm">
               <label className="flex items-center gap-2"><input type="radio" checked={aSource === 'zoom'} onChange={() => { setASource('zoom'); setAPrev(null); setADone(null) }} /> Pull from Zoom</label>
               <label className="flex items-center gap-2"><input type="radio" checked={aSource === 'csv'} onChange={() => { setASource('csv'); setAPrev(null); setADone(null) }} /> Upload the Zoom participant CSV</label>
             </div>
             {aSource === 'csv' && <FilePick name={aName} onPick={aChoose} />}
+            {env?.kind === 'nonprod' && (
+              <label className="block text-xs text-gray-600">Test on a past meeting (nonprod only, optional): meeting id
+                <input value={aMeeting} onChange={(e) => { setAMeeting(e.target.value.replace(/\D/g, '')); setAPrev(null); setADone(null) }} className="ml-2 border rounded px-2 py-1 text-xs w-40" placeholder="hub_cyy.meeting_id" />
+              </label>
+            )}
             <PreviewButton busy={busy === 'a-preview'} disabled={!orgId || !!busy || (aSource === 'csv' && !aCsv)} onClick={() => aRun(false)} />
           </div>
           {aPrev && (
@@ -538,37 +587,99 @@ export default function ImportPage() {
               {as && (
                 <Tiles items={[
                   ['Participants read', as.participantsRead], ['People', as.people], ['By email', as.matchedByEmail], ['By registrant', as.matchedByRegistrant],
-                  ['By name', as.matchedByName], ['Unmatched', as.unmatched], ['Attended', as.attended], ['Stayed to end', as.stayedToEnd],
-                  ['Giveaway eligible', as.eligible], ['Rows upgraded', as.upgrades], ['Already done', as.alreadyDone], ['Rows skipped', as.rowsSkipped],
+                  ['By name', as.matchedByName], ['Confirmed by staff', as.matchedByConfirmed ?? 0], ['Unmatched', as.unmatched], ['Attended', as.attended],
+                  ['Stayed to end', as.stayedToEnd], ['Giveaway eligible', as.eligible], ['Rows upgraded', as.upgrades], ['Already done', as.alreadyDone],
                 ]} />
-              )}
-              {aPrev.unmatched?.length > 0 && (
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2">
-                    <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Unmatched ({aPrev.unmatched.length})</div>
-                    <button onClick={downloadUnmatched} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100"><Download className="w-3 h-3" /> Download list</button>
-                  </div>
-                  <div className="text-xs text-gray-700 max-h-48 overflow-auto">
-                    {aPrev.unmatched.slice(0, 200).map((u: any) => <div key={u.key}>{u.name || '(no name)'} {u.email ? `<${u.email}>` : ''} {u.minutes} min</div>)}
-                  </div>
-                </div>
               )}
               {as && as.attended > 0 && as.alreadyDone === as.attended && <div className="text-sm text-gray-700">Every attendee is already recorded. Writing again would write nothing.</div>}
               <WriteButton busy={busy === 'a-write'} disabled={!aCanWrite || !!busy} onClick={() => aRun(true)} label={writeLabel('Write attendance')} />
+              {aDone?.result && (
+                <div className="space-y-1 text-sm border-t pt-3">
+                  <div className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Attendance written</div>
+                  <div>Attended rows {aDone.result.attendedRows}, upgraded {aDone.result.upgraded}, giveaway tags {aDone.result.tagsAdded}, cards moved {aDone.result.cardsMoved}, already recorded {aDone.result.alreadyRecorded}, unchanged {aDone.result.unchanged}.</div>
+                  <CallTasksDone c={aDone.call_tasks} />
+                  {aDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {aDone.result.errors.map((e: any) => `${e.step} (${e.code})`).join(', ')}</div>}
+                </div>
+              )}
             </div>
           )}
-          {aDone?.result && (
-            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
-              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Attendance written</h2>
-              <div>Attended rows {aDone.result.attendedRows}, upgraded {aDone.result.upgraded}, giveaway tags {aDone.result.tagsAdded}, cards moved {aDone.result.cardsMoved}, already recorded {aDone.result.alreadyRecorded}, unchanged {aDone.result.unchanged}.</div>
-              <CallTasksDone c={aDone.call_tasks} />
-              {aDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {aDone.result.errors.map((e: any) => `${e.step} (${e.code})`).join(', ')}</div>}
-              <div className="flex items-center gap-2">
-                <button onClick={downloadEligible} disabled={!aDone.eligible?.length} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100 disabled:opacity-40"><Download className="w-3 h-3" /> Download eligible list</button>
-                <span className="text-xs text-gray-500">{aDone.eligible?.length ?? 0} giveaway eligible. A list only: it picks nobody.</span>
+          {aPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-2">
+              <h2 className="font-semibold text-gray-900">2. Paste Zoom chat (optional)</h2>
+              <p className="text-sm text-gray-600">Optional. Paste the text of Zoom&apos;s Save chat file: an email someone typed in the chat helps match their Zoom name. Typing an email is not a condition of the giveaway: the entry is presence at about 12:50 PM ET. The text is used for this preview only, never saved.</p>
+              <textarea value={aChat} onChange={(e) => setAChat(e.target.value)} rows={4} className="w-full border rounded p-2 text-xs font-mono" placeholder="12:41:07 From Ann L to Everyone: ann@example.com" />
+              <PreviewButton busy={busy === 'a-preview'} disabled={!orgId || !!busy || !aChat.trim()} onClick={() => aRun(false)} label="Use the chat for suggestions" />
+            </div>
+          )}
+          {aPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-3">
+              <h2 className="font-semibold text-gray-900">3. Review suggestions</h2>
+              <p className="text-sm text-gray-600">Nothing is matched automatically. For each unmatched person, Confirm a suggestion, pick a candidate, or search for the registrant by name or email. Confirm writes what a matched person gets; Undo removes exactly that.</p>
+              {aNote && <div className="text-sm text-green-800">{aNote}</div>}
+              {!(aPrev.unmatched?.length) && <div className="text-sm text-gray-700">Nobody is unmatched.</div>}
+              {aPrev.unmatched?.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Unmatched ({aPrev.unmatched.length})</div>
+                  <button onClick={downloadUnmatched} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100"><Download className="w-3 h-3" /> Download list</button>
+                </div>
+              )}
+              <div className="space-y-2 max-h-[32rem] overflow-auto">
+                {(aPrev.unmatched ?? []).slice(0, 300).map((u: any) => {
+                  const sgs = (aPrev.suggestions?.[u.key] ?? []) as any[]
+                  const pick = aPick[u.key] ?? (() => { const pre = sgs.find((g) => g.preselect); return pre ? { id: pre.preselect, rule: pre.rule } : null })()
+                  return (
+                    <div key={u.key} className="border rounded p-2 text-sm space-y-1">
+                      <div className="font-medium text-gray-900">{u.name || '(no name)'} {u.email ? <span className="text-gray-500">&lt;{u.email}&gt;</span> : null} <span className="text-xs text-gray-500">{u.minutes} min</span></div>
+                      {sgs.map((g) => (
+                        <div key={g.rule} className="pl-2">
+                          <div className="text-xs text-gray-500">Suggested by {g.rule}{g.candidates.length > 1 ? ' (more than one fits: pick one)' : ''}</div>
+                          {g.candidates.map((c: any) => (
+                            <label key={c.id} className="flex items-center gap-2 text-sm">
+                              <input type="radio" name={`pick-${u.key}`} checked={pick?.id === c.id} onChange={() => setAPick({ ...aPick, [u.key]: { id: c.id, rule: g.rule } })} />
+                              {c.name || '(no name)'} {c.email ? <span className="text-gray-500">&lt;{c.email}&gt;</span> : null}
+                            </label>
+                          ))}
+                        </div>
+                      ))}
+                      <div className="pl-2 flex flex-wrap items-center gap-2">
+                        <input value={aFind[u.key] ?? ''} onChange={(e) => setAFind({ ...aFind, [u.key]: e.target.value })} placeholder="Search a registrant by name or email" className="border rounded px-2 py-1 text-xs w-64" />
+                        {found(u.key).map((r: any) => (
+                          <label key={r.id} className="flex items-center gap-1 text-xs">
+                            <input type="radio" name={`pick-${u.key}`} checked={pick?.id === r.id} onChange={() => setAPick({ ...aPick, [u.key]: { id: r.id, rule: ruleOfPick(u.key, r.id) } })} />
+                            {r.name || '(no name)'} {r.email ? `<${r.email}>` : ''}
+                          </label>
+                        ))}
+                      </div>
+                      <div className="pl-2">
+                        <WriteButton busy={busy === `a-confirm-${u.key}`} disabled={!pick || !!busy || !canWriteEnv} onClick={() => pick && aConfirm(u.key, pick)} label={writeLabel('Confirm')} />
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
+              {aPrev.confirmed?.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Confirmed by staff ({aPrev.confirmed.length})</div>
+                  {aPrev.confirmed.map((c: any) => (
+                    <div key={`${c.key}-${c.contact_id}`} className="flex items-center gap-2 text-sm">
+                      <span>{c.name || '(no name)'}</span><span className="text-xs text-gray-500">{c.rule}</span>
+                      <button onClick={() => aUndo(c.key, c.contact_id)} disabled={!!busy || !canWriteEnv} className="text-xs px-2 py-0.5 rounded border bg-gray-50 hover:bg-gray-100 disabled:opacity-40">Undo</button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
+          <div className="bg-white border rounded-lg p-4 space-y-2">
+            <h2 className="font-semibold text-gray-900">4. Eligible list (download)</h2>
+            <p className="text-sm text-gray-600">Everyone present at about 12:50 PM ET who attended, leaving out staff, test addresses, contractors and their families. A list only: it picks nobody.</p>
+            <div className="flex items-center gap-2">
+              <button onClick={aEligible} disabled={!orgId || !!busy} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100 disabled:opacity-40">{busy === 'a-eligible' ? <Loader2 className="w-3 h-3 animate-spin" /> : null} Refresh the list</button>
+              <button onClick={downloadEligible} disabled={!aElig?.eligible?.length} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border bg-gray-50 hover:bg-gray-100 disabled:opacity-40"><Download className="w-3 h-3" /> Download eligible list</button>
+              {aElig && <span className="text-xs text-gray-500">{aElig.eligible?.length ?? 0} giveaway eligible.</span>}
+            </div>
+            {aElig?.left_out && <div className="text-xs text-gray-600">Left out: staff or test addresses {aElig.left_out.staff_or_test}; contractors and family (hub_cyy.giveaway_excluded_emails) {aElig.left_out.giveaway_excluded}.</div>}
+          </div>
         </>
       )}
     </div>

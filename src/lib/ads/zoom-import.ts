@@ -30,7 +30,8 @@ import {
 import { cyyPipeline, forwardMove, moveForward } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact, type PipelineRef } from '@/lib/pipelines/positions'
 import type { ZoomRegistrantRow, ZoomParticipantRow } from '@/lib/ads/zoom'
-import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
+import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill, readTestEmails } from '@/lib/ads/registrations'
+import { confirmsOf, giveawayExclusion, readExcludedEmails, type ExclusionRule, type Registrant, type UndoPlan } from '@/lib/ads/zoom-match'
 
 /** Tables these imports write, and RPCs they call. Nothing else. */
 export const ZOOM_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -414,6 +415,8 @@ export interface ParticipantIndex {
   byRegistrant: Map<string, string>
   /** normalised full name -> ids of the contacts REGISTERED FOR THIS CAMPAIGN (campaign tag) with that name */
   byName: Map<string, string[]>
+  /** participant key -> contact id, the pairs a staff person confirmed (attended rows' metadata.confirms); optional */
+  byConfirmed?: Map<string, string>
 }
 
 /** Pure: the name index, from the campaign's registered contacts only. */
@@ -428,7 +431,11 @@ export function nameIndex(contacts: ContactSnap[]): Map<string, string[]> {
   return m
 }
 
-export type MatchedBy = 'email' | 'registrant' | 'name'
+export type MatchedBy = 'email' | 'registrant' | 'name' | 'confirmed'
+
+/** Pure: the key of a participant who is not matched: its email, else its registrant id, else its normalised name. */
+export const participantKey = (r: Pick<PRow, 'email' | 'registrant_id' | 'name' | 'line'>) =>
+  r.email ? `e:${r.email}` : r.registrant_id ? `r:${r.registrant_id}` : `n:${normName(r.name) || `line${r.line}`}`
 
 /**
  * Pure: who a participant row is, in this order: its email (the same-person rule); else its registrant id against
@@ -437,7 +444,7 @@ export type MatchedBy = 'email' | 'registrant' | 'name'
  * the whole value is tried first, then the part outside the brackets, then the part inside, each exact. Anything else
  * is unmatched: never guessed, never a new contact.
  */
-export function matchParticipant(r: Pick<PRow, 'email' | 'registrant_id' | 'name'>, ix: ParticipantIndex): { contactId: string | null; by: MatchedBy | null } {
+export function matchParticipant(r: Pick<PRow, 'email' | 'registrant_id' | 'name'> & { line?: number }, ix: ParticipantIndex): { contactId: string | null; by: MatchedBy | null } {
   if (r.email) { const c = matchRow(ix.people, r.email, null); if (c) return { contactId: c.id, by: 'email' } }
   if (r.registrant_id) { const id = ix.byRegistrant.get(r.registrant_id); if (id) return { contactId: id, by: 'registrant' } }
   const full = normName(r.name)
@@ -446,6 +453,9 @@ export function matchParticipant(r: Pick<PRow, 'email' | 'registrant_id' | 'name
     const tries = Array.from(new Set([full, ...(m ? [normName(m[1]), normName(m[2])] : [])])).filter(Boolean)
     for (const n of tries) { const ids = ix.byName.get(n); if (ids && ids.length === 1) return { contactId: ids[0], by: 'name' } }
   }
+  // a pair a staff person confirmed on the attendance screen (never automatic: see zoom-match.ts)
+  const confirmed = ix.byConfirmed?.get(participantKey({ line: 0, ...r }))
+  if (confirmed) return { contactId: confirmed, by: 'confirmed' }
   return { contactId: null, by: null }
 }
 
@@ -458,7 +468,7 @@ export interface Unmatched { key: string; name: string | null; email: string | n
 
 /** Pure: rows grouped per matched contact (all of a person's joins together) and per unmatched identity. */
 export function groupParticipants(rows: PRow[], ix: ParticipantIndex, end: string): { people: Person[]; unmatched: Unmatched[] } {
-  const rank: Record<MatchedBy, number> = { email: 0, registrant: 1, name: 2 }
+  const rank: Record<MatchedBy, number> = { email: 0, registrant: 1, name: 2, confirmed: 3 }
   const people = new Map<string, Person>()
   const un = new Map<string, Unmatched & { rs: PRow[] }>()
   for (const r of rows) {
@@ -469,7 +479,7 @@ export function groupParticipants(rows: PRow[], ix: ParticipantIndex, end: strin
       p.rows.push(r)
       people.set(m.contactId, p)
     } else {
-      const key = r.email ? `e:${r.email}` : r.registrant_id ? `r:${r.registrant_id}` : `n:${normName(r.name) || `line${r.line}`}`
+      const key = participantKey(r)
       const u = un.get(key) ?? { key, name: r.name, email: r.email, registrant_id: r.registrant_id, lines: [], minutes: 0, rs: [] }
       u.lines.push(r.line); u.rs.push(r)
       un.set(key, u)
@@ -501,6 +511,8 @@ export interface AttendeePlan {
   tagsToAdd: string[]
   /** stages to move to, in order (forward only) */
   moves: PipelineStageName[]
+  /** the card's stage when planned (null: no card in the pipeline) */
+  cardBefore: string | null
 }
 
 /**
@@ -511,7 +523,7 @@ export function planAttendee(person: Person, f: AttendeeFacts, s: { drawingTime:
   const a = attendance(asJoins(person.rows), s.drawingTime, s.end)
   const minutes = Math.round(a.minutes * 10) / 10
   const none: AttendeePlan = { contactId: person.contactId, matchedBy: person.matchedBy, minutes, attended: a.attended, stayedToEnd: a.stayed_to_end,
-    eligible: false, insert: null, upgrade: null, tagsToAdd: [], moves: [] }
+    eligible: false, insert: null, upgrade: null, tagsToAdd: [], moves: [], cardBefore: f.card }
   if (!a.attended) return none
   const sm = f.stored?.metadata ?? {}
   const storedMin = Number(sm.minutes)
@@ -544,6 +556,7 @@ export interface ParticipantSummary {
   matchedByEmail: number
   matchedByRegistrant: number
   matchedByName: number
+  matchedByConfirmed: number
   unmatched: number
   attended: number
   stayedToEnd: number
@@ -556,10 +569,11 @@ export interface ParticipantSummary {
 
 export function summariseParticipants(read: number, skipped: number, plans: AttendeePlan[], unmatched: Unmatched[]): ParticipantSummary {
   const s: ParticipantSummary = { participantsRead: read, rowsSkipped: skipped, people: plans.length + unmatched.length, matchedByEmail: 0,
-    matchedByRegistrant: 0, matchedByName: 0, unmatched: unmatched.length, attended: 0, stayedToEnd: 0, eligible: 0, upgrades: 0,
+    matchedByRegistrant: 0, matchedByName: 0, matchedByConfirmed: 0, unmatched: unmatched.length, attended: 0, stayedToEnd: 0, eligible: 0, upgrades: 0,
     newAttendedRows: 0, cardsToMove: 0, alreadyDone: 0 }
   for (const p of plans) {
-    if (p.matchedBy === 'email') s.matchedByEmail++; else if (p.matchedBy === 'registrant') s.matchedByRegistrant++; else s.matchedByName++
+    if (p.matchedBy === 'email') s.matchedByEmail++; else if (p.matchedBy === 'registrant') s.matchedByRegistrant++
+    else if (p.matchedBy === 'confirmed') s.matchedByConfirmed++; else s.matchedByName++
     if (!p.attended) continue
     s.attended++
     if (p.stayedToEnd) s.stayedToEnd++
@@ -580,12 +594,20 @@ export interface ParticipantPlan {
   warnings: string[]
   blockedBy: string[]
   problem: string | null
+  /** the campaign's registrants (campaign tag), for the suggestions and the staff search */
+  registrants: Registrant[]
+  /** this meeting's stored attended rows, by contact id */
+  stored: Map<string, { id: string; metadata: Record<string, unknown> }>
 }
 
-/** Reads everything the plan needs and plans every person. Writes nothing. */
-export async function planParticipantImport(db: SupabaseClient, orgId: string, settings: HubCyySettings, rows: PRow[], skipped: number): Promise<ParticipantPlan> {
+/**
+ * Reads everything the plan needs and plans every person. Writes nothing. Pairs confirmed earlier (metadata.confirms on
+ * this meeting's attended rows) match as 'confirmed'; opts.confirm adds the one pair a Confirm is about to write.
+ */
+export async function planParticipantImport(db: SupabaseClient, orgId: string, settings: HubCyySettings, rows: PRow[], skipped: number,
+  opts: { confirm?: { key: string; contactId: string } } = {}): Promise<ParticipantPlan> {
   const empty = (problem: string): ParticipantPlan => ({ plans: [], unmatched: [], summary: summariseParticipants(rows.length, skipped, [], []), end: null,
-    warnings: [], blockedBy: [], problem })
+    warnings: [], blockedBy: [], problem, registrants: [], stored: new Map() })
   const cyy = cyyPipeline(await loadPipelines(db, orgId))
   if (!cyy) return empty('pipeline_missing')
   if (!rows.length) return empty('no_rows')
@@ -601,7 +623,11 @@ export async function planParticipantImport(db: SupabaseClient, orgId: string, s
     ;((data ?? []) as any[]).forEach((r) => byRegistrant.set(String(r.zoom_registrant_id), r.contact_id))
     if ((data ?? []).length < 1000) break
   }
-  const ix: ParticipantIndex = { people: buildIndex(contacts), byRegistrant, byName: nameIndex(contacts) }
+  const meetingRows = await attendedRows(db, orgId, settings.meeting_id)
+  const byConfirmed = new Map<string, string>()
+  for (const r of meetingRows) for (const c of confirmsOf(r.metadata)) byConfirmed.set(c.key, r.contact_id)
+  if (opts.confirm) byConfirmed.set(opts.confirm.key, opts.confirm.contactId)
+  const ix: ParticipantIndex = { people: buildIndex(contacts), byRegistrant, byName: nameIndex(contacts), byConfirmed }
   const { people, unmatched } = groupParticipants(rows, ix, end)
 
   const warnings: string[] = []
@@ -613,17 +639,79 @@ export async function planParticipantImport(db: SupabaseClient, orgId: string, s
 
   const ids = people.map((p) => p.contactId)
   const stored = new Map<string, { id: string; metadata: Record<string, unknown> }>()
-  for (const ch of chunks(ids, 200)) {
-    const { data, error } = await db.from('ad_events').select('id, contact_id, metadata').eq('event', 'attended').eq('external_id', `zoom:${settings.meeting_id}`).in('contact_id', ch)
-    if (error) throw fail('ad_events', error)
-    ;((data ?? []) as any[]).forEach((r) => stored.set(r.contact_id, { id: r.id, metadata: (r.metadata ?? {}) as Record<string, unknown> }))
-  }
+  for (const r of meetingRows) stored.set(r.contact_id, { id: r.id, metadata: r.metadata })
   const cards = await cardsFor(db, cyy.pipeline, ids)
   const tagsOf = new Map<string, string[]>(contacts.map((c) => [c.id, c.tags ?? []]))
   const plans = people.map((p) => planAttendee(p, { stored: stored.get(p.contactId) ?? null, tags: tagsOf.get(p.contactId) ?? [], card: cards.get(p.contactId) ?? null },
     { drawingTime: settings.drawing_time, end, meetingId: settings.meeting_id, orgId }))
   const blockedBy = listeningRoutes(await activeRouteKeys(db, orgId), [TAGS.giveawayEligible], ATTENDANCE_STAGES.map((n) => cyy.stages.get(n)!.id))
-  return { plans, unmatched, summary: summariseParticipants(rows.length, skipped, plans, unmatched), end, warnings, blockedBy, problem: null }
+  const registrants: Registrant[] = contacts.filter((c) => (c.tags ?? []).includes(TAGS.campaign))
+    .map((c) => ({ id: c.id, first_name: c.first_name ?? null, last_name: c.last_name ?? null, email: c.email ?? null }))
+  return { plans, unmatched, summary: summariseParticipants(rows.length, skipped, plans, unmatched), end, warnings, blockedBy, problem: null, registrants, stored }
+}
+
+/** This meeting's attended rows (id, contact, metadata). Reads only. */
+export async function attendedRows(db: SupabaseClient, orgId: string, meetingId: string): Promise<Array<{ id: string; contact_id: string; metadata: Record<string, unknown> }>> {
+  const out: Array<{ id: string; contact_id: string; metadata: Record<string, unknown> }> = []
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await (db.from('ad_events').select('id, contact_id, metadata').eq('org_id', orgId).eq('event', 'attended')
+      .eq('external_id', `zoom:${meetingId}`) as any).order('id').range(from, from + 999)
+    if (error) throw fail('ad_events', error)
+    for (const r of (data ?? []) as any[]) out.push({ id: r.id, contact_id: r.contact_id, metadata: (r.metadata ?? {}) as Record<string, unknown> })
+    if ((data ?? []).length < 1000) break
+  }
+  return out
+}
+
+/** The contact's card in the Choose Your Year pipeline (stage name, or null) and tags. Reads only. */
+export async function cardAndTags(db: SupabaseClient, orgId: string, contactId: string): Promise<{ card: string | null; tags: string[] }> {
+  const cyy = cyyPipeline(await loadPipelines(db, orgId))
+  const cards = cyy ? await cardsFor(db, cyy.pipeline, [contactId]) : new Map<string, string>()
+  const { data, error } = await db.from('contacts').select('tags').eq('id', contactId).maybeSingle()
+  if (error) throw fail('contacts', error)
+  return { card: cards.get(contactId) ?? null, tags: (((data as any)?.tags ?? []) as string[]) }
+}
+
+export interface UndoWriteResult { deleted: number; restored: number; tagsRemoved: number; cardMoved: boolean; errors: Array<{ step: string; code: string }> }
+
+/**
+ * Undoes one confirm (zoom-match.ts planUndo): deletes the attended row it inserted (by id) or restores the row's
+ * metadata, removes the tags it added that nothing else earns, and puts the card back (hub_pipeline_place, not only
+ * forward) when it is still where the confirm put it. Touches nothing else.
+ */
+export async function writeUndo(db: SupabaseClient, orgId: string, contactId: string, u: UndoPlan): Promise<UndoWriteResult> {
+  const res: UndoWriteResult = { deleted: 0, restored: 0, tagsRemoved: 0, cardMoved: false, errors: [] }
+  if (u.outcome !== 'undo') return res
+  const err = (step: string, code: string | null | undefined) => res.errors.push({ step, code: code ?? 'unknown' })
+  if (u.deleteId) {
+    const { error } = await db.from('ad_events').delete().eq('id', u.deleteId).eq('contact_id', contactId).eq('event', 'attended')
+    if (error) err('attended', error.code); else res.deleted++
+  }
+  if (u.restore) {
+    const { error } = await db.from('ad_events').update({ metadata: u.restore.metadata }).eq('id', u.restore.id)
+    if (error) err('attended', error.code); else res.restored++
+  }
+  if (u.removeTags.length) {
+    const { data, error: rErr } = await db.from('contacts').select('tags').eq('id', contactId).maybeSingle()
+    if (rErr) err('tags', rErr.code)
+    else {
+      const have: string[] = ((data as any)?.tags ?? []) as string[]
+      const keep = have.filter((t) => !u.removeTags.includes(t))
+      if (keep.length !== have.length) {
+        const { error } = await db.from('contacts').update({ tags: keep }).eq('id', contactId)
+        if (error) err('tags', error.code); else res.tagsRemoved += have.length - keep.length
+      }
+    }
+  }
+  if (u.cardTo) {
+    try {
+      const cyy = cyyPipeline(await loadPipelines(db, orgId))
+      const stage = cyy?.stages.get(u.cardTo as PipelineStageName)
+      if (!stage) err('pipeline', 'stage_missing')
+      else { const r = await placeContact(db, contactId, stage.id, false, 'zoom_confirm_undo'); res.cardMoved = !!r.placed }
+    } catch (e) { err('pipeline', (e as Error).message.replace(/^place: /, '')) }
+  }
+  return res
 }
 
 export interface ParticipantWriteResult {
@@ -667,13 +755,18 @@ export async function writeParticipantImport(db: SupabaseClient, orgId: string, 
 
 /** One row of the giveaway eligible list (the attendance tab's "Download eligible list"). */
 export interface EligibleRow { name: string; email: string | null; minutes: number | null; stayed_to_end: boolean }
+/** The eligible list and how many were left out, by rule (counts only, no names). */
+export interface EligibleList { rows: EligibleRow[]; leftOut: Record<ExclusionRule, number> }
 
 /**
  * Reads only: the contacts tagged giveaway_eligible that have this meeting's attended row, with name, email, minutes
  * and stayed to end, sorted by name. A list only: it picks nothing (the winner is not drawn by the Hub, Cameron,
  * Dec 4 2026). Staff only, through the attendance write's answer; never logged.
  */
-export async function eligibleList(db: SupabaseClient, orgId: string, meetingId: string): Promise<EligibleRow[]> {
+export async function eligibleList(db: SupabaseClient, orgId: string, meetingId: string,
+  settings?: Pick<HubCyySettings, 'test_emails' | 'giveaway_excluded_emails'> | null): Promise<EligibleList> {
+  const o = { testEmails: readTestEmails(settings?.test_emails), excludedEmails: readExcludedEmails(settings?.giveaway_excluded_emails) }
+  const leftOut: Record<ExclusionRule, number> = { staff_or_test: 0, giveaway_excluded: 0 }
   const att = new Map<string, Record<string, unknown>>()
   for (let from = 0; ; from += 1000) {
     const { data, error } = await (db.from('ad_events').select('contact_id, metadata').eq('org_id', orgId).eq('event', 'attended')
@@ -688,11 +781,13 @@ export async function eligibleList(db: SupabaseClient, orgId: string, meetingId:
     if (error) throw fail('contacts', error)
     for (const c of (data ?? []) as any[]) {
       if (!((c.tags ?? []) as string[]).includes(TAGS.giveawayEligible)) continue
+      const why = giveawayExclusion(c.email, o)
+      if (why) { leftOut[why]++; continue }
       const m = att.get(c.id) ?? {}
       const minutes = Number(m.minutes)
       out.push({ name: [c.first_name, c.last_name].map((s: unknown) => String(s ?? '').trim()).filter((s: string) => s && s !== 'Unknown').join(' '),
         email: c.email ?? null, minutes: Number.isFinite(minutes) ? minutes : null, stayed_to_end: m.stayed_to_end === true })
     }
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name))
+  return { rows: out.sort((a, b) => a.name.localeCompare(b.name)), leftOut }
 }

@@ -11,6 +11,18 @@
 //   participants_write     the same input again (preview_hash must match), then writes, then the call-task step (only a
 //                          qualified lead gets a task: attended and Q2 ready now or in the next few months), and answers
 //                          the giveaway eligible list for the screen's "Download eligible list" (a list only; it picks nothing)
+//   participants_preview also answers, for each unmatched participant, the suggested registrant(s) by rule, and the
+//                          campaign's registrants for the staff search (zoom-match.ts). An optional `chat` (Zoom's saved
+//                          chat text) adds "email from chat" suggestions; it is read in memory only, never saved, never
+//                          logged, never returned.
+//   participants_confirm   { key, contact_id, rule }: one staff Confirm. The same report again (preview_hash must match),
+//                          the import's own plan for that person with the confirmed participant's joins, written by the
+//                          import's own writer (writeParticipantImport); the confirm entry (who, when, rule, what it
+//                          wrote) goes in the attended row's metadata.confirms. The same pair again writes nothing.
+//   participants_undo      { key, contact_id }: removes exactly what that confirm wrote (zoom-match.ts planUndo).
+//   eligible               the giveaway eligible list now, with how many were left out by rule. Reads only.
+// NEVER matches automatically: a suggestion is written only by participants_confirm. Nothing here draws a winner.
+// A nonprod server accepts meeting_id in the body (digits) to test on a past meeting; production always uses hub_cyy.
 // The meeting id is always hub_cyy.meeting_id, read at run time.
 // ENVIRONMENT: every write re-derives the project on the server (serverProject) and asks writeGate: nonprod writes;
 // production only with confirm === 'PRODUCTION' typed on the screen; an unknown project never.
@@ -23,15 +35,21 @@ import { serverProject } from '@/lib/ads/klaviyo-import'
 import { listRegistrants, participantReport, connectionTest, configured, ZoomError } from '@/lib/ads/zoom'
 import {
   loadCyySettings, planRegistrantSync, writeRegistrantSync, planParticipantImport, writeParticipantImport, readParticipantCsv,
-  fromApi, offsetOf, eligibleList, type PRow,
+  fromApi, offsetOf, eligibleList, participantKey, attendedRows, cardAndTags, writeUndo, type PRow,
 } from '@/lib/ads/zoom-import'
+import {
+  parseChat, chatEmails, chatSuggestions, suggestionsFor, planConfirm, planUndo, confirmsOf, CONFIRM_RULES, type ConfirmRule, type Suggestion,
+} from '@/lib/ads/zoom-match'
 import { planCallTasks, writeCallTasks } from '@/lib/ads/call-tasks'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
 
 const MAX_CSV_CHARS = 5_000_000
-const ACTIONS = ['env', 'test', 'registrants_preview', 'registrants_write', 'participants_preview', 'participants_write'] as const
+const MAX_CHAT_CHARS = 2_000_000
+const ACTIONS = ['env', 'test', 'registrants_preview', 'registrants_write', 'participants_preview', 'participants_write',
+  'participants_confirm', 'participants_undo', 'eligible'] as const
+const WRITES: readonly string[] = ['registrants_write', 'participants_write', 'participants_confirm', 'participants_undo']
 type Action = (typeof ACTIONS)[number]
 
 const PROBLEMS: Record<string, string> = {
@@ -57,9 +75,13 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
 
   const settings = await loadCyySettings(ctx.db, orgId).catch(() => null)
   if (!settings) return problem('settings_missing')
-  const meeting = settings.meeting_id
+  // testing on a past meeting: nonprod only, and only for the attendance actions (never the registrant sync)
+  const asked = typeof body?.meeting_id === 'string' && (action.startsWith('participants_') || action === 'eligible') ? body.meeting_id.trim() : ''
+  if (asked && (environment.kind !== 'nonprod' || !/^\d{9,12}$/.test(asked))) return bad('A meeting id other than hub_cyy.meeting_id is accepted on nonprod only (digits).')
+  const meeting = asked || settings.meeting_id
+  const runSettings = { ...settings, meeting_id: meeting }
 
-  const isWrite = action.endsWith('_write')
+  const isWrite = WRITES.includes(action)
   if (isWrite) {
     const gate = writeGate(environment, body?.confirm)
     if (!gate.ok) return NextResponse.json({ error: gateText(gate.reason, environment), environment }, { status: 403 })
@@ -98,6 +120,24 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, closed: tasks.closed, errors: tasks.errors } })
     }
 
+    if (action === 'eligible') {
+      const list = await eligibleList(ctx.db, orgId, meeting, settings)
+      console.info(`[zoom-intake] eligible org=${orgId} rows=${list.rows.length} left_out=${list.leftOut.staff_or_test + list.leftOut.giveaway_excluded}`)
+      return NextResponse.json({ ok: true, environment, meeting_id: meeting, eligible: list.rows, left_out: list.leftOut })
+    }
+
+    if (action === 'participants_undo') {
+      const key = String(body?.key ?? ''), contactId = String(body?.contact_id ?? '')
+      if (!key || !contactId) return bad('Choose the confirmed pair to undo.')
+      const row = (await attendedRows(ctx.db, orgId, meeting)).find((r) => r.contact_id === contactId && confirmsOf(r.metadata).some((c) => c.key === key))
+      if (!row) return NextResponse.json({ error: 'That pair is not confirmed, so there is nothing to undo.', environment }, { status: 409 })
+      const u = planUndo(row, key, await cardAndTags(ctx.db, orgId, contactId))
+      if (u.outcome === 'not_last') return NextResponse.json({ error: 'A later confirm on this person must be undone first.', environment }, { status: 409 })
+      const result = await writeUndo(ctx.db, orgId, contactId, u)
+      console.info(`[zoom-intake] undo org=${orgId} deleted=${result.deleted} restored=${result.restored} tags=${result.tagsRemoved} card=${result.cardMoved ? 'moved' : u.cardLeft ? 'left' : 'unchanged'} errors=${result.errors.length}`)
+      return NextResponse.json({ ok: true, environment, outcome: 'undone', result, card_left: u.cardLeft })
+    }
+
     // participants
     const source = body?.source === 'csv' ? 'csv' : 'zoom'
     let rows: PRow[] = [], skipped = 0, hashInput = ''
@@ -117,15 +157,50 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       rows = fromApi(api); hashInput = JSON.stringify(api)
     }
     const hash = sha(hashInput)
-    const plan = await planParticipantImport(ctx.db, orgId, settings, rows, skipped)
+
+    if (action === 'participants_confirm') {
+      const key = String(body?.key ?? ''), contactId = String(body?.contact_id ?? ''), rule = String(body?.rule ?? '')
+      if (!key || !contactId || !CONFIRM_RULES.includes(rule)) return bad('Choose a participant and a registrant.')
+      if (body?.preview_hash !== hash) return bad('This is not the report you previewed. Preview it again, then confirm.')
+      if (!rows.some((r) => participantKey(r) === key)) return bad('That participant is not in this report. Preview it again.')
+      const base = await planParticipantImport(ctx.db, orgId, runSettings, rows, skipped)
+      if (base.problem) return NextResponse.json({ error: PROBLEMS[base.problem] ?? base.problem, environment }, { status: 409 })
+      if (base.blockedBy.length) return NextResponse.json({ error: 'A campaign route listens on giveaway_eligible or an attendance stage, so writing would enroll people. Turn those routes off first.', environment, blocked_by: base.blockedBy }, { status: 409 })
+      if (!base.registrants.some((r) => r.id === contactId)) return bad('That person is not a registrant of this campaign.')
+      const owner = Array.from(base.stored.entries()).find(([, st]) => confirmsOf(st.metadata).some((c) => c.key === key))?.[0]
+      if (owner && owner !== contactId) return NextResponse.json({ error: 'This participant is already confirmed as someone else. Undo that first.', environment }, { status: 409 })
+      if (!owner && !base.unmatched.some((u) => u.key === key)) return bad('That participant is already matched by the import.')
+      const plan = await planParticipantImport(ctx.db, orgId, runSettings, rows, skipped, { confirm: { key, contactId } })
+      const person = plan.plans.find((x) => x.contactId === contactId)
+      if (!person) return bad('That participant is not in this report. Preview it again.')
+      const c = planConfirm(person, plan.stored.get(contactId) ?? null, { key, by: ctx.userId, at: new Date().toISOString(), rule: rule as ConfirmRule })
+      if (!c.plan) {
+        console.info(`[zoom-intake] confirm org=${orgId} outcome=${c.outcome}`)
+        return NextResponse.json({ ok: true, environment, outcome: c.outcome })
+      }
+      const result = await writeParticipantImport(ctx.db, orgId, { ...plan, plans: [c.plan] })
+      console.info(`[zoom-intake] confirm org=${orgId} rule=${rule} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} errors=${result.errors.length}`)
+      return NextResponse.json({ ok: true, environment, outcome: 'confirmed', result })
+    }
+
+    const plan = await planParticipantImport(ctx.db, orgId, runSettings, rows, skipped)
+    const chatText = typeof body?.chat === 'string' ? body.chat.slice(0, MAX_CHAT_CHARS) : ''
+    const fromChat = chatText ? chatSuggestions(chatEmails(parseChat(chatText)), plan.unmatched, plan.registrants) : new Map<string, Suggestion>()
+    const suggestions = suggestionsFor(plan.unmatched, plan.registrants, new Set(plan.plans.map((x) => x.contactId)), fromChat)
+    const nameOf = new Map(plan.registrants.map((r) => [r.id, [r.first_name, r.last_name].map((x) => String(x ?? '').trim()).filter((x) => x && x !== 'Unknown').join(' ')]))
+    const confirmed = Array.from(plan.stored.entries()).flatMap(([cid, st]) => confirmsOf(st.metadata)
+      .map((c) => ({ key: c.key, contact_id: cid, name: nameOf.get(cid) ?? '', rule: c.rule, at: c.at })))
+    const listNow = await eligibleList(ctx.db, orgId, meeting, settings)
     const view = { environment, meeting_id: meeting, source, hash, headers, skipped: skippedLines, problem: plan.problem,
       problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null, blocked_by: plan.blockedBy, summary: plan.summary,
-      warnings: plan.warnings, report_end: plan.end, drawing_time: settings.drawing_time, unmatched: plan.unmatched }
-    console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} attended=${plan.summary.attended} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
+      warnings: plan.warnings, report_end: plan.end, drawing_time: settings.drawing_time, unmatched: plan.unmatched,
+      suggestions, confirmed, chat_used: !!chatText, eligible_now: listNow.rows.length,
+      registrants: plan.registrants.map((r) => ({ id: r.id, name: nameOf.get(r.id) ?? '', email: r.email })) }
+    console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} suggested=${Object.keys(suggestions).length} attended=${plan.summary.attended} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
     // the people this write marks attended: the call-task step treats them as attended in the preview
     const attendedNow = plan.plans.filter((p) => p.attended && p.contactId).map((p) => p.contactId as string)
     if (action === 'participants_preview') {
-      const ct = plan.problem ? null : await planCallTasks(ctx.db, orgId, settings, attendedNow, { attendedNow })
+      const ct = plan.problem ? null : await planCallTasks(ctx.db, orgId, runSettings, attendedNow, { attendedNow })
       return NextResponse.json({ ok: true, ...view, call_tasks: ct ? { off: ct.off, would_create: ct.rows.length, blocked: ct.blocked, would_close: ct.close.length } : null })
     }
     if (body?.preview_hash !== hash) return bad('This is not the report you previewed. Preview it again, then write.', view)
@@ -133,11 +208,11 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     if (plan.blockedBy.length) return NextResponse.json({ error: 'A campaign route listens on giveaway_eligible or an attendance stage, so writing would enroll people. Turn those routes off first.', ...view }, { status: 409 })
     const result = await writeParticipantImport(ctx.db, orgId, plan)
     console.info(`[zoom-intake] participants wrote org=${orgId} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} errors=${result.errors.length}`)
-    const ct = await planCallTasks(ctx.db, orgId, settings, attendedNow)
+    const ct = await planCallTasks(ctx.db, orgId, runSettings, attendedNow)
     const tasks = await writeCallTasks(ctx.db, ct)
     console.info(`[zoom-intake] call tasks org=${orgId} created=${tasks.created} closed=${tasks.closed} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)
-    const eligible = await eligibleList(ctx.db, orgId, meeting)
-    return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, closed: tasks.closed, errors: tasks.errors }, eligible })
+    const list = await eligibleList(ctx.db, orgId, meeting, settings)
+    return NextResponse.json({ ok: true, ...view, result, call_tasks: { off: ct.off, created: tasks.created, closed: tasks.closed, errors: tasks.errors }, eligible: list.rows, left_out: list.leftOut })
   } catch (e) {
     const code = e instanceof ZoomError ? e.code : 'ERROR'
     console.error(`[zoom-intake] ${action} org=${orgId} failed: ${e instanceof ZoomError ? e.code : (e as Error).message}`)
