@@ -135,6 +135,12 @@ export interface HubCyySettings {
   /** Optional override of HELD_STATUSES: booking status values that mean the call was held. */
   held_statuses?: string[]
   /**
+   * Days BEFORE the sign-up a discovery booking may be made and still count as a Choose Your Year booked call. Absent
+   * means 0 (Shane, Dec 8 2026 ~9:00 AM ET, hub-ingest inbox 018: a booking made before someone registers does not
+   * count; the person still counts as a registrant). Any value above 0 re-enables the lookback.
+   */
+  booking_lookback_days?: number
+  /**
    * Optional: the sign-up page's consent wording by time, oldest first (PageVersion). When set it REPLACES
    * CYY_PAGE_VERSIONS whole. Malformed, the Klaviyo import refuses to write and says why (readPageVersions).
    */
@@ -159,6 +165,14 @@ export interface HubCyySettings {
    * Malformed: nothing recorded (notice_malformed), the sign-up itself is still written (readWorkbookNotice).
    */
   workbook_notice_text?: string
+  /**
+   * Optional: true turns on the Choose Your Year registrant pull, GET /api/cron/cyy-registrants every 5 minutes (Zoom
+   * registrants of meeting_id, and the last 2 days of leads of meta_form_ids). Absent or anything but true: off.
+   * Hub Ingest inbox 015. Set by a person.
+   */
+  auto_pull?: boolean
+  /** Optional: extra staff test emails, never counted as registrants and left out of the backfill (registrations.ts isStaffTest). */
+  test_emails?: string[]
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────

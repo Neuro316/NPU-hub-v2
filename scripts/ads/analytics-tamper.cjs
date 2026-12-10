@@ -104,6 +104,17 @@
 //                counts once, another source (holiday-checklist) is not counted; a first touch with a utm_content that
 //                is not a hook is "other", none is "organic"; an archived contact and a merged contact that
 //                requested are left out (4 people: W1 2, other 1, organic 1)
+//   O_CALLS      a call belongs to the hook of the person's first touch: a W1 first touch that booked from an H5 link
+//                counts under W1, never H5; a booking 32 days after the first touch is not counted (outcomes.ts)
+//   O_COST       cost per call and per enrolment divide spend by that count: spend 300 with 2 calls is 150; with 0
+//                calls it is null (a dash), never 0 and never divided by leads
+//   O_L2C        lead-to-call reads "waiting on import" on a row with spend and no Hub lead, never 0%; 1 call of 2
+//                leads is 0.5
+//   O_ENROL      one person with two payment: enrolled rows counts once; a giveaway winner with no amount is left out
+//   O_GOOGLE     a person whose first touch has utm_source Google (case ignored) and utm_content W1 is a Google row
+//                under its keyword, never in W1, and the hook Total leaves them out
+//   O_GSPEND     a Google row's cost per call and per enrolment read "spend not imported", never 0
+//   O_WNW        a person with a card in a WNW pipeline is left out of every count and counted in wnw_left_out
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -164,6 +175,13 @@
 //   noleadwhere an old flagged campaign raises the banner             {N_NOLEADWHERE}
 //   h7row       H7 is dropped from HOOK_ROWS                           {H_H7ROW}
 //   workbook    grouping is skipped, "other" is folded into organic, and archived and merged contacts count  {W_WORKBOOK}
+//   hcalls      calls are credited to the booking's own utm_content, and the 30-day window is dropped  {O_CALLS}
+//   hcost       cost per call divides spend by leads                                                {O_COST}
+//   hl2c        lead-to-call reads 0 when the row has no Hub lead                                   {O_L2C}
+//   genrol      every enrolled row counts, so two rows of one person count twice and a winner counts {O_ENROL}
+//   google      the Google test is skipped, so a Google visitor lands in a Meta hook row            {O_GOOGLE}
+//   gspend      a Google row's cost reads 0 instead of spend not imported                           {O_GSPEND}
+//   wnw         WNW persons are counted                                                             {O_WNW}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -177,7 +195,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
+const OUT = 'lib/ads/outcomes.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -244,6 +262,17 @@ const TAMPERS = {
     [ROI, "    byHook[hook !== 'organic' ? hook : named ? 'other' : 'organic']++\n", "    byHook[hook !== 'organic' ? hook : 'organic']++\n"],
     [ROI, '    .filter((c) => c.archived_at == null && c.merged_into_id == null)\n', ''],
   ],
+  hcalls: [
+    [OUT, "    const call = counted('booked').length > 0\n",
+      "    let call = counted('booked').length > 0\n    const bk = counted('booked')[0]; const bh = bk && (bk.metadata as any)?.utm_content ? personHook({ utm_content: (bk.metadata as any).utm_content } as any) : null\n    if (bh && first && bh !== personHook(first)) { byHook[bh].calls++; call = false }\n"],
+    [OUT, 'inRange(e.at, range) && inWindow(e.at, start, range.windowDays)', 'inRange(e.at, range)'],
+  ],
+  hcost: [[OUT, 'cost_per_call: cost(c.calls)', 'cost_per_call: cost(c.leads)']],
+  hl2c: [[OUT, 'lead_to_call: waiting ? WAITING_ON_IMPORT : per(c.calls, c.leads)', 'lead_to_call: per(c.calls, c.leads) ?? 0']],
+  genrol: [[OUT, 'if (enrol) c.enrolments++', 'c.enrolments += enrolled.length']],
+  google: [[OUT, '    if (isGoogle(first)) {\n', '    if (false) {\n']],
+  gspend: [[OUT, "(spend === 'not imported' ? SPEND_NOT_IMPORTED :", "(spend === 'not imported' ? 0 :"]],
+  wnw: [[OUT, '    if (g.some((c) => wnwContactIds.has(c.id))) { wnw++; continue }\n', '    if (g.some((c) => wnwContactIds.has(c.id))) { wnw++ }\n']],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -264,14 +293,15 @@ const RED_OF = {
   bunsub: ['B_UNSUB'], bbooked: ['B_BOOKED'], bsignup: ['B_SIGNUP'], bcsv: ['B_CSV'],
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
-  h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
+  h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'],
+  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, SP, CAPI, CONTRACT, BC]) {
+for (const rel of [ROI, OUT, SP, CAPI, CONTRACT, BC]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -290,6 +320,7 @@ const spend = load(SP)
 const capi = load(CAPI)
 const contract = load(CONTRACT)
 const bc = load(BC)
+const outc = load(OUT)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -1095,6 +1126,66 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       ['other', wb.byHook.other, 1],
       ['organic', wb.byHook.organic, 1],
     ])
+  }
+
+  // ── Outcome columns: calls, enrolments, lead-to-call, Google and WNW (hub-analytics inbox 011, Dec 7 2026) ──
+  {
+    const { outcomeTables, outcomeCells, hookTotal } = outc
+    const NOLISTS = { campaign_name_include: [], campaign_name_exclude: [] }
+    const R = { from: '2026-11-01T00:00:00.000Z', to: null, windowDays: 30 }
+    const C = (id, email, extra = {}) => ({ id, email, archived_at: null, merged_into_id: null, ...extra })
+    const A = (contact_id, extra = {}) => ({ contact_id, first_touch_at: '2026-11-02T12:00:00.000Z', ad_id: null, ad_name: null, adset_name: null, campaign_name: null, utm_source: null, utm_content: null, utm_term: null, ...extra })
+    const E = (contact_id, event, at, extra = {}) => ({ contact_id, event, at, value: null, external_id: null, ...extra })
+    const sumCalls = (t) => Object.values(t.byHook).reduce((n, c) => n + c.calls, 0)
+
+    // calls: first touch W1, booked 5 days later from an H5 link; another person booked 32 days after first touch
+    const firstW1 = A('p1', { utm_content: 'W1' })
+    const tc = outcomeTables([C('p1', 'p1@example.com'), C('p2', 'p2@example.com')], [firstW1, A('p2', { utm_content: 'W1' })], [
+      E('p1', 'lead', '2026-11-02T12:00:00.000Z'), E('p1', 'booked', '2026-11-07T12:00:00.000Z', { metadata: { utm_content: 'H5' } }),
+      E('p2', 'lead', '2026-11-02T12:00:00.000Z'), E('p2', 'booked', '2026-12-04T12:00:00.000Z'),
+    ], new Set(), NOLISTS, R)
+    run('O_CALLS', [
+      ['the call sits in the first-touch row', tc.byHook[roi.personHook(firstW1)].calls, 1],
+      ['one call in all (the day-32 booking is out)', sumCalls(tc), 1],
+    ])
+
+    run('O_COST', [
+      ['300 over 2 calls', outcomeCells({ leads: 3, calls: 2, enrolments: 0 }, 300).cost_per_call, 150],
+      ['300 over 0 calls', outcomeCells({ leads: 3, calls: 0, enrolments: 0 }, 300).cost_per_call, null],
+    ])
+    run('O_L2C', [
+      ['spend and no Hub lead', outcomeCells({ leads: 0, calls: 0, enrolments: 0 }, 300).lead_to_call, 'waiting on import'],
+      ['1 call of 2 leads', outcomeCells({ leads: 2, calls: 1, enrolments: 0 }, 300).lead_to_call, 0.5],
+    ])
+
+    // enrolments: two payment: rows for one person; a giveaway winner with no amount
+    const te = outcomeTables([C('e1', 'e1@example.com'), C('e2', 'e2@example.com', { tags: ['giveaway_winner:phase1'] })],
+      [A('e1', { utm_content: 'W1' }), A('e2', { utm_content: 'W1' })], [
+        E('e1', 'enrolled', '2026-11-10T12:00:00.000Z', { external_id: 'payment:a', value: 997 }),
+        E('e1', 'enrolled', '2026-11-11T12:00:00.000Z', { external_id: 'payment:b', value: 500 }),
+        E('e2', 'enrolled', '2026-11-10T12:00:00.000Z', { external_id: 'booking:z', value: null }),
+      ], new Set(), NOLISTS, R)
+    run('O_ENROL', [['W1 enrolments', te.byHook.W1.enrolments, 1]])
+
+    // Google: utm_source "Google " with utm_content W1 and keyword neurofeedback
+    const tg = outcomeTables([C('g1', 'g1@example.com')], [A('g1', { utm_source: 'Google ', utm_content: 'W1', utm_term: 'neurofeedback' })],
+      [E('g1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(), NOLISTS, R)
+    run('O_GOOGLE', [
+      ['keyword row', tg.google.map((g) => `${g.keyword}:${g.leads}`).join(','), 'neurofeedback:1'],
+      ['not in W1', tg.byHook.W1.leads, 0],
+      ['not in the hook Total', hookTotal(tg).leads, 0],
+    ])
+    const gc = outcomeCells({ leads: 1, calls: 1, enrolments: 1 }, 'not imported')
+    run('O_GSPEND', [
+      ['cost per call', gc.cost_per_call, 'spend not imported'],
+      ['cost per enrolment', gc.cost_per_enrolment, 'spend not imported'],
+    ])
+
+    // WNW: two cards of one WNW person (one in the WNW pipeline) and one Neuro Progeny person, all W1 leads
+    const tw = outcomeTables([C('w1', 'wnw@example.com'), C('w2', 'wnw@example.com'), C('n1', 'np@example.com')],
+      [A('w1', { utm_content: 'W1' }), A('w2', { utm_content: 'W1' }), A('n1', { utm_content: 'W1' })],
+      [E('w2', 'lead', '2026-11-03T12:00:00.000Z'), E('n1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(['w1']), NOLISTS, R)
+    run('O_WNW', [['W1 leads', tw.byHook.W1.leads, 1], ['left out as WNW', tw.wnw_left_out, 1]])
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

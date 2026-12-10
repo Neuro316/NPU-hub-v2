@@ -14,7 +14,7 @@ import { Upload, Loader2, CheckCircle2, AlertTriangle, FileSpreadsheet, Database
 import { useWorkspace } from '@/lib/workspace-context'
 
 interface Env { kind: 'nonprod' | 'production' | 'unknown'; ref: string }
-type Tab = 'klaviyo' | 'registrants' | 'attendance' | 'derive' | 'meta'
+type Tab = 'klaviyo' | 'registrants' | 'attendance' | 'derive' | 'meta' | 'backfill'
 
 const post = async (url: string, body: unknown) => {
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -110,6 +110,9 @@ export default function ImportPage() {
   // Meta leads
   const [mTest, setMTest] = useState<any>(null), [mForms, setMForms] = useState<string[]>([]), [mSince, setMSince] = useState('')
   const [mPrev, setMPrev] = useState<any>(null), [mDone, setMDone] = useState<any>(null), [mSub, setMSub] = useState<any>(null)
+  // Backfill (hub-ingest inbox 015)
+  const [bName, setBName] = useState(''), [bCsv, setBCsv] = useState(''), [bSources, setBSources] = useState<string[]>(['klaviyo', 'zoom', 'meta'])
+  const [bPrev, setBPrev] = useState<any>(null), [bDone, setBDone] = useState<any>(null)
 
   const orgId = currentOrg?.id
   const seeEnv = (d: any) => { if (d?.environment) setEnv(d.environment) }
@@ -141,6 +144,15 @@ export default function ImportPage() {
   }
   const ks = kPrev?.summary
   const kCanWrite = !!kPrev && !kPrev.problem && !kPrev.blocked_by?.length && !!ks && (ks.nothingToWrite < ks.newContacts + ks.matchedContacts || kPrev.call_tasks?.would_create > 0 || kPrev.call_tasks?.would_close > 0) && !kDone && canWriteEnv
+
+  // ── Backfill ──
+  const bChoose = async (f: File | undefined) => { setBPrev(null); setBDone(null); setError(''); setBName(f?.name ?? ''); setBCsv(f ? await f.text() : '') }
+  const bRun = async (run: boolean) => {
+    const r = await call(run ? 'b-run' : 'b-dry', '/api/intake/backfill', { action: run ? 'run' : 'dry_run', sources: bSources, klaviyo_csv: bCsv })
+    if (!r) return
+    if (!run) { if (r.data?.results) setBPrev(r.data); setBDone(null) } else if (r.ok) setBDone(r.data)
+  }
+  const bCanRun = !!bPrev && !bDone && canWriteEnv && !bPrev.results.some((x: any) => x.problem || x.blockedBy?.length)
 
   // ── Registrants ──
   const rRun = async (write: boolean) => {
@@ -209,7 +221,7 @@ export default function ImportPage() {
 
   const runTest = async () => { setTest(null); const r = await call('test', '/api/intake/zoom', { action: 'test' }); if (r?.ok) setTest(r.data) }
 
-  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance'], ['derive', '4. Discovery bookings and purchases'], ['meta', '5. Meta leads']]
+  const TABS: Array<[Tab, string]> = [['klaviyo', '1. Klaviyo list'], ['registrants', '2. Zoom registrants'], ['attendance', '3. Zoom attendance'], ['derive', '4. Discovery bookings and purchases'], ['meta', '5. Meta leads'], ['backfill', '6. Backfill']]
 
   return (
     <div className="max-w-4xl mx-auto p-6 space-y-6">
@@ -456,6 +468,46 @@ export default function ImportPage() {
               <div>Contacts created {mDone.result.contactsCreated}, attribution rows {mDone.result.attributionRows}, tags added {mDone.result.tagsAdded}, consent grants {mDone.result.consentGrants}, lead events {mDone.result.leadEvents}, cards placed {mDone.result.cardsPlaced}, already stored {mDone.result.alreadyStored}.</div>
               <CallTasksDone c={mDone.call_tasks} />
               {mDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {mDone.result.errors.map((e: any) => `lead ${e.lead} ${e.step} (${e.code})`).join(', ')}</div>}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'backfill' && (
+        <>
+          <div className="bg-white border rounded-lg p-4 space-y-3">
+            <p className="text-sm text-gray-600">Every Choose Your Year sign-up since Dec 4 brought in once: the Klaviyo list export, the Zoom registrants of the webinar, the Meta form leads. Each becomes a contact with its first touch (only when it has none) and its registration record. Staff and test sign-ups are left out. Consent is recorded with the page version&apos;s words, never the text on the Klaviyo profile. Nothing is sent, no call task is opened, nobody is enrolled. Running it again writes nothing twice.</p>
+            <div className="flex gap-4 text-sm">
+              {['klaviyo', 'zoom', 'meta'].map((s) => (
+                <label key={s} className="flex items-center gap-1">
+                  <input type="checkbox" checked={bSources.includes(s)} onChange={(e) => { setBPrev(null); setBDone(null); setBSources(e.target.checked ? [...bSources, s] : bSources.filter((x) => x !== s)) }} /> {s}
+                </label>
+              ))}
+            </div>
+            {bSources.includes('klaviyo') && <FilePick name={bName} onPick={bChoose} />}
+            <PreviewButton busy={busy === 'b-dry'} disabled={!orgId || !!busy || !bSources.length || (bSources.includes('klaviyo') && !bCsv)} onClick={() => bRun(false)} label="Dry run (saves nothing)" />
+          </div>
+          {bPrev && (
+            <div className="bg-white border rounded-lg p-4 space-y-4">
+              <h2 className="font-semibold text-gray-900">Dry run (counts only, nothing written)</h2>
+              {bPrev.results.map((x: any) => (
+                <div key={x.source} className="space-y-1">
+                  <div className="text-sm font-semibold text-gray-800">{x.source}</div>
+                  {x.problem && <div className="text-sm text-red-700">{x.problem}</div>}
+                  <Blocked routes={x.blockedBy} />
+                  <Tiles items={[['Read', x.read], ['Staff tests left out', x.staffTests], ['New contacts', x.newContacts], ['Matched contacts', x.matched], ['Registrations to write', x.registrations], ['Already recorded', x.alreadyRecorded], ['Records to fill', x.toFill ?? 0]]} />
+                </div>
+              ))}
+              <WriteButton busy={busy === 'b-run'} disabled={!bCanRun || !!busy} onClick={() => bRun(true)} label={writeLabel('Run backfill')} />
+            </div>
+          )}
+          {bDone?.results && (
+            <div className="bg-white border rounded-lg p-4 space-y-2 text-sm">
+              <h2 className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Backfill finished, run id {bDone.run_id}</h2>
+              {bDone.results.map((x: any) => (
+                <div key={x.source}>{x.source}: {x.wrote ? `contacts created ${x.wrote.contacts}, first touches ${x.wrote.attribution}, registrations ${x.wrote.registrations}, records filled ${x.wrote.filled ?? 0}, tags ${x.wrote.tags}, consent grants ${x.wrote.consent}, cards ${x.wrote.cards}, errors ${x.wrote.errors}` : `not written (${x.problem ?? (x.blockedBy?.length ? 'a route listens' : 'nothing to do')})`}</div>
+              ))}
+              <div className="text-xs text-gray-500">Keep the run id: the rollback removes exactly what this run added, by that id.</div>
             </div>
           )}
         </>

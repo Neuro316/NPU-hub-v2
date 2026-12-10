@@ -43,7 +43,7 @@ const out = H.compile(TAMPERS, active, 'hub-leadcap')
 // folder list does not include: transpile them, untampered, into the same tree
 {
   const path = require('path'), ts = require('typescript')
-  for (const rel of ['lib/ads/contract.ts', 'lib/ads/klaviyo-import.ts', 'lib/ads/workbook.ts']) {
+  for (const rel of ['lib/ads/contract.ts', 'lib/ads/registrations.ts', 'lib/ads/klaviyo-import.ts', 'lib/ads/workbook.ts']) {
     const js = ts.transpileModule(fs.readFileSync(path.join(H.SRC, rel), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText
     fs.mkdirSync(path.join(out, 'lib/ads'), { recursive: true })
     fs.writeFileSync(path.join(out, rel.replace(/\.ts$/, '.js')), js)
