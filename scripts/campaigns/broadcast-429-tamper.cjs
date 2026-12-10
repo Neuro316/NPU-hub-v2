@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // scripts/campaigns/broadcast-429-tamper.cjs
 //
-// Dec 9 follow-up (inbox 019): a provider rate limit (Resend 429) or a network error is a deferral, not a final
+// Dec 9 follow-up (inbox 019; inbox 020 adds the hold and the leave-out): a provider rate limit (Resend 429) or a network error is a deferral, not a final
 // failure; provider calls are paced; and the re-queue and verification data fixes select only what they must.
 // The broadcast engine (src/lib/campaigns/broadcasts) runs against an in-memory store with a fake gate, a fake claim
 // that keeps public.claim_send's rule (message_sends_once covers only sending and sent, so a failed message frees
@@ -17,6 +17,8 @@
 //   h_nopace   the engine stops waiting for the pacer: provider calls are not spaced, not even after a 429         {RP}
 //   h_requeue  the re-queue data fix selects every failed row, not only resend_429 failures                       {RQ}
 //   h_tagmatch the verification tag matches the address as stored, not lower(btrim(email))                       {RV}
+//   h_holdrow  the send phase counts batch-0 rows again, so held and left-out rows keep a broadcast from finishing {RE}
+//   h_holdscope the hold data fix holds every unsent row of the five, not only the "Email unverified" contacts     {RH}
 // Checks:
 //   RA  a 429 row ends deferred with no message and retry_at within a minute; nothing is retried before retry_at;
 //       after it the gate runs again, a new message is claimed and sent with the same Idempotency-Key; exactly one
@@ -30,11 +32,22 @@
 //       the call after a 429 waits at least RATE_LIMITED_PAUSE_MS.
 //   RQ  the re-queue fix (supabase/data-fixes/2026-12-10_cyy_dec9_requeue_429.sql) selects only failed rows whose
 //       message is failed, resend_429, with no external id and no sent_at, in the five broadcasts; writes the
-//       engine's deferral; refuses a person with a message that went out; its rollback touches only deferred rows
-//       with no message.
-//   RV  the verification tag fix matches on lower(btrim(email)) in the org, writes only contacts.tags; the suppress
-//       fix writes reason manual with its own source; its rollback deletes only that source.
-// TAMPER=1 runs every selector at once and must redden the union (seven checks).
+//       engine's deferral; refuses a person with a message that went out; refuses to run before the hold and the
+//       leave-out, refuses a held contact, and reconciles the 69 against what those two took off; its rollback
+//       touches only deferred rows with no message.
+//   RV  the verification tag fix is three-way on NeverBounce's words (good valid and accept_all_unverifiable, bad
+//       invalid and disposable, hold unknown), matches on lower(btrim(email)) in the org, writes only contacts.tags
+//       ("Email invalid" for bad, "Email unverified" for hold); its rollback removes both tags; the suppress fix
+//       suppresses only "Email invalid" addresses, reason manual, its own source; its rollback deletes only that source.
+//   RE  in the send phase a row at batch 0 (held: pending; left out: denied) is never gated, claimed or sent, is not
+//       released, does not count as unreleased or open, and the broadcast still finishes; supabase-store.ts's
+//       dueRows and releaseRows read only batch 1 and up, and unreleased rows.
+//   RH  the hold fix holds only unsent rows of the five whose contact carries "Email unverified", writing pending at
+//       batch 0 with no message, only in hub_broadcast_sends, while the five are paused; its rollback takes back only
+//       that marker. The leave-out fix writes denied at batch 0, one row per pasted address, and a suppression only
+//       for the rows marked to suppress, with its own source; its rollback deletes only that source. No data fix of
+//       2026-12-10 holds an email address.
+// TAMPER=1 runs every selector at once and must redden the union (nine checks).
 // Exit: 0 green (untampered) or the declared set reddened (tampered); 1 a red that was not declared; 2 unknown
 // selector or a substitution that matched nothing; 3 a tampered run whose red set is not the declaration.
 const fs = require('fs'), path = require('path'), os = require('os'), Module = require('module')
@@ -51,6 +64,10 @@ const RUN = 'lib/campaigns/broadcasts/run.ts', RULES = 'lib/campaigns/broadcasts
 const REQ = 'supabase/data-fixes/2026-12-10_cyy_dec9_requeue_429.sql', REQ_RB = 'supabase/data-fixes/2026-12-10_cyy_dec9_requeue_429.rollback.sql'
 const TAG = 'supabase/data-fixes/2026-12-10_email_verification_tag.sql', SUP = 'supabase/data-fixes/2026-12-10_email_verification_suppress.sql'
 const SUP_RB = 'supabase/data-fixes/2026-12-10_email_verification_suppress.rollback.sql'
+const TAG_RB = 'supabase/data-fixes/2026-12-10_email_verification_tag.rollback.sql'
+const HOLD = 'supabase/data-fixes/2026-12-10_cyy_dec9_hold_unverified.sql', HOLD_RB = 'supabase/data-fixes/2026-12-10_cyy_dec9_hold_unverified.rollback.sql'
+const OUT = 'supabase/data-fixes/2026-12-10_cyy_dec9_leave_out.sql', OUT_RB = 'supabase/data-fixes/2026-12-10_cyy_dec9_leave_out.rollback.sql'
+const STORE = 'src/lib/campaigns/broadcasts/supabase-store.ts'
 
 const TAMPERS = {
   h_final: [[RUN, 'if (retryAt) return { outcome: `deferred_${res.code}`', "if (retryAt && res.code !== 'resend_429') return { outcome: `deferred_${res.code}`"]],
@@ -61,8 +78,10 @@ const TAMPERS = {
   h_requeue: [[REQ, "     where r.org_id = v_org and r.status = 'failed'\n       and m.status = 'failed' and m.error_code = 'resend_429' and m.external_message_id is null and m.sent_at is null;",
     "     where r.org_id = v_org and r.status = 'failed'\n       and m.status = 'failed' and m.external_message_id is null and m.sent_at is null;"]],
   h_tagmatch: [[TAG, '     and lower(btrim(c.email)) in (select address from email_verification_bad);', '     and c.email in (select address from email_verification_bad);']],
+  h_holdrow: [[RULES, ": r.batch_number !== 0))", ": true))"]],
+  h_holdscope: [[HOLD, "     where r.org_id = v_org and 'Email unverified' = any (coalesce(c.tags, '{}'))\n", "     where r.org_id = v_org\n"]],
 }
-const RED_OF = { h_final: ['RA'], h_anyfail: ['RB'], h_extid: ['RC'], h_nocap: ['RD'], h_nopace: ['RP'], h_requeue: ['RQ'], h_tagmatch: ['RV'] }
+const RED_OF = { h_final: ['RA'], h_anyfail: ['RB'], h_extid: ['RC'], h_nocap: ['RD'], h_nopace: ['RP'], h_requeue: ['RQ'], h_tagmatch: ['RV'], h_holdrow: ['RE'], h_holdscope: ['RH'] }
 
 const sel = process.env.TAMPER || ''
 const active = sel === '1' ? Object.keys(TAMPERS) : sel ? sel.split(',') : []
@@ -309,20 +328,76 @@ async function main() {
       && !/update public\.(?!hub_broadcast_sends)/.test(body)
     const sentGuard = body.includes("m.status in ('sending', 'sent') or m.external_message_id is not null or m.sent_at is not null")
     const rbOk = rb.includes("r.status = 'deferred' and r.message_send_id is null") && rb.includes("m.error_code = 'resend_429'") && !/update public\.(?!hub_broadcast_sends)/.test(rb)
-    check('RQ', selOk && updOk && sentGuard && rbOk, { selOk, missing: need.filter((x) => !sel.includes(x)), updOk, sentGuard, rbOk })
+    // inbox 020: never a held or left-out row, and the 69 reconcile against what the hold and the leave-out took off
+    const pre = s.slice(s.indexOf('begin;'))
+    const holdFirst = pre.includes("r.status = 'pending' and r.batch_number = 0;\n  if n = 0 then raise exception")
+      && pre.includes("r.status = 'denied' and r.batch_number = 0;\n  if n <> 2 then raise exception")
+    const noHeld = body.includes("where 'Email unverified' = any (coalesce(c.tags, '{}'));\n  if n <> 0 then raise exception")
+    const recon = pre.includes('v_want int[] := array[13, 13, 17, 11, 15]') && pre.includes('coalesce(c.n, 0) + coalesce(t.n, 0) <> x.want')
+      && pre.includes("r.batch_number = 0 and r.message_send_id is null and r.status in ('pending', 'denied')")
+    check('RQ', selOk && updOk && sentGuard && rbOk && holdFirst && noHeld && recon, { selOk, missing: need.filter((x) => !sel.includes(x)), updOk, sentGuard, rbOk, holdFirst, noHeld, recon })
   }
 
   // RV: the verification fixes match on lower(btrim(email)) in the org and write only what they say
   {
-    const t = sqlText(TAG), su = sqlText(SUP), srb = sqlText(SUP_RB)
-    const upd = t.slice(t.indexOf('update public.contacts c set tags'), t.indexOf('get diagnostics v_tagged'))
-    const tagOk = upd.includes("set tags = coalesce(c.tags, '{}') || array['Email invalid']") && upd.includes('c.org_id = v_org')
-      && upd.includes('lower(btrim(c.email)) in (select address from email_verification_bad)') && (t.match(/\bupdate public\./g) || []).length === 1
-      && t.includes("select distinct lower(btrim(email)) as address from email_verification_result")
-    const supOk = su.includes("select v_org, 'email', a.address, 'all', 'manual', 'email_verification_2026_12_10'") && (su.match(/\binsert into public\./g) || []).length === 1
-      && !/\b(update|delete from) public\./.test(su)
+    const t = sqlText(TAG), trb = sqlText(TAG_RB), su = sqlText(SUP), srb = sqlText(SUP_RB)
+    const updBad = t.slice(t.indexOf("update public.contacts c set tags = coalesce(c.tags, '{}') || array['Email invalid']"), t.indexOf('get diagnostics v_bad_tagged'))
+    const updHold = t.slice(t.indexOf("update public.contacts c set tags = coalesce(c.tags, '{}') || array['Email unverified']"), t.indexOf('get diagnostics v_hold_tagged'))
+    const words = t.includes("v_good text[] := array['valid', 'accept_all_unverifiable'];") && t.includes("v_bad  text[] := array['invalid', 'disposable'];")
+      && t.includes("v_hold text[] := array['unknown'];") && t.includes('not (lower(btrim(result)) = any (v_good || v_bad || v_hold))')
+    const tagOk = words && updBad.includes('c.org_id = v_org') && updBad.includes('lower(btrim(c.email)) in (select address from email_verification_bad)')
+      && updHold.includes('c.org_id = v_org') && updHold.includes('lower(btrim(c.email)) in (select address from email_verification_hold)')
+      && (t.match(/\bupdate public\./g) || []).length === 2 && !/\b(insert into|delete from) public\./.test(t)
+      && t.includes("select distinct lower(btrim(email)) as address from email_verification_result\n     where lower(btrim(result)) = any (v_bad)")
+      && t.includes("select distinct lower(btrim(email)) as address from email_verification_result\n     where lower(btrim(result)) = any (v_hold)")
+      && t.includes("coalesce(c.tags, '{}') && array['Email invalid', 'Email unverified'];")
+    const tagRbOk = trb.includes("where t.tag not in ('Email invalid', 'Email unverified')") && !/\b(insert into|delete from) public\./.test(trb)
+    const supBody = su.slice(su.indexOf('begin;'))
+    const supOk = supBody.includes("select v_org, 'email', a.address, 'all', 'manual', 'email_verification_2026_12_10'") && (supBody.match(/\binsert into public\./g) || []).length === 1
+      && !/\b(update|delete from) public\./.test(supBody) && supBody.includes("'Email invalid' = any (coalesce(c.tags, '{}'))\n       and btrim") && !supBody.includes('Email unverified')
     const rbOk = srb.includes("s.source = 'email_verification_2026_12_10'") && srb.includes('s.org_id = v_org') && !/\b(update|insert into) public\./.test(srb)
-    check('RV', tagOk && supOk && rbOk, { tagOk, supOk, rbOk })
+    check('RV', tagOk && tagRbOk && supOk && rbOk, { words, tagOk, tagRbOk, supOk, rbOk })
+  }
+
+  // RE: in the send phase, batch-0 rows (held pending, left-out denied) are outside every count and are never worked
+  {
+    const w = world()
+    const id = w.add()
+    await run.prepare(w.deps, { ...w.broadcasts.get(id), status: 'draft' }, people(5, 'e'), [])
+    const held = rowsOf(w, id).find((x) => x.contact_id === 'e001'), out = rowsOf(w, id).find((x) => x.contact_id === 'e002')
+    Object.assign(held, { status: 'pending', batch_number: 0 }); Object.assign(out, { status: 'denied', batch_number: 0 })
+    const t0 = rules.summarize(await w.deps.store.tally(id), 'send')
+    const countsOk = t0.unreleased === 3 && t0.openReleased === 0 && t0.total === 3
+    await run.releaseNextBatch(w.deps, id)
+    for (let i = 0; i < 4 && w.broadcasts.get(id).status === 'sending'; i++) await run.processChunk(w.deps, id)
+    const t1 = rules.summarize(await w.deps.store.tally(id), 'send')
+    const never = !w.gateLog.includes('e001') && !w.gateLog.includes('e002') && !w.calls.some((c) => c.to.startsWith('e001@') || c.to.startsWith('e002@'))
+    const kept = held.status === 'pending' && held.batch_number === 0 && !held.message_send_id && out.status === 'denied' && out.batch_number === 0 && !out.message_send_id
+    const finished = w.broadcasts.get(id).status === 'sent' && t1.openReleased === 0 && t1.unreleased === 0 && w.calls.filter((c) => c.ok).length === 3
+    const st = fs.readFileSync(path.join(ROOT, STORE), 'utf8')
+    const storeOk = st.includes(".gte('batch_number', 1).or(`status.eq.pending,and(status.eq.deferred,retry_at.lte.") && st.includes(".is('batch_number', null).eq('status', 'pending').order('contact_id')")
+    check('RE', countsOk && never && kept && finished && storeOk, { countsOk, t0, never, kept, finished, status: w.broadcasts.get(id).status, storeOk })
+  }
+
+  // RH: the hold and the leave-out write only their marker, only on their rows; no address in any 2026-12-10 data fix
+  {
+    const h = sqlText(HOLD), hrb = sqlText(HOLD_RB), o = sqlText(OUT), orb = sqlText(OUT_RB)
+    const hb = h.slice(h.indexOf('begin;')), ob = o.slice(o.indexOf('begin;'))
+    const hsel = hb.slice(hb.indexOf('create temp table cyy_hold'), hb.indexOf("select count(*) into n from cyy_hold;"))
+    const holdOk = hsel.includes("'Email unverified' = any (coalesce(c.tags, '{}'))") && hsel.includes('b.name = any (v_names)') && hsel.includes("m.error_code = 'resend_429'")
+      && hsel.includes("r.status in ('pending', 'deferred') and r.message_send_id is null")
+      && hb.includes("set status = 'pending', batch_number = 0, message_send_id = null, retry_at = null") && hb.includes("c.st <> 'paused'")
+      && hb.includes('v_expected int := 192') && !/\bupdate public\.(?!hub_broadcast_sends)/.test(hb) && !/\b(insert into|delete from) public\./.test(hb)
+    const holdRbOk = hrb.includes("r.status = 'pending' and r.batch_number = 0 and r.message_send_id is null") && !/\bupdate public\.(?!hub_broadcast_sends)/.test(hrb)
+      && !/\b(insert into|delete from) public\./.test(hrb)
+    const outOk = ob.includes("set status = 'denied', batch_number = 0, message_send_id = null, retry_at = null") && ob.includes('where coalesce(c.n, 0) <> 1')
+      && ob.includes("'cyy_dec9_leave_out_2026_12_10'\n    from cyy_leave_out_input i where i.suppress") && (ob.match(/\binsert into public\./g) || []).length === 1
+      && !/\bupdate public\.(?!hub_broadcast_sends)/.test(ob) && !/\bdelete from public\./.test(ob) && ob.includes("c.st <> 'paused'")
+    const outRbOk = orb.includes("r.status = 'denied' and r.batch_number = 0 and r.message_send_id is null") && orb.includes("s.source = 'cyy_dec9_leave_out_2026_12_10'")
+      && !/\binsert into public\./.test(orb)
+    const dir = path.join(ROOT, 'supabase/data-fixes')
+    const withAddr = fs.readdirSync(dir).filter((f) => f.startsWith('2026-12-10_')).filter((f) => /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    check('RH', holdOk && holdRbOk && outOk && outRbOk && withAddr.length === 0, { holdOk, holdRbOk, outOk, outRbOk, withAddr })
   }
 }
 

@@ -1,7 +1,14 @@
 -- 2026-12-10_email_verification_suppress.sql  (data fix, not a migration: no schema change)
 --
--- STATUS: PROPOSED 2026-12-10 (inbox 019 item 3). Not applied anywhere. Apply on its own go, production, one
--- transaction, AFTER 2026-12-10_email_verification_tag.sql. Rollback: 2026-12-10_email_verification_suppress.rollback.sql.
+-- STATUS: PROPOSED 2026-12-10 (inbox 019 item 3; inbox 020: unchanged in what it writes). Not applied anywhere. Apply
+-- on its own go, production, one transaction, AFTER 2026-12-10_email_verification_tag.sql. Rollback:
+-- 2026-12-10_email_verification_suppress.rollback.sql.
+--
+-- SCOPE (Shane's ruling, inbox 020): only the addresses tagged "Email invalid" (NeverBounce invalid and disposable,
+-- 44 expected). The 192 "Email unverified" addresses are NOT suppressed: they are held on the five broadcasts' rows
+-- only (2026-12-10_cyy_dec9_hold_unverified.sql), so other email to them is not blocked. The one role address Shane
+-- allowed a suppression for is suppressed by 2026-12-10_cyy_dec9_leave_out.sql, from its pasted input, with that
+-- file's own source.
 --
 -- PURPOSE: this is what keeps a bad address out of Thursday's sends. The Dec 9 rows are already prepared, a leave-out
 -- applies only at prepare, and a paused broadcast cannot be edited (report 029 section 3.1). public.gate_check runs

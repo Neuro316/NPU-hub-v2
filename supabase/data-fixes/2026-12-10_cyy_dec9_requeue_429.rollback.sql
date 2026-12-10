@@ -6,6 +6,7 @@
 -- A re-queued row is deferred with no message. This links it back to its failed resend_429 message and sets it failed
 -- again, exactly as the engine left it on Dec 9. A row that has been worked since (it has a message again, or it is no
 -- longer deferred) is left alone and counted, because it now holds a newer outcome. Touches hub_broadcast_sends only.
+-- Held rows (pending at batch 0) and left-out rows (denied at batch 0) are never deferred, so this never touches them.
 
 begin;
 
