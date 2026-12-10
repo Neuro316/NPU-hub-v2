@@ -100,8 +100,8 @@ export function byHookCsv(d: ExportData, at = new Date()): { name: string; csv: 
     ...meta(d, now.stamp),
     ['Hook', 'Source', ...SPEND_HEAD, `Registrants (${w?.label ?? 'webinar'}, whole webinar)`, 'Attend rate (%)', 'Booked rate (%)', 'Cost per booked call ($)', 'Workbook downloads (people, range)', ...OUTCOME_HEAD],
     ...d.hooks.map((h) => [h.row, 'Meta', ...spendCells(h), ...scoreOf(h.row), wbOf(h.row as WorkbookBucket), ...outcomeCsv(o, ready?.hooks[h.row])]),
-    ['organic', 'Meta', ...spendCells(null), ...scoreOf('organic'), wbOf('organic'), ...outcomeCsv(o, ready?.organic)],
-    ['other', 'Meta', ...spendCells(null), null, null, null, null, wbOf('other'), null, null, null, null, null, null],
+    ['organic', null, ...spendCells(null), ...scoreOf('organic'), wbOf('organic'), ...outcomeCsv(o, ready?.organic)],
+    ['other', null, ...spendCells(null), null, null, null, null, wbOf('other'), null, null, null, null, null, null],
     ['Total', 'Meta', ...spendCells(d.totals), ...scoreOf(null), wbOf(null), ...outcomeCsv(o, ready?.total)],
     // Google Ads keyword rows: never in the hook Total; spend reads spend not imported until a Google import exists
     ...(ready?.google ?? []).map((g) => [`Google Ads: ${g.keyword}`, 'Google', ...GOOGLE_SPEND, null, null, null, null, null, ...outcomeCsv(o, g)]),
