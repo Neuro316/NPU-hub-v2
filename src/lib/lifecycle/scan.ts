@@ -8,6 +8,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { contactByEmail } from '@/lib/lead-alerts/sources'
 import { isImportedLead, leadChannel, SCORECARD_CHANNELS } from '@/lib/metrics/collect'
 import { bookingComplete } from '@/lib/bookings/placement'
+import { attendanceGate, discoveryEvent, loadAttendanceFacts } from '@/lib/bookings/attendance'
 import { firstTouches, resolvedLeads } from '@/lib/touch/first-touch'
 import { recordEvent, closeTasks, type LifecycleEvent } from './ledger'
 import {
@@ -66,14 +67,17 @@ export async function scanDiscoveryBookings(ctx: ScanCtx) {
     .select('booking_id, contact_id, appointment_type_id, appointment_type, starts_at, ends_at, status, first_synced_at')
     .eq('org_id', ctx.orgId).not('contact_id', 'is', null).gte('last_synced_at', since).limit(MAX_ROWS)
   if (error) throw fail('hub_booking_syncs', error)
+  // a confirmed Zoom call: held or missed from its Zoom verdict, waiting until then (inbox 021, Shane Dec 11 2026)
+  const attendance = await loadAttendanceFacts(ctx.db, ((data ?? []) as any[]).filter(b => b.status === 'confirmed').map(b => String(b.booking_id)))
   for (const b of (data ?? []) as any[]) {
     if (Date.now() > ctx.deadline) return
     if (!isDiscovery(ctx, b.appointment_type_id, b.appointment_type)) continue
     const base = { contactId: b.contact_id, source: 'nr_bookings', sourceId: b.booking_id, detail: { brand: brandOfType(ctx, b.appointment_type_id, b.appointment_type, null) } }
     await emit(ctx, { ...base, type: 'booking_made', key: `booking:${b.booking_id}:made`, occurredAt: b.first_synced_at })
-    if (b.status === 'no_show') await emit(ctx, { ...base, type: 'booking_no_show', key: `booking:${b.booking_id}:no_show`, occurredAt: b.ends_at ?? b.starts_at })
-    else if (b.status === 'cancelled') await emit(ctx, { ...base, type: 'booking_cancelled', key: `booking:${b.booking_id}:cancelled`, occurredAt: iso(ctx.now) })
-    else if (bookingComplete(b, new Date(ctx.now))) await emit(ctx, { ...base, type: 'booking_held', key: `booking:${b.booking_id}:held`, occurredAt: b.ends_at ?? b.starts_at })
+    const ev = discoveryEvent(b, attendanceGate(b, attendance.get(String(b.booking_id)), ctx.now), new Date(ctx.now))
+    if (ev === 'no_show') await emit(ctx, { ...base, type: 'booking_no_show', key: `booking:${b.booking_id}:no_show`, occurredAt: b.ends_at ?? b.starts_at })
+    else if (ev === 'cancelled') await emit(ctx, { ...base, type: 'booking_cancelled', key: `booking:${b.booking_id}:cancelled`, occurredAt: iso(ctx.now) })
+    else if (ev === 'held') await emit(ctx, { ...base, type: 'booking_held', key: `booking:${b.booking_id}:held`, occurredAt: b.ends_at ?? b.starts_at })
   }
 }
 

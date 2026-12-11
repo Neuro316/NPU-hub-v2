@@ -233,6 +233,27 @@
 //                 nobody), while the rest of the attendance write is not blocked by it
 //   S_NOTETAKER   (inbox 026) notetaker bots (Read AI, Otter, Fathom, Fireflies, tl;dv, "... Notetaker", "... Bot") are left
 //                 out before matching, so they are never unmatched, attended or eligible; real names are kept
+//   A_MANUAL      (inbox 021) a person's University mark wins: 'arrived' or 'no_show' counts as itself whatever the Zoom
+//                 verdict, and the readers never gate a booking that is not confirmed
+//   A_STAFF_ONLY  (inbox 021) a meeting only staff joined (the host, the org's team) is missed, staff_only, never held
+//   A_BUFFER      (inbox 021) no verdict before the scheduled end plus 90 minutes; due from then on
+//   A_ZOOM_ERROR  (inbox 021) a Zoom error other than not found is an exception (nothing marked); not found after the
+//                 buffer is missed, no_instance
+//   A_RERUN       (inbox 021) a held or missed verdict is written once and never rewritten; only an exception row is
+//                 updated, and the runner's update is filtered on outcome = 'exception'
+//   A_STAFF_BOOKING (inbox 021) the runner writes nothing for a booking whose client is staff or test, and writes the verdict
+//                 for a real client, to hub_booking_attendance only
+//   A_NO_EMAIL    (inbox 021) a non-staff participant with no email, present 5 minutes or more in total, makes the call held
+//   A_SYNC_WAIT   (inbox 021, ruling 3) the booking sync's completed stage waits: bookingComplete is false while waiting and
+//                 after a missed verdict, unchanged without a gate; sync.ts passes the gate
+//   A_LIFECYCLE   (inbox 021, ruling 3) a missed verdict emits booking_no_show (sequence, call-back task, urgent alert);
+//                 otherwise the event follows bookingComplete with the gate; scan.ts uses it
+//   A_CYY         (inbox 021, ruling 3) the Choose Your Year derivation infers no held while waiting, a missed verdict is a
+//                 no-show, a held verdict is real; planDerivation passes the gate
+//   A_KPI         (inbox 021, ruling 2) collect.ts counts a confirmed call by its verdict: held a show, missed a no-show,
+//                 none not counted; collect.ts uses countedStatus
+//   A_NO_MEETING  (inbox 021, Dec 11 data point) a booking with no Zoom meeting id is an exception (no_meeting_id), never
+//                 missed
 //   M_NO_AUTO     (inbox 023) a suggestion never matches by itself: a display name that only a suggestion rule fits
 //                 (first name + last initial, unique first name) stays unmatched in the import; the route writes
 //                 attendance only from participants_write and, for one person, from participants_confirm after planConfirm
@@ -349,7 +370,19 @@
 //   undo-removes-other-sales-card  Undo removes a New Lead card the confirm did not place     {S_UNDO}
 //   route-guard-bypassed-for-sales  a route on New Lead or the marker tag holds nothing       {S_GUARD}
 //   notetaker-counted-as-person  no display name is a notetaker                               {S_NOTETAKER}
-// TAMPER=1 reddens the sum (87).
+//   manual-status-overwritten  a Zoom verdict replaces a University arrived or no_show       {A_MANUAL}
+//   held-without-client        every participant counts as non-staff (staff alone makes held)  {A_STAFF_ONLY}
+//   missed-before-buffer       the verdict is due at the scheduled end (no buffer)            {A_BUFFER}
+//   zoom-error-marks-missed    a Zoom error is decided as missed                              {A_ZOOM_ERROR}
+//   rerun-writes-twice         a held or missed row is written again                          {A_RERUN}
+//   staff-booking-counted      the runner does not skip a booking whose client is staff       {A_STAFF_BOOKING}
+//   email-only-match           a participant without an email is ignored                      {A_NO_EMAIL}
+//   completed-before-verdict   bookingComplete ignores the gate                               {A_SYNC_WAIT}
+//   missed-not-no-show         a missed verdict emits no booking_no_show                      {A_LIFECYCLE}
+//   cyy-held-before-verdict    the derivation infers held while waiting                       {A_CYY}
+//   show-rate-ignores-zoom     a held verdict is not counted as a show                        {A_KPI}
+//   no-meeting-id-marked       a booking with no meeting id is marked missed                  {A_NO_MEETING}
+// TAMPER=1 reddens the sum (99).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -359,11 +392,12 @@ const BE = 'lib/ads/booking-events.ts', CTK = 'lib/ads/call-tasks.ts', MG = 'lib
 const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
 const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = 'lib/ads/registrant-feed.ts', ZM = 'lib/ads/zoom.ts'
 const BA = 'lib/ads/booking-attribution.ts', BS = 'lib/bookings/sync.ts'
+const AT_F = 'lib/bookings/attendance.ts', CA_F = 'lib/ads/call-attendance.ts'
 // the staff note's route, component and host card are read as text (tampers apply to them too)
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
 const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
-  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts']
+  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts']
 // text files read (not compiled), from the repo root; tampers name them the same way
 const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
 const EV_ROUTE = 'src/app/api/intake/events/route.ts', AD_CARD = 'src/components/crm/ad-source.tsx', BOARD = 'src/app/(dashboard)/crm/pipelines/page.tsx'
@@ -454,6 +488,18 @@ const TAMPERS = {
   'undo-removes-other-sales-card': [[ZMF, '  const salesRemove = entry.sales === true && now.salesCard === SALES_NEW_LEAD', '  const salesRemove = now.salesCard === SALES_NEW_LEAD']],
   'route-guard-bypassed-for-sales': [[ZI, '  return listeningRoutes(routeKeys, [QUALIFIED_MARKER_TAG], [newLeadStageId])', '  return []']],
   'notetaker-counted-as-person': [[ZMF, '  return NOTETAKER.test(normText(display))', '  return false']],
+  'manual-status-overwritten': [[AT_F, "  if (status === 'arrived' || status === 'no_show') return status\n", "  if ((status === 'arrived' || status === 'no_show') && !outcome) return status\n"]],
+  'held-without-client': [[AT_F, '.filter((p) => !(p.email && staffEmails.has(p.email)))', '.filter(() => true)']],
+  'missed-before-buffer': [[AT_F, '  return now >= endOf(b) + ATTENDANCE_BUFFER_MINUTES * MIN\n}', '  return now >= endOf(b)\n}']],
+  'zoom-error-marks-missed': [[AT_F, "  if ('error' in report) return verdict('exception', 'zoom_error', { errorCode: report.error || 'ZOOM_ERROR' })", "  if ('error' in report) return verdict('missed', 'no_instance')"]],
+  'rerun-writes-twice': [[AT_F, "  if (existing && existing.outcome !== 'exception') return { kind: 'none' }\n", '']],
+  'staff-booking-counted': [[CA_F, '    if (client && staff.has(client)) { counts.skipped_staff++; continue }\n', '']],
+  'email-only-match': [[AT_F, 'const present = nonStaff.filter((p) => p.minutes >= PRESENT_MINUTES)', 'const present = nonStaff.filter((p) => !!p.email && p.minutes >= PRESENT_MINUTES)']],
+  'completed-before-verdict': [['lib/bookings/placement.ts', "  if (gate === 'waiting' || gate === 'missed') return false\n", '']],
+  'missed-not-no-show': [[AT_F, "  if (b.status === 'no_show' || gate === 'missed') return 'no_show'", "  if (b.status === 'no_show') return 'no_show'"]],
+  'cyy-held-before-verdict': [[BE, "else if (confirmed && gate !== 'waiting' && st.now >= heldAfter(b)) held = 'inferred'", "else if (confirmed && st.now >= heldAfter(b)) held = 'inferred'"]],
+  'show-rate-ignores-zoom': [[AT_F, "  if (status === 'confirmed' && outcome === 'held') return 'arrived'\n", '']],
+  'no-meeting-id-marked': [[AT_F, "  if (!lower(meetingId)) return verdict('exception', 'no_meeting_id', { errorCode: 'NO_MEETING_ID' })", "  if (!lower(meetingId)) return verdict('missed', 'no_instance')"]],
   'webhook-staff-imported': [[KW, "  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null", '  return null']],
   'profile-id-none-collides': [[KW, "    if (f === 'profile_id' && notAProfileId(asText(v))) continue\n", '']],
   'suggestion-auto-matched': [[ZI, "  if (confirmed) return { contactId: confirmed, by: 'confirmed' }\n",
@@ -497,6 +543,10 @@ const RED_OF = {
   'qualified-not-in-sales': ['S_QUALIFIED'], 'unqualified-in-sales': ['S_UNQUAL'], 'sales-moved-back': ['S_FORWARD'], 'rerun-places-twice': ['S_RERUN'],
   'call-task-created': ['S_NO_CALL_TASK'], 'staff-in-sales': ['S_STAFF'], 'confirm-skips-sales': ['S_CONFIRM'],
   'undo-removes-other-sales-card': ['S_UNDO'], 'route-guard-bypassed-for-sales': ['S_GUARD'], 'notetaker-counted-as-person': ['S_NOTETAKER'],
+  'manual-status-overwritten': ['A_MANUAL'], 'held-without-client': ['A_STAFF_ONLY'], 'missed-before-buffer': ['A_BUFFER'],
+  'zoom-error-marks-missed': ['A_ZOOM_ERROR'], 'rerun-writes-twice': ['A_RERUN'], 'staff-booking-counted': ['A_STAFF_BOOKING'],
+  'email-only-match': ['A_NO_EMAIL'], 'completed-before-verdict': ['A_SYNC_WAIT'], 'missed-not-no-show': ['A_LIFECYCLE'],
+  'cyy-held-before-verdict': ['A_CYY'], 'show-rate-ignores-zoom': ['A_KPI'], 'no-meeting-id-marked': ['A_NO_MEETING'],
   'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
   'suggestion-auto-matched': ['M_NO_AUTO'], 'confirm-writes-other-rows': ['M_CONFIRM_SAME'], 'confirm-twice-writes-twice': ['M_CONFIRM_ONCE'],
   'ambiguous-name-preselected': ['M_AMBIGUOUS'], 'pronoun-or-device-not-stripped': ['M_NORMALISE'],
@@ -2533,6 +2583,124 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     check('S_NOTETAKER', bots.every((n) => ZMm.isNotetaker(n)) && people.every((n) => !ZMm.isNotetaker(n)) && eq(split.notetakers, ['read.ai meeting notes'])
       && g.unmatched.length === 1 && g.unmatched[0].name === 'Cameron Allen' && wired,
     { bots: bots.filter((n) => !ZMm.isNotetaker(n)), people: people.filter((n) => ZMm.isNotetaker(n)), notetakers: split.notetakers, unmatched: g.unmatched.map((u) => u.name) })
+  }
+
+  // ═══ discovery calls held or missed from Zoom (inbox 021; Shane's rulings Dec 11 2026) ═══
+  {
+    const AT = load(AT_F), CA = load(CA_F), PLm = load('lib/bookings/placement.ts')
+    const raw = (rel) => fs.readFileSync(path.join(H.ROOT, rel), 'utf8').replace(/\r\n/g, '\n')
+    const MINU = 60_000
+    const END = Date.parse('2026-12-01T15:30:00Z')
+    const bk = { status: 'confirmed', starts_at: '2026-12-01T15:00:00Z', ends_at: '2026-12-01T15:30:00Z' }
+    const at = (min) => new Date(END + min * MINU).toISOString()
+    const seg = (email, name, from, to) => ({ name, user_email: email, join_time: at(from), leave_time: at(to) })
+    const STAFF = new Set(['host@np.test', 'team@np.test'])
+    const zoomF = (o) => ({ zoomCall: true, outcome: o })
+
+    // ── A_MANUAL ──
+    {
+      const marks = [AT.countedStatus('no_show', 'held'), AT.countedStatus('arrived', 'missed'), AT.countedStatus('arrived', null), AT.countedStatus('no_show', null)]
+      const gates = [AT.attendanceGate({ ...bk, status: 'no_show' }, zoomF('held'), END + 200 * MINU), AT.attendanceGate({ ...bk, status: 'arrived' }, zoomF('missed'), END + 200 * MINU)]
+      check('A_MANUAL', eq(marks, ['no_show', 'arrived', 'arrived', 'no_show']) && eq(gates, [null, null]), { marks, gates })
+    }
+    // ── A_STAFF_ONLY ──
+    {
+      const v = AT.decideAttendance('111', { rows: [seg('host@np.test', 'Host', 0, 40), seg('team@np.test', 'Team', 5, 30)] }, 'client@x.test', STAFF)
+      check('A_STAFF_ONLY', v.outcome === 'missed' && v.reason === 'staff_only', v)
+    }
+    // ── A_BUFFER ──
+    {
+      const early = [30, 89].map((m) => AT.verdictDue(bk, END + m * MINU)), late = [90, 600].map((m) => AT.verdictDue(bk, END + m * MINU))
+      const dueEarly = AT.dueForCheck(bk, null, END + 30 * MINU), dueLate = AT.dueForCheck(bk, null, END + 91 * MINU)
+      check('A_BUFFER', eq(early, [false, false]) && eq(late, [true, true]) && !dueEarly && dueLate && AT.ATTENDANCE_BUFFER_MINUTES === 90, { early, late, dueEarly, dueLate })
+    }
+    // ── A_ZOOM_ERROR ──
+    {
+      const v = AT.decideAttendance('111', { error: 'ZOOM_HTTP_400:300' }, 'client@x.test', STAFF)
+      const nf = AT.decideAttendance('111', { notFound: true }, 'client@x.test', STAFF)
+      check('A_ZOOM_ERROR', v.outcome === 'exception' && v.reason === 'zoom_error' && v.errorCode === 'ZOOM_HTTP_400:300' && nf.outcome === 'missed' && nf.reason === 'no_instance',
+        { error: v, notFound: nf })
+    }
+    // ── A_RERUN ──
+    {
+      const base = { booking_id: 'B1', org_id: ORG, zoom_meeting_id: '111' }
+      const v = AT.decideAttendance('111', { rows: [seg('client@x.test', 'C', 0, 20)] }, 'client@x.test', STAFF)
+      const kinds = ['held', 'missed', 'exception', null].map((o) => AT.planAttendanceWrite(o ? { outcome: o, attempts: 2, decided_at: at(0) } : null, v, base, at(100)).kind)
+      const due = ['held', 'missed'].map((o) => AT.dueForCheck(bk, { outcome: o, attempts: 1, decided_at: at(90) }, END + 300 * MINU))
+      const filtered = raw('src/lib/ads/call-attendance.ts').includes(".update(w.row).eq('booking_id', b.id).eq('outcome', 'exception')")
+      check('A_RERUN', eq(kinds, ['none', 'none', 'update', 'insert']) && eq(due, [false, false]) && filtered, { kinds, due, filtered })
+    }
+    // ── A_STAFF_BOOKING ── (the runner on a stub database and a stub Zoom; the env names get harness placeholders, no secret)
+    {
+      process.env.ZOOM_ACCOUNT_ID = process.env.ZOOM_ACCOUNT_ID || 'harness-account'
+      process.env.ZOOM_CLIENT_ID = process.env.ZOOM_CLIENT_ID || 'harness-client'
+      process.env.ZOOM_CLIENT_SECRET = process.env.ZOOM_CLIENT_SECRET || 'harness-placeholder'
+      const NOW_MS = END + 120 * MINU
+      const book = (id, lead) => ({ id, org_id: ORG, appointment_type_id: 'T1', participant_id: null, lead_id: lead, facilitator_id: 'F1', status: 'confirmed',
+        starts_at: bk.starts_at, ends_at: bk.ends_at, location_kind: 'zoom', zoom_meeting_id: '111' })
+      const db = H.stubDb({
+        nr_appointment_types: [{ id: 'T1', name: 'Discovery Call', is_public: true, requires_card: false, paywall_id: null, payment_flow: 'free' }],
+        nr_bookings: [book('B-STAFF', 'L-STAFF'), book('B-TEST', 'L-TEST'), book('B-REAL', 'L-REAL')],
+        hub_booking_attendance: [], profiles: [{ id: 'F1', email: 'host@np.test' }],
+        nr_booking_leads: [{ id: 'L-STAFF', email: 'team@np.test' }, { id: 'L-TEST', email: 'tester@x.test' }, { id: 'L-REAL', email: 'client@x.test' }],
+        team_profiles: [{ org_id: ORG, email: 'team@np.test', status: 'active' }],
+        campaign_test_contacts: [{ email: 'tester@x.test', phone: null }], hub_metric_exclusions: [], contacts: [],
+      })
+      const f = async (url) => {
+        if (String(url).startsWith('https://zoom.us/oauth/token')) return new Response(JSON.stringify({ access_token: 'harness', expires_in: 3600 }), { status: 200 })
+        return new Response(JSON.stringify({ participants: [{ name: 'Host', user_email: 'host@np.test', join_time: at(0), leave_time: at(30) },
+          { name: 'Client', user_email: 'client@x.test', join_time: at(0), leave_time: at(25) }], next_page_token: '' }), { status: 200 })
+      }
+      const c = await CA.runCallAttendance(db, Date.now() + 30_000, f, NOW_MS)
+      const writes = db.calls.filter((x) => x.ops && x.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0])))
+      const ins = writes.map((x) => ({ table: x.table, id: x.ops.find((o) => o[0] === 'insert')?.[1][0]?.booking_id, outcome: x.ops.find((o) => o[0] === 'insert')?.[1][0]?.outcome }))
+      check('A_STAFF_BOOKING', c.skipped_staff === 1 && c.skipped_test === 1 && c.held === 1 && eq(ins, [{ table: 'hub_booking_attendance', id: 'B-REAL', outcome: 'held' }])
+        && eq(Array.from(new Set(writes.map((x) => x.table))), [...CA.ATTENDANCE_WRITE_TABLES]), { counts: c, ins })
+    }
+    // ── A_NO_EMAIL ──
+    {
+      // no staff row here: the staff rule is A_STAFF_ONLY's; this is the no-email participant alone, summed over a rejoin
+      const v = AT.decideAttendance('111', { rows: [seg(null, 'iPhone', 0, 3), seg(null, 'iPhone', 10, 14)] }, 'client@x.test', STAFF)
+      check('A_NO_EMAIL', v.outcome === 'held' && v.evidence === 'non_staff_no_email' && v.nonStaffMinutes === 7, v)
+    }
+    // ── A_SYNC_WAIT ──
+    {
+      const now = new Date(END + 120 * MINU)
+      const got = ['waiting', 'missed', 'held', null].map((g) => PLm.bookingComplete(bk, now, g))
+      const wired = raw('src/lib/bookings/sync.ts').includes('bookingComplete(b, now, attendanceGate(b, attendance.get(b.id), now.getTime()))')
+      check('A_SYNC_WAIT', eq(got, [false, false, true, true]) && wired, { got, wired })
+    }
+    // ── A_LIFECYCLE ── (the held branch is THE completion rule, checked on its own by A_SYNC_WAIT)
+    {
+      const now = new Date(END + 120 * MINU)
+      const missed = AT.discoveryEvent(bk, 'missed', now)
+      const same = ['waiting', 'held', null].every((g) => AT.discoveryEvent(bk, g, now) === (PLm.bookingComplete(bk, now, g) ? 'held' : null))
+      const marks = [AT.discoveryEvent({ ...bk, status: 'no_show' }, null, now), AT.discoveryEvent({ ...bk, status: 'cancelled' }, null, now)]
+      const wired = raw('src/lib/lifecycle/scan.ts').includes('const ev = discoveryEvent(b, attendanceGate(b, attendance.get(String(b.booking_id)), ctx.now), new Date(ctx.now))')
+      check('A_LIFECYCLE', missed === 'no_show' && same && eq(marks, ['no_show', 'cancelled']) && wired, { missed, same, marks, wired })
+    }
+    // ── A_CYY ──
+    {
+      const st = B.deriveSettings(null, new Date(END + 120 * MINU))
+      const b0 = { ...bk, appointment_type: 'Discovery Call' }
+      const w = B.classifyBooking(b0, false, st, 'waiting'), m = B.classifyBooking(b0, false, st, 'missed'), h = B.classifyBooking(b0, false, st, 'held'), n = B.classifyBooking(b0, false, st)
+      const wired = raw('src/lib/ads/booking-events.ts').includes('classifyBooking(b, marks.has(b.booking_id), st, attendanceGate(b, attendance.get(b.booking_id), st.now))')
+      // a missed verdict only has to be a no-show here; that a no-show is never held is D_HELD's rule
+      check('A_CYY', w.held === null && !w.noShow && m.noShow === true && h.held === 'real' && n.held === 'inferred' && wired,
+        { waiting: w.held, missed: [m.noShow, m.held], held: h.held, none: n.held, wired })
+    }
+    // ── A_KPI ──
+    {
+      const got = [AT.countedStatus('confirmed', 'held'), AT.countedStatus('confirmed', 'missed'), AT.countedStatus('confirmed', 'exception'), AT.countedStatus('confirmed', null)]
+      const wired = raw('src/lib/metrics/collect.ts').includes('const status = countedStatus(b.status, zoomOutcome.get(b.id))')
+      check('A_KPI', eq(got, ['arrived', 'no_show', null, null]) && wired, { got, wired })
+    }
+    // ── A_NO_MEETING ──
+    {
+      const v = AT.decideAttendance(null, null, 'client@x.test', STAFF)
+      const w = AT.planAttendanceWrite(null, v, { booking_id: 'B9', org_id: ORG, zoom_meeting_id: null }, at(100))
+      check('A_NO_MEETING', v.outcome === 'exception' && v.reason === 'no_meeting_id' && w.kind === 'insert' && w.row.error_code === 'NO_MEETING_ID' && w.row.zoom_meeting_id === null, { v, row: w.row })
+    }
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
