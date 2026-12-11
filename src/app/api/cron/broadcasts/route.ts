@@ -14,6 +14,7 @@ import { createAdminSupabase } from '@/lib/supabase'
 import { cronAuthorized } from '@/lib/cron-auth'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { resendProvider } from '@/lib/marketing/providers/resend'
+import { sharedPacer } from '@/lib/campaigns/broadcasts/pacing'
 import { supabaseBroadcastStore } from '@/lib/campaigns/broadcasts/supabase-store'
 import { processAllSending } from '@/lib/campaigns/broadcasts/run'
 
@@ -29,7 +30,7 @@ export async function GET(req: NextRequest) {
   try {
     const r = await withJobRun(db, 'broadcasts', async () => {
       if (!appUrl) throw new Error('NEXT_PUBLIC_APP_URL is not set; unsubscribe links cannot be built')
-      const per = await processAllSending({ store: supabaseBroadcastStore(db), email: resendProvider, now: () => new Date(), appUrl })
+      const per = await processAllSending({ store: supabaseBroadcastStore(db), email: resendProvider, now: () => new Date(), appUrl, pacer: sharedPacer })
       const counts: Record<string, number> = {}
       let rows = 0
       for (const o of Object.values(per)) {

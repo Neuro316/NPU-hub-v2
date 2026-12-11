@@ -14,8 +14,10 @@ import { mintUnsubscribeToken } from '@/lib/marketing/tokens'
 import { PLACEHOLDER, emailIdempotencyKey } from '@/lib/marketing/engine'
 import { BOOKING_TOKEN, applyLinks } from '@/lib/marketing/links'
 import {
-  BOOKING_TAG_ANY, audienceFor, broadcastDedupeKey, complaintPause, countersFrom, dryRunCounts, phaseOf, releaseProblem, releaseSize, summarize,
+  BOOKING_TAG_ANY, PROVIDER_RETRY_SECONDS, audienceFor, broadcastDedupeKey, complaintPause, countersFrom, dryRunCounts, phaseOf, providerRetryAt,
+  releaseProblem, releaseSize, summarize,
 } from './rules'
+import type { Pacer } from './pacing'
 import { CHUNK_SIZE, TIME_BUDGET_MS, type Broadcast, type BroadcastStore, type Gate, type Phase, type SendRow, type StepCopy } from './types'
 
 export interface RunDeps {
@@ -23,6 +25,8 @@ export interface RunDeps {
   email: EmailProvider
   now: () => Date
   appUrl: string
+  /** Spaces provider calls (pacing.ts). The routes pass sharedPacer; with none, calls are not spaced. */
+  pacer?: Pacer
 }
 
 export type Outcome = { ok: true; [k: string]: unknown } | { ok: false; problem: string; [k: string]: unknown }
@@ -90,6 +94,8 @@ interface SendOneResult {
 /**
  * Gate, claim, render, provider: the order engine.ts runOne uses. `forceDry` records an allowed message as a dry
  * run whatever mode the gate chose. `onClaimed` stamps the caller's row before anything else happens.
+ * A provider failure that sent nothing and may be retried (rules.ts providerRetryAt) comes back as status deferred
+ * with the failed message's id and retryAt; processChunk then lets the row go (store.deferRow).
  */
 async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, links: LinkSet, contactId: string, dedupeKey: string, forceDry: boolean,
   onClaimed: (sendId: string, status: SendRow['status']) => Promise<boolean>): Promise<SendOneResult> {
@@ -153,6 +159,7 @@ async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, links: LinkS
       await store.markSend(sid, { status: 'skipped', skip_reason: problem }, 'sending')
       return { outcome: `skipped_${problem}`, status: 'skipped', sendId: sid, ours: true, gate: g }
     }
+    await deps.pacer?.wait()
     providerCalled = true
     const res = await deps.email.send({ orgId: b.org_id, sendId: sid, idempotencyKey: emailIdempotencyKey(who, dedupeKey), from: policy!.from_address,
       replyTo: policy!.reply_to, to: g.to_address!, subject: r.subject, html: r.html, text: r.text, unsubscribeUrl: unsubscribeUrl ?? undefined, kind: 'marketing' })
@@ -161,6 +168,12 @@ async function sendOne(deps: RunDeps, b: Broadcast, step: StepCopy, links: LinkS
       return { outcome: 'sent', status: 'sent', sendId: sid, ours: true, gate: g }
     }
     await store.markSend(sid, { status: 'failed', provider: res.provider, error_code: res.code, attempts: 1 }, 'sending')
+    if (res.code === 'resend_429') deps.pacer?.rateLimited()
+    // Nothing was accepted, so the claim is freed (message_sends_once covers only sending and sent) and the row waits
+    // for retry_at with no message. The next attempt passes the gate again and claims a new message_sends row.
+    const deferrable = prior.filter((p) => p.status === 'failed' && !!p.error_code && Object.prototype.hasOwnProperty.call(PROVIDER_RETRY_SECONDS, p.error_code)).length
+    const retryAt = providerRetryAt(res.code, null, deferrable, deps.now())
+    if (retryAt) return { outcome: `deferred_${res.code}`, status: 'deferred', sendId: sid, ours: true, retryAt, gate: g }
     return { outcome: `failed_${res.code}`, status: 'failed', sendId: sid, ours: true, gate: g }
   } catch (e) {
     // before the provider call nothing went out: the message is recorded failed and the row keeps its id, so it is
@@ -212,7 +225,10 @@ export async function processChunk(deps: RunDeps, broadcastId: string, opts: Chu
     try {
       const r = await sendOne(deps, b, step, links, row.contact_id, key, phase === 'dry',
         (sendId, status) => store.updateRow(row.id, { message_send_id: sendId, status, retry_at: null }, true))
-      if (r.status === 'denied' || r.status === 'deferred') {
+      if (r.status === 'deferred' && r.sendId && r.ours && r.retryAt) {
+        // a provider deferral: the row lets go of its failed message and waits for retry_at
+        await store.deferRow(row.id, r.sendId, r.retryAt)
+      } else if (r.status === 'denied' || r.status === 'deferred') {
         await store.updateRow(row.id, { status: r.status, retry_at: r.status === 'deferred' ? r.retryAt ?? null : null }, true)
       } else if (r.sendId && r.ours) {
         // only the caller that claimed the message records its outcome; a concurrent caller leaves the row alone

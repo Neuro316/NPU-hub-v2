@@ -13,12 +13,24 @@
 //
 // PURE. No database, no network, no logging.
 import { HEADER_ALIASES, parseCsv, normHeader, type Field } from '@/lib/ads/klaviyo-import'
+import { isStaffTest } from '@/lib/ads/registrations'
 
 /** Fields of the body that are never read: consent text posted by the browser, and the subscription state. */
 export const WEBHOOK_DROPPED_FIELDS: readonly Field[] = ['cyy_email_notice', 'cyy_sms_text', 'email_state']
 
 /** The consent-text fields the browser wrote onto the profile; the backfill's CSV loses these columns too. */
 export const BROWSER_TEXT_FIELDS: readonly Field[] = ['cyy_email_notice', 'cyy_sms_text']
+
+/**
+ * profile_id values that are not a Klaviyo id. The flow's template once rendered "{{ person.id }}" (Klaviyo's external
+ * Unique ID, which these profiles lack) as "None"; the live template is "{{ person.KlaviyoID|default:'' }}". Such a value
+ * is dropped, so the record falls back to klaviyo:<lowercased email> (klaviyoExternalId, as the CSV import does with no
+ * id), never klaviyo:None, which would make every later sign-up look already recorded.
+ */
+export const NOT_A_PROFILE_ID: readonly string[] = ['', 'none', 'null']
+
+/** Pure: a profile_id value that names no profile (case and spaces ignored). */
+export const notAProfileId = (v: string) => NOT_A_PROFILE_ID.includes(v.trim().toLowerCase())
 
 /** The largest body accepted, in characters. */
 export const WEBHOOK_MAX_CHARS = 20_000
@@ -38,7 +50,7 @@ function asText(v: unknown): string {
  * ignored, the same aliases). Unknown keys and the dropped fields are left out. A body that is not an object, or has no
  * email key, is refused with the reason (never a value).
  */
-export function webhookCsv(body: unknown): { ok: true; csv: string } | { ok: false; reason: 'not_an_object' | 'no_email' } {
+export function webhookCsv(body: unknown): { ok: true; csv: string; email: string; utmSource: string } | { ok: false; reason: 'not_an_object' | 'no_email' } {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, reason: 'not_an_object' }
   const norm = (h: string) => String(h ?? '').toLowerCase().replace(/[\s_]+/g, '')
   const lookup = new Map<string, Field>()
@@ -47,11 +59,23 @@ export function webhookCsv(body: unknown): { ok: true; csv: string } | { ok: fal
   for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
     const f = lookup.get(norm(k))
     if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue
+    if (f === 'profile_id' && notAProfileId(asText(v))) continue
     got.set(f, asText(v))
   }
-  if (!String(got.get('email') ?? '').trim()) return { ok: false, reason: 'no_email' }
+  const email = String(got.get('email') ?? '').trim()
+  if (!email) return { ok: false, reason: 'no_email' }
   const fields = Array.from(got.keys())
-  return { ok: true, csv: `${fields.join(',')}\n${fields.map((f) => csvCell(got.get(f)!)).join(',')}\n` }
+  return { ok: true, csv: `${fields.join(',')}\n${fields.map((f) => csvCell(got.get(f)!)).join(',')}\n`,
+    email, utmSource: String(got.get('cyy_utm_source') ?? '').trim() }
+}
+
+/**
+ * Pure: whether the webhook skips this sign-up as a staff test, by THE staff-test rule the backfill uses (isStaffTest in
+ * registrations.ts, with hub_cyy.test_emails and the sign-up's utm_source). Shane's Dec 8 ruling: addresses at
+ * neuroprogeny.com and sensoriumneuro.com stay out of the counts. A skipped sign-up writes nothing.
+ */
+export function webhookStaffSkip(m: { email: string; utmSource: string }, testEmails: readonly string[]): 'staff_test' | null {
+  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null
 }
 
 /**

@@ -108,7 +108,7 @@ export interface ClaimArgs {
   snapshot: Record<string, unknown>
 }
 
-export interface PriorSend { id: string; status: string; skip_reason: string | null }
+export interface PriorSend { id: string; status: string; skip_reason: string | null; error_code?: string | null }
 
 /** A message_sends row linked to the broadcast through hub_broadcast_sends.message_send_id. */
 export interface LinkedSend {
@@ -161,6 +161,11 @@ export interface BroadcastStore {
   dueRows(broadcastId: string, phase: Phase, now: Date, limit: number): Promise<SendRow[]>
   /** Updates one row. With onlyIfUnsent the update applies only while message_send_id is null. */
   updateRow(rowId: string, patch: Partial<SendRow>, onlyIfUnsent: boolean): Promise<boolean>
+  /**
+   * A provider deferral: the row lets go of its failed message and waits for retryAt, as status deferred with no
+   * message_send_id. Applies only while the row still holds that message. True when the row changed.
+   */
+  deferRow(rowId: string, sendId: string, retryAt: string): Promise<boolean>
   /** Every row back to pending, unreleased, no message (start of a dry run, and start of sending). */
   resetRows(broadcastId: string): Promise<void>
   /** Brings rows still 'sending' in line with their message_sends row (a crash or the engine's reaper). */

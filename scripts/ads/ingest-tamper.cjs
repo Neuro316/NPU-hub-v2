@@ -181,6 +181,13 @@
 //                 card; no participant-facing path (login, signup, pending, policies, /a/, /r/, the public API routes,
 //                 webhooks, the lead capture, the SMS and email senders) names the route, the component or signupsOf;
 //                 the middleware does not make /api/ads public
+//   K_WEBHOOK_STAFF (inbox 022, Shane's Dec 8 ruling) the Klaviyo webhook skips a staff test before planning: a staff
+//                 domain (a subdomain too), a +test tag, hub_cyy.test_emails and cyy_utm_source test are skipped as
+//                 staff_test and an ordinary sign-up is not, by THE rule (isStaffTest, no copy of the domains); the route
+//                 reads hub_cyy.test_emails, answers {"skipped":"staff_test"} and returns before planImport and writeImport
+//   K_PROFILE_NONE (inbox 022) a profile_id of "None", "null" or empty is not an id: two different people sent with
+//                 profile_id "None" get two records, klaviyo:<their email> each (the CSV import's fallback), never
+//                 klaviyo:None; the second is planned with its own record while the first's is in the org; a real id is kept
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
@@ -240,7 +247,9 @@
 //   other-signups-shown-to-participant  the note's route answers anyone signed in (no withStaff) {O_STAFF_ONLY}
 //   lookback-ignored           with booking_lookback_days 0, a booking before the sign-up still counts  {D_LOOKBACK}
 //   fill-in-overwrites         a fill-in replaces a metadata key the old record already had  {O_FILL}
-// TAMPER=1 reddens the sum (55).
+//   webhook-staff-imported     the webhook writes a staff test (no staff skip)                {K_WEBHOOK_STAFF}
+//   profile-id-none-collides   profile_id "None" is kept, so two people share klaviyo:None    {K_PROFILE_NONE}
+// TAMPER=1 reddens the sum (57).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -316,6 +325,8 @@ const TAMPERS = {
   'second-registration-changes-credit': [[RG, '    if (!had || before(r, had)) out.set(r.contact_id, r)', '    if (!had || !before(r, had)) out.set(r.contact_id, r)']],
   'other-signups-shown-to-participant': [[OS_ROUTE, 'export const GET = withStaff(async (req: NextRequest, ctx) => {', 'export const GET = (async (req: NextRequest, ctx: any) => {']],
   'consent-from-browser': [[KW, '    if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue', '    if (!f || got.has(f)) continue']],
+  'webhook-staff-imported': [[KW, "  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null", '  return null']],
+  'profile-id-none-collides': [[KW, "    if (f === 'profile_id' && notAProfileId(asText(v))) continue\n", '']],
 }
 const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
@@ -337,6 +348,7 @@ const RED_OF = {
   'staff-test-counted': ['R_STAFF'], 'consent-from-browser': ['K_BROWSER_TEXT'],
   'second-registration-changes-credit': ['O_CREDIT'], 'other-signups-shown-to-participant': ['O_STAFF_ONLY'],
   'lookback-ignored': ['D_LOOKBACK'], 'fill-in-overwrites': ['O_FILL'],
+  'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -1719,6 +1731,39 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const routeOk = rcode.indexOf('intakeAuthorized(') > 0 && rcode.indexOf('intakeAuthorized(') < rcode.indexOf('req.text()') && !/cyy_email_notice|cyy_sms_text|text_shown/.test(rcode)
       && /webhookCsv\(body\)/.test(rcode)
     check('K_BROWSER_TEXT', w.ok && grantsOk && csvOk && refuseOk && routeOk, { grants: p && p.consent.map((g) => [g.channel, g.text_from]), csvOk, refuseOk, routeOk })
+  }
+
+  // ── K_WEBHOOK_STAFF ── (the webhook skips staff tests before planning, by THE rule)
+  {
+    const skip = (email, extra = {}) => { const w = KWm.webhookCsv({ email, profile_id: '01S', ...extra }); return w.ok ? KWm.webhookStaffSkip(w, [' Pat@Partner.io ']) : 'refused' }
+    const got = [skip('ana@neuroprogeny.com'), skip('cy@mail.sensoriumneuro.com'), skip('bo+test@gmail.com'), skip('pat@partner.io'),
+      skip('dee@x.com', { cyy_utm_source: ' Test ' }), skip('dee@x.com', { cyy_utm_source: 'facebook' }), skip('a@neuroprogeny.com.evil.io')]
+    const ruleOk = eq(got, ['staff_test', 'staff_test', 'staff_test', 'staff_test', 'staff_test', null, null])
+    const strip = (t) => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+    const kw = strip(fs.readFileSync(path.join(H.SRC, KW), 'utf8'))
+    const oneRule = /isStaffTest\(/.test(kw) && !/neuroprogeny\.com|sensoriumneuro\.com/.test(kw)
+    const rcode = strip(fs.readFileSync(path.join(H.ROOT, 'src/app/api/webhooks/klaviyo-cyy/route.ts'), 'utf8'))
+    const at = (x) => rcode.indexOf(x)
+    const routeOk = at('webhookCsv(body)') > 0 && at('webhookStaffSkip(mapped, readTestEmails(') > at('webhookCsv(body)')
+      && at("NextResponse.json({ skipped: 'staff_test' })") > at('webhookStaffSkip(') && at('planImport(db') > at("NextResponse.json({ skipped: 'staff_test' })")
+      && at('writeImport(') > at('planImport(db')
+    check('K_WEBHOOK_STAFF', ruleOk && oneRule && routeOk, { got, oneRule, routeOk })
+  }
+
+  // ── K_PROFILE_NONE ── (profile_id "None" never collides two people)
+  {
+    const extOf = (body) => { const w = KWm.webhookCsv(body); const r = w.ok ? K.readRows(w.csv) : null; return r && r.rows[0] ? C.klaviyoExternalId(r.rows[0].row) : null }
+    const ids = [extOf({ email: 'Amy@X.com', profile_id: 'None' }), extOf({ email: 'ben@x.com', profile_id: 'None' }), extOf({ email: 'cal@x.com', profile_id: ' null ' }),
+      extOf({ email: 'dot@x.com', profile_id: '' }), extOf({ email: 'eli@x.com', profile_id: 'NONE' }), extOf({ email: 'fin@x.com', profile_id: '01KXFIN' })]
+    const idsOk = eq(ids, ['klaviyo:amy@x.com', 'klaviyo:ben@x.com', 'klaviyo:cal@x.com', 'klaviyo:dot@x.com', 'klaviyo:eli@x.com', 'klaviyo:01KXFIN'])
+    const w = KWm.webhookCsv({ email: 'ben@x.com', profile_id: 'None', cyy_utm_content: 'NP_Live_H5_x', cyy_registered_at: '2026-12-10T15:00:00Z' })
+    const pdb = H.stubDb({ ...CYY_DB, org_settings: [{ org_id: ORG, setting_key: 'hub_cyy', setting_value: { meeting_id: MEET } }], contacts: [],
+      ad_events: [{ org_id: ORG, contact_id: 'AMY', event: 'lead', external_id: 'klaviyo:amy@x.com' }] },
+      { rpc: (name) => (name === 'consent_state' ? { data: { reason: 'marketing_granted' }, error: null } : undefined) })
+    const plan = w.ok ? await K.planImport(pdb, ORG, w.csv, new Date(NOW)) : null
+    const b0 = plan && plan.plans[0]
+    const planOk = !!b0 && !!b0.leadEvent && b0.leadEvent.external_id === 'klaviyo:ben@x.com'
+    check('K_PROFILE_NONE', idsOk && planOk, { ids, lead: b0 && b0.leadEvent && b0.leadEvent.external_id, problem: plan && plan.problem })
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

@@ -132,6 +132,13 @@ export function supabaseBroadcastStore(db: SupabaseClient): BroadcastStore {
       if (error) throw fail('row update', error)
       return (data?.length ?? 0) === 1
     },
+    async deferRow(rowId, sendId, retryAt) {
+      const { data, error } = await db.from('hub_broadcast_sends')
+        .update({ message_send_id: null, status: 'deferred', retry_at: retryAt, updated_at: new Date().toISOString() })
+        .eq('id', rowId).eq('message_send_id', sendId).select('id')
+      if (error) throw fail('row defer', error)
+      return (data?.length ?? 0) === 1
+    },
     async resetRows(broadcastId) {
       const { error } = await db.from('hub_broadcast_sends')
         .update({ status: 'pending', batch_number: null, message_send_id: null, retry_at: null, updated_at: new Date().toISOString() })
@@ -160,7 +167,7 @@ export function supabaseBroadcastStore(db: SupabaseClient): BroadcastStore {
       return data as Gate
     },
     async priorSends(contactId, dedupeKey) {
-      const { data, error } = await db.from('message_sends').select('id, status, skip_reason').eq('contact_id', contactId).eq('dedupe_key', dedupeKey).in('status', ['failed', 'skipped'])
+      const { data, error } = await db.from('message_sends').select('id, status, skip_reason, error_code').eq('contact_id', contactId).eq('dedupe_key', dedupeKey).in('status', ['failed', 'skipped'])
       if (error) throw fail('prior sends read', error)
       return (data ?? []) as any
     },
