@@ -37,7 +37,9 @@
 //                 (whole value, trimmed, any case) is a hook, hook:sensorium_dec9, not organic and not warm; a code from
 //                 hub_cyy.extra_hook_codes is accepted, an unknown code is organic and listed with its count; a
 //                 malformed extra_hook_codes is a problem
-//   K_NO_ENROLL   no import (Klaviyo, Zoom registrants, Zoom attendance) calls enroll, send or entry-event code (source
+//   K_NO_ENROLL   (one exception, hub-campaigns inbox 023: an SMS marketing grant enrolls through src/lib/ads/cyy-sms-enroll.ts
+//                 only, guarded by scripts/marketing/cyy-throughput-tamper.cjs; these recorded runs have no hub_cyy.sms_campaign_id)
+//                 no import (Klaviyo, Zoom registrants, Zoom attendance) calls enroll, send or entry-event code (source
 //                 scan and recorded writes); each writes only its tables and RPCs; the Zoom imports never record consent;
 //                 a route listening on a tag or a stage it writes blocks the write; the workbook source (inbox 012) calls
 //                 no enroll, send, entry-event or placement code, writes only its tables and record_consent, and holds
@@ -397,7 +399,7 @@ const AT_F = 'lib/bookings/attendance.ts', CA_F = 'lib/ads/call-attendance.ts'
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
 const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
-  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts']
+  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts']
 // text files read (not compiled), from the repo root; tampers name them the same way
 const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
 const EV_ROUTE = 'src/app/api/intake/events/route.ts', AD_CARD = 'src/components/crm/ad-source.tsx', BOARD = 'src/app/(dashboard)/crm/pipelines/page.tsx'

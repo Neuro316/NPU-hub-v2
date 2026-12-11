@@ -7,7 +7,7 @@
 import type { Flags } from '@/lib/marketing/flags'
 import type { SendPolicy } from '@/lib/marketing/policy'
 
-/** One invocation processes at most this many rows: the engine's own per-run limit (processCampaignSteps limit 25). */
+/** One invocation processes at most this many rows: the engine batch size (engine.ts RUN_BATCH, 25). */
 export const CHUNK_SIZE = 25
 
 /**

@@ -82,6 +82,7 @@ const HARNESSES = [
   { file: 'scripts/mail/email-render-tamper.cjs', selectors: ['letscript', 'letremote', 'framescripts', 'keepquotes', 'sametab', 'plainsplit', 'unfolded', 'rawhtml', '1'] },
   { file: 'scripts/campaigns/broadcast-429-tamper.cjs', selectors: ['h_final', 'h_anyfail', 'h_extid', 'h_nocap', 'h_nopace', 'h_requeue', 'h_tagmatch', 'h_holdrow', 'h_holdscope', '1'] },
   { file: 'scripts/marketing/sms-guard-tamper.cjs', selectors: ['keepinactive', 'nowait', 'sendlate', 'anyrule', 'blankjoin', 'anyhost', 'sendheldoff', 'drivewaits', '1'] },
+  { file: 'scripts/marketing/cyy-throughput-tamper.cjs', selectors: ['onebatch', 'onestep', 'capless', 'retake', 'ignoredelay', 'drivechains', 'nobudget', 'samewave', 'noenroll', 'enrolloff', 'enrolltests', 'enrollthrows', '1'] },
 ]
 let fail = 0
 const report = (ok, label) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`); if (!ok) fail++ }
