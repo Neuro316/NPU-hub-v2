@@ -1,7 +1,8 @@
 -- hub_260_campaign_cap_exempt.sql
 --
--- STATUS: PROPOSED 2026-12-04, NOT APPLIED. Needs a go. Applied by the Hub chat: nonprod (cpasntagxhxitavivwlb)
--- first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back below.
+-- STATUS: APPLIED 2026-12-04 by the Hub chat: nonprod (cpasntagxhxitavivwlb) ledger version 20261204150533, then
+-- production (htfrfaxlcuyawtlztxxm) ledger version 20261204150710, each followed by NOTIFY pgrst and a read-back
+-- (gate_check md5 61b62a597c8b8526a4a155b29c11eb47 on both, cap_exempt 0 campaigns).
 -- Hub band. hub_259 (broadcast preview text) is proposed alongside; no file or branch uses 260. The two are
 -- independent and may be applied in either order.
 --

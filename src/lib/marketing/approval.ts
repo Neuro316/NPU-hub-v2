@@ -49,6 +49,15 @@ export async function sendHeld(deps: EngineDeps, draftId: string, actor: Actor):
   const { live, se, ce } = await heldIsLive(db, d.draft_shape)
   if (!live) { await reject(db, d.id, at); return no(409, 'They are no longer on this step of the campaign. Nothing was sent.') }
   const testDrive = isTestDrive(ce.source_key)
+  // a step switched off since it was held is never sent (live-show.ts): the draft closes and the person moves on
+  const { data: step, error: stErr } = await db.from('sequence_steps').select('is_active').eq('id', d.draft_shape?.step_id).maybeSingle()
+  if (stErr) return no(503, 'The campaign step could not be read. Nothing was sent; try again.')
+  if ((step as any)?.is_active === false) {
+    await reject(db, d.id, at)
+    await db.from('message_sends').update({ skip_reason: 'step_inactive' }).eq('id', d.source_id).eq('status', 'skipped').eq('skip_reason', HELD)
+    await advance(db, se, now, testDrive)
+    return no(409, 'This step is switched off, so nothing was sent.')
+  }
 
   const { data: camp, error: cErr } = await db.from('funnel_campaigns').select('id, status, goal, entry_pipeline_id, entry_stage_id').eq('id', ce.campaign_id).maybeSingle()
   if (cErr || !camp) return no(503, 'The campaign could not be read. Nothing was sent; try again.')

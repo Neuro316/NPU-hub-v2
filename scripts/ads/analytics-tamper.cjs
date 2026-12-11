@@ -127,6 +127,8 @@
 //                adwords scope (a fake fetch records both)
 //   G_BRANDUTM   a Google visitor's brand from their utm_campaign: "wnw-search-local" is WNW (in the left-out count, in
 //                no NP row); an NP campaign id is NP and joins NP spend; an unrecognised campaign is NP and counted
+//   O_LEADSREG   Hub leads are registrants (registrantsOf): a workbook-only person and a hub_cyy.test_emails person are
+//                not Hub leads; a person with two registrations is one Hub lead on the earlier one's hook (W1)
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -203,6 +205,7 @@
 //   goidc       with no OIDC token the import goes on                                               {G_OIDC}
 //   gsts        the STS audience is built from the project id                                       {G_STS}
 //   gbrandutm   utm_campaign "wnw-search-local" is counted as NP                                    {G_BRANDUTM}
+//   hleadsreg   Hub leads count every registration source and ignore hub_cyy.test_emails           {O_LEADSREG}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -216,7 +219,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const OUT = 'lib/ads/outcomes.ts', GSP = 'lib/ads/google-spend.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
+const OUT = 'lib/ads/outcomes.ts', REG = 'lib/ads/registrations.ts', GSP = 'lib/ads/google-spend.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -304,6 +307,8 @@ const TAMPERS = {
   goidc: [[GSP, '  if (!oidc && !opts.tokenImpl) return { rows: 0, detail: { skipped: NO_OIDC } }\n', '']],
   gsts: [[GSP, '`//iam.googleapis.com/projects/${String(env.GCP_PROJECT_NUMBER', '`//iam.googleapis.com/projects/${String(env.GCP_PROJECT_ID']],
   gbrandutm: [[OUT, "  if (v.toLowerCase() === WNW_UTM_CAMPAIGN) return 'wnw'\n", '']],
+  hleadsreg: [[OUT, 'registrantsOf(regRows, g, { testEmails: reg.testEmails })',
+    "registrantsOf(regRows, g, { sources: ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'website_workbook'], testEmails: [] })"]],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -325,7 +330,7 @@ const RED_OF = {
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
   h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'],
-  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'],
+  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'], hleadsreg: ['O_LEADSREG'],
   gguard: ['G_GUARD'], gmicros: ['G_MICROS'], gtotal: ['G_TOTAL'], gbrand: ['G_BRAND'], gjoin: ['G_JOIN'], gsecret: ['G_SECRET'], goidc: ['G_OIDC'], gsts: ['G_STS'], gbrandutm: ['G_BRANDUTM'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
@@ -333,7 +338,7 @@ const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, OUT, SP, GSP, CAPI, CONTRACT, BC]) {
+for (const rel of [ROI, OUT, REG, SP, GSP, CAPI, CONTRACT, BC]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -1202,7 +1207,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
 
     // Google: utm_source "Google " with utm_content W1 and keyword neurofeedback
     const tg = outcomeTables([C('g1', 'g1@example.com')], [A('g1', { utm_source: 'Google ', utm_content: 'W1', utm_term: 'neurofeedback' })],
-      [E('g1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(), NOLISTS, R)
+      [E('g1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page' })], new Set(), NOLISTS, R)
     run('O_GOOGLE', [
       ['keyword row', tg.google.map((g) => `${g.keyword}:${g.leads}`).join(','), 'neurofeedback:1'],
       ['not in W1', tg.byHook.W1.leads, 0],
@@ -1213,7 +1218,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
       A('u1', { utm_source: 'google', utm_term: 'neurofeedback', utm_campaign: ' WNW-Search-Local ' }),
       A('u2', { utm_source: 'google', utm_term: 'neurofeedback', utm_campaign: '24598383741' }),
       A('u3', { utm_source: 'google', utm_term: 'brain training', utm_campaign: 'spring-promo' }),
-    ], [E('u1', 'lead', '2026-11-03T12:00:00.000Z'), E('u2', 'lead', '2026-11-03T12:00:00.000Z'), E('u3', 'lead', '2026-11-03T12:00:00.000Z')], new Set(), NOLISTS, R)
+    ], [E('u1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page' }), E('u2', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page' }), E('u3', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page' })], new Set(), NOLISTS, R)
     const leadsAll = Object.values(tb.byHook).reduce((n, c) => n + c.leads, 0) + tb.google.reduce((n, g) => n + g.leads, 0)
     const npOnly = outc.joinGoogle([{ ad_id: '9364199090:7:11', ad_name: 'neurofeedback', spend: 12, impressions: 50, clicks: 4 }], { '9364199090': 'np' }, tb.google)
     const nfRow = npOnly.rows.find((r) => r.keyword === 'neurofeedback')
@@ -1233,8 +1238,22 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     // WNW: two cards of one WNW person (one in the WNW pipeline) and one Neuro Progeny person, all W1 leads
     const tw = outcomeTables([C('w1', 'wnw@example.com'), C('w2', 'wnw@example.com'), C('n1', 'np@example.com')],
       [A('w1', { utm_content: 'W1' }), A('w2', { utm_content: 'W1' }), A('n1', { utm_content: 'W1' })],
-      [E('w2', 'lead', '2026-11-03T12:00:00.000Z'), E('n1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(['w1']), NOLISTS, R)
+      [E('w2', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page', metadata: { hook: 'W1' } }), E('n1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page', metadata: { hook: 'W1' } })], new Set(['w1']), NOLISTS, R)
     run('O_WNW', [['W1 leads', tw.byHook.W1.leads, 1], ['left out as WNW', tw.wnw_left_out, 1]])
+
+    // Hub leads from the registration record: a workbook-only person, a staff test (hub_cyy.test_emails) and a person
+    // with two registrations (W1 earlier, H5 later) give one Hub lead, on the earlier registration's row
+    const tr = outcomeTables([C('r1', 'wb@example.com'), C('r2', 'qa@example.com'), C('r3', 'two@example.com')],
+      [A('r1'), A('r2'), A('r3')], [
+        E('r1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'website_workbook', external_id: 'workbook:wb@example.com', metadata: { hook: 'W1' } }),
+        E('r2', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page', external_id: 'live:2', metadata: { hook: 'W1' } }),
+        E('r3', 'lead', '2026-11-05T12:00:00.000Z', { source: 'zoom_direct', external_id: 'zoom:3', metadata: { hook: 'H5' } }),
+        E('r3', 'lead', '2026-11-04T12:00:00.000Z', { source: 'klaviyo_cyy', external_id: 'klaviyo:3', metadata: { hook: 'W1' } }),
+      ], new Set(), NOLISTS, R, { testEmails: ['qa@example.com'] })
+    run('O_LEADSREG', [
+      ['Hub leads in all', Object.values(tr.byHook).reduce((n, c) => n + c.leads, 0), 1],
+      ['on the earlier registration (W1)', tr.byHook.W1.leads, 1],
+    ])
   }
 
   // ── Google Ads spend import and the keyword join (hub-analytics inbox 012 Part B, 013, 014) ──

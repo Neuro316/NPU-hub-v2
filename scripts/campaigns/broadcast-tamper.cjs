@@ -47,7 +47,7 @@ const ROOT = path.resolve(__dirname, '..', '..')
 const SRC = path.join(ROOT, 'src')
 const MODULES = ['lib/campaigns/broadcasts/types.ts', 'lib/campaigns/broadcasts/rules.ts', 'lib/campaigns/broadcasts/run.ts',
   'lib/marketing/flags.ts', 'lib/marketing/policy.ts', 'lib/marketing/tokens.ts', 'lib/marketing/engine.ts', 'lib/marketing/held.ts', 'lib/marketing/render.ts',
-  'lib/marketing/providers/types.ts', 'lib/marketing/exits.ts', 'lib/marketing/links.ts', 'lib/marketing/checkout-link.ts',
+  'lib/marketing/providers/types.ts', 'lib/marketing/exits.ts', 'lib/marketing/links.ts', 'lib/marketing/checkout-link.ts', 'lib/marketing/live-show.ts',
   'lib/crm-server.ts', 'lib/activity-log.ts', 'lib/sms-split.ts', 'lib/campaigns/broadcasts/backing.ts', 'lib/campaigns/broadcasts/supabase-store.ts',
   'lib/marketing/validate/sequence.ts', 'lib/marketing/team-member.ts', 'lib/marketing/smart-lists/load.ts', 'lib/marketing/smart-lists/match.ts']
 

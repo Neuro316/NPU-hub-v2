@@ -165,3 +165,25 @@ export function dryRunCounts(rows: TallyRow[], decisions: Array<{ contact_id: st
     denied,
   }
 }
+
+/**
+ * Provider failures after which nothing was sent and the same message may go again shortly, with the seconds to
+ * wait: Resend's rate limit (429), and a network error before any answer. The retry is a new claim with the same
+ * Idempotency-Key (engine.ts emailIdempotencyKey of the same contact and dedupe key), so if a network error hid an
+ * accepted request, Resend does not send it again. Every other failure stays failed, as before.
+ */
+export const PROVIDER_RETRY_SECONDS: Readonly<Record<string, number>> = { resend_429: 20, resend_network: 60 }
+
+/** After this many deferred attempts at one message, the next deferrable failure stays failed (no endless retry). */
+export const MAX_PROVIDER_DEFERRALS = 5
+
+/**
+ * When a failed provider call should be retried: an ISO time, or null for a final failure. `priorDeferrable` counts
+ * this person's earlier failed attempts at the same message with a deferrable code. An accepted message (one with an
+ * external id) is never retried.
+ */
+export function providerRetryAt(code: string, externalId: string | null | undefined, priorDeferrable: number, now: Date): string | null {
+  const seconds = Object.prototype.hasOwnProperty.call(PROVIDER_RETRY_SECONDS, code) ? PROVIDER_RETRY_SECONDS[code] : 0
+  if (!seconds || externalId || priorDeferrable >= MAX_PROVIDER_DEFERRALS) return null
+  return new Date(now.getTime() + seconds * 1000).toISOString()
+}

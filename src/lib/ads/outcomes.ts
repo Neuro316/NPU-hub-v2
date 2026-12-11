@@ -7,7 +7,11 @@
 // contact_attribution row on any of their cards. Every count below belongs to the row of that first touch, never to the
 // UTM a booking happened to carry.
 //
-//   leads        persons whose earliest ad_events lead row falls in the range
+//   leads        Hub leads: registrants by THE registration rule (registrantsOf, src/lib/ads/registrations.ts): webinar
+//                sources only (never a website_workbook download), staff tests left out by the same rule and
+//                hub_cyy.test_emails, one person once, counted when their earliest registration falls in the range
+//                and credited to that registration's hook (metadata.hook), as the scorecard credits it. Calls and
+//                enrolments still follow the first touch (ruling 4), so the two can sit on different hook rows.
 //   calls booked persons with a booked row in the range and inside the window after their first touch (once each)
 //   enrolments   persons with an enrolled row in the range and inside the window, by the scorecard's revenue rules
 //                (personRevenue: payment: rows first, one external_id once); a giveaway winner with no amount is left out
@@ -34,6 +38,7 @@ import {
   HOOK_ROWS, countsCampaign, inWindow, isGiveawayWinner, personHook, personRevenue,
   type CampaignLists, type HookRow, type ScoreEvent,
 } from '@/lib/ads/roi'
+import { registrantsOf, registrationBefore, type RegistrationRow } from '@/lib/ads/registrations'
 
 export const WAITING_ON_IMPORT = 'waiting on import'
 export const SPEND_NOT_IMPORTED = 'spend not imported'
@@ -102,16 +107,31 @@ export const isGoogle = (a: Pick<OutcomeAttribution, 'utm_source'> | null | unde
 /** The keyword row of a Google first touch. */
 export const keywordOf = (a: Pick<OutcomeAttribution, 'utm_term'>): string => String(a.utm_term ?? '').trim() || NO_KEYWORD
 
+const metaOf = (r: RegistrationRow): Record<string, unknown> =>
+  (r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata) ? r.metadata : {}) as Record<string, unknown>
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : null)
+
+/** The hook row a registration is credited to: metadata.hook when it is a hook row, else rowOf on its ad name or utm_content. */
+export function registrationHook(r: RegistrationRow): HookRow | 'organic' {
+  const m = metaOf(r)
+  const h = String(m.hook ?? '').trim().toUpperCase()
+  if ((HOOK_ROWS as readonly string[]).includes(h)) return h as HookRow
+  return personHook({ ad_name: str(m.ad_name), adset_name: str(m.adset_name), utm_content: str(m.utm_content) })
+}
+
+/** An event row as the route reads it: a lead row is also a registration record (source and metadata). */
+export type OutcomeEvent = ScoreEvent & { source?: string | null }
+
 export function outcomeTables(contacts: readonly OutcomeContact[], attribution: readonly OutcomeAttribution[],
-  events: readonly ScoreEvent[], wnwContactIds: ReadonlySet<string>, lists: CampaignLists, range: OutcomeRange,
-  googleIds: GoogleCampaignIds = defaultCampaignIds()): OutcomeTables {
+  events: readonly OutcomeEvent[], wnwContactIds: ReadonlySet<string>, lists: CampaignLists, range: OutcomeRange,
+  reg: { testEmails?: readonly string[] } = {}, googleIds: GoogleCampaignIds = defaultCampaignIds()): OutcomeTables {
   const byHook = Object.fromEntries([...HOOK_ROWS, 'organic'].map((h) => [h, zero()])) as Record<HookRow | 'organic', Counts>
   const byAd: Record<string, Counts> = {}
   const google = new Map<string, Counts>()
   let wnw = 0, unrecognised = 0
   const attrOf = new Map<string, OutcomeAttribution[]>()
   for (const a of attribution) { const l = attrOf.get(a.contact_id) ?? []; l.push(a); attrOf.set(a.contact_id, l) }
-  const evOf = new Map<string, ScoreEvent[]>()
+  const evOf = new Map<string, OutcomeEvent[]>()
   for (const e of events) { const l = evOf.get(e.contact_id) ?? []; l.push(e); evOf.set(e.contact_id, l) }
 
   const live = contacts.filter((c) => c.archived_at == null && c.merged_into_id == null)
@@ -133,21 +153,29 @@ export function outcomeTables(contacts: readonly OutcomeContact[], attribution: 
     const start = first?.first_touch_at ?? leadsAt[0]
     if (!start) continue
     const counted = (kind: string) => evs.filter((e) => e.event === kind && inRange(e.at, range) && inWindow(e.at, start, range.windowDays))
-    const lead = !!leadsAt[0] && inRange(leadsAt[0], range)
+    // the Hub lead: the person's earliest counted registration (registrantsOf), when it falls in the range
+    const regRows = evs.filter((e) => e.event === 'lead').map((e) => ({ ...e, source: String(e.source ?? '') }) as RegistrationRow)
+    let credited: RegistrationRow | null = null
+    registrantsOf(regRows, g, { testEmails: reg.testEmails }).forEach((r) => { if (!credited || registrationBefore(r, credited)) credited = r })
+    const lead = !!credited && inRange((credited as RegistrationRow).at, range)
     const call = counted('booked').length > 0
     const enrolled = counted('enrolled')
     const value = personRevenue(enrolled)
     const winnerFree = isGiveawayWinner(g.flatMap((c) => c.tags ?? [])) && !(value !== null && value > 0)
     const enrol = enrolled.length > 0 && !winnerFree
     if (!lead && !call && !enrol) continue
-    const into = (c: Counts) => { if (lead) c.leads++; if (call) c.calls++; if (enrol) c.enrolments++ }
+    const into = (c: Counts, withLead = true) => { if (lead && withLead) c.leads++; if (call) c.calls++; if (enrol) c.enrolments++ }
     if (isGoogle(first)) {
       const k = keywordOf(first!)
       if (!google.has(k)) google.set(k, zero())
       into(google.get(k)!)
       continue
     }
-    into(byHook[first ? personHook(first) : 'organic'])
+    // calls and enrolments to the first-touch row; the Hub lead to the row of the earliest registration
+    const touchRow = first ? personHook(first) : 'organic'
+    const leadRow = credited ? registrationHook(credited) : touchRow
+    into(byHook[touchRow], leadRow === touchRow)
+    if (lead && leadRow !== touchRow) byHook[leadRow].leads++
     const ad = String(first?.ad_id ?? '').trim()
     if (ad) into((byAd[ad] ??= zero()))
   }

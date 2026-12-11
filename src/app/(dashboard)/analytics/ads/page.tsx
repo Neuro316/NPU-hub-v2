@@ -143,7 +143,7 @@ function OutcomeHead() {
     <th className={TH}>Enrolments</th><th className={TH}>Cost per enrolment</th><th className={TH}>Lead-to-call rate</th>
   </>)
 }
-const OUTCOME_HELP = 'Calls booked, enrolments and lead-to-call are counted by the person\'s first touch, inside 30 days of it; a person counts once. Calls or enrolments in the range may come from people who first arrived before it, so a short range can show calls against little spend. Cost per call and per enrolment are the row\'s spend in the range over that count (a dash when it is 0). Lead-to-call is calls booked over Hub leads (persons whose first lead row is in the range); "waiting on import" when the row has spend and no Hub lead yet.'
+const OUTCOME_HELP = 'Calls booked, enrolments and lead-to-call are counted by the person\'s first touch, inside 30 days of it; a person counts once. Calls or enrolments in the range may come from people who first arrived before it, so a short range can show calls against little spend. Cost per call and per enrolment are the row\'s spend in the range over that count (a dash when it is 0). Hub leads are webinar registrants (email, Zoom, Meta form or live page sign-ups; never a workbook download or a staff test), each person once, counted when their earliest sign-up is in the range and placed on that sign-up\'s hook row. Leads follow the earliest sign-up; calls and enrolments follow the first touch, so the two can sit on different rows. Lead-to-call is calls booked over Hub leads; "waiting on import" when the row has spend and no Hub lead yet.'
 const words = (v: string) => <span className="text-gray-400 italic">{v}</span>
 function OutcomeTds({ o, c }: { o: OutcomesBlock | undefined; c: OutcomeCells | null | undefined }) {
   if (!o || o.state !== 'ready') return <><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td><td className={TD}>{DASH}</td></>
@@ -350,7 +350,7 @@ export default function AdsDashboardPage() {
                 {data.hooks.map((h) => (
                   <tr key={h.row} className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>{h.row}</td><td className={`${TD} text-left`}>Meta</td><SpendCells l={h} /><OutcomeTds o={data.outcomes} c={outReady?.hooks[h.row]} /></tr>
                 ))}
-                <tr className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>organic</td><td className={`${TD} text-left`}>Meta</td>{Array.from({ length: 8 }, (_, i) => <td key={i} className={TD}>{DASH}</td>)}<OutcomeTds o={data.outcomes} c={outReady?.organic} /></tr>
+                <tr className="border-b border-gray-50"><td className={`${TD} text-left font-semibold`}>organic</td><td className={`${TD} text-left`}>{DASH}</td>{Array.from({ length: 8 }, (_, i) => <td key={i} className={TD}>{DASH}</td>)}<OutcomeTds o={data.outcomes} c={outReady?.organic} /></tr>
                 <tr className="bg-np-blue/5"><td className={`${TD} text-left font-bold`}>Total</td><td className={`${TD} text-left`}>Meta</td><SpendCells l={data.totals} /><OutcomeTds o={data.outcomes} c={outReady?.total} /></tr>
                 <GoogleRows o={data.outcomes} />
               </tbody>
