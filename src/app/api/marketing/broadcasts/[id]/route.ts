@@ -14,6 +14,7 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { withStaff, requireOrg, isOrgAdmin, forbidden, bad } from '@/lib/api-guard'
 import { resendProvider } from '@/lib/marketing/providers/resend'
+import { sharedPacer } from '@/lib/campaigns/broadcasts/pacing'
 import { getFlags } from '@/lib/marketing/flags'
 import { supabaseBroadcastStore } from '@/lib/campaigns/broadcasts/supabase-store'
 import { resolveLists, updateDraft } from '@/lib/campaigns/broadcasts/backing'
@@ -48,7 +49,7 @@ const say = (p: string) => PROBLEMS[p] ?? (p.startsWith('not_running_') ? 'The b
 function deps(ctx: { db: any }): RunDeps | null {
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || ''
   if (!appUrl) return null
-  return { store: supabaseBroadcastStore(ctx.db), email: resendProvider, now: () => new Date(), appUrl }
+  return { store: supabaseBroadcastStore(ctx.db), email: resendProvider, now: () => new Date(), appUrl, pacer: sharedPacer }
 }
 
 async function load(db: any, id: string, org: string): Promise<Broadcast | null> {

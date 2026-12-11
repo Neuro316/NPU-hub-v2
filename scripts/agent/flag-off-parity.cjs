@@ -62,8 +62,13 @@ const FOOTER_FILES = new Set(['src/lib/marketing/render.ts'])
 // (scripts/marketing/send-mode-tamper.cjs proves it), so the engine is compared with that commit
 const SEND_MODE_BASE = process.env.SEND_MODE_BASE || 'd18c875'
 const SEND_MODE_FILES = new Set(['src/lib/marketing/engine.ts'])
+// hub-campaigns inbox 022 (G1) changed the engine on purpose: it reads the step columns hub_253 added (is_active,
+// timing, anchor, step_rules) and resolves the live-show links (scripts/marketing/sms-guard-tamper.cjs proves it), so
+// the engine is compared with that commit
+const LIVE_SHOW_BASE = process.env.LIVE_SHOW_BASE || 'b597212'
+const LIVE_SHOW_FILES = new Set(['src/lib/marketing/engine.ts'])
 const base = (f) => {
-  const ref = SEND_MODE_FILES.has(f) ? SEND_MODE_BASE : FOOTER_FILES.has(f) ? FOOTER_BASE : TEST_DRIVE_FILES.has(f) ? TEST_DRIVE_BASE : SPEED_TO_LEAD_FILES.has(f) ? SPEED_TO_LEAD_BASE : MULTI_PIPELINE_FILES.has(f) ? MULTI_PIPELINE_BASE : f === 'src/app/api/intake/route.ts' ? INTAKE_BASE : BASE
+  const ref = LIVE_SHOW_FILES.has(f) ? LIVE_SHOW_BASE : SEND_MODE_FILES.has(f) ? SEND_MODE_BASE : FOOTER_FILES.has(f) ? FOOTER_BASE : TEST_DRIVE_FILES.has(f) ? TEST_DRIVE_BASE : SPEED_TO_LEAD_FILES.has(f) ? SPEED_TO_LEAD_BASE : MULTI_PIPELINE_FILES.has(f) ? MULTI_PIPELINE_BASE : f === 'src/app/api/intake/route.ts' ? INTAKE_BASE : BASE
   try { return norm(execFileSync('git', ['show', `${ref}:${f}`], { cwd: H.ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
   catch { console.error(`git show ${ref}:${f} failed (is the history fetched?)`); process.exit(2) }
 }
