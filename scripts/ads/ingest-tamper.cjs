@@ -256,6 +256,16 @@
 //                 none not counted; collect.ts uses countedStatus
 //   A_NO_MEETING  (inbox 021, Dec 11 data point) a booking with no Zoom meeting id is an exception (no_meeting_id), never
 //                 missed
+//   A_CHECK_NO_WRITE (the check-only tool, POST /api/cron/booking-sync/attendance-check) an authorized run writes nothing:
+//                 no insert, update, upsert or delete, no rpc, no table but nr_bookings and team_profiles read, and no
+//                 request anywhere but Zoom
+//   A_CHECK_AUTH  the tool refuses a missing secret, a wrong secret and a host with CRON_SECRET unset (401, nothing read,
+//                 nothing fetched), and answers the right secret
+//   A_CHECK_NO_PII the tool's answer and its logs hold no participant name and no email address (the report's, the
+//                 client's or the facilitator's); each person is exactly minutes, has_email, is_staff, is_client
+//   A_CHECK_SAME_RULE the tool's verdict per item is decideAttendance's on the same report, with staff = the booking org's
+//                 active team plus facilitator_email; its people are attendancePeople's; inside the 90 minute buffer
+//                 nothing is fetched
 //   M_NO_AUTO     (inbox 023) a suggestion never matches by itself: a display name that only a suggestion rule fits
 //                 (first name + last initial, unique first name) stays unmatched in the import; the route writes
 //                 attendance only from participants_write and, for one person, from participants_confirm after planConfirm
@@ -384,7 +394,11 @@
 //   cyy-held-before-verdict    the derivation infers held while waiting                       {A_CYY}
 //   show-rate-ignores-zoom     a held verdict is not counted as a show                        {A_KPI}
 //   no-meeting-id-marked       a booking with no meeting id is marked missed                  {A_NO_MEETING}
-// TAMPER=1 reddens the sum (99).
+//   check-writes               the check tool records its run in job_runs                     {A_CHECK_NO_WRITE}
+//   check-no-auth              the check tool skips the CRON_SECRET check                     {A_CHECK_AUTH}
+//   check-shows-email          the check tool lists each person's email                       {A_CHECK_NO_PII}
+//   check-own-rule             the check tool decides with its own rule, not decideAttendance {A_CHECK_SAME_RULE}
+// TAMPER=1 reddens the sum (103).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -395,11 +409,12 @@ const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
 const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = 'lib/ads/registrant-feed.ts', ZM = 'lib/ads/zoom.ts'
 const BA = 'lib/ads/booking-attribution.ts', BS = 'lib/bookings/sync.ts'
 const AT_F = 'lib/bookings/attendance.ts', CA_F = 'lib/ads/call-attendance.ts'
+const CHK_F = 'lib/ads/call-attendance-check.ts', CHK_R = 'app/api/cron/booking-sync/attendance-check/route.ts'
 // the staff note's route, component and host card are read as text (tampers apply to them too)
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
 const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
-  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts']
+  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts', CHK_F, CHK_R, 'lib/cron-auth.ts']
 // text files read (not compiled), from the repo root; tampers name them the same way
 const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
 const EV_ROUTE = 'src/app/api/intake/events/route.ts', AD_CARD = 'src/components/crm/ad-source.tsx', BOARD = 'src/app/(dashboard)/crm/pipelines/page.tsx'
@@ -501,6 +516,11 @@ const TAMPERS = {
   'missed-not-no-show': [[AT_F, "  if (b.status === 'no_show' || gate === 'missed') return 'no_show'", "  if (b.status === 'no_show') return 'no_show'"]],
   'cyy-held-before-verdict': [[BE, "else if (confirmed && gate !== 'waiting' && st.now >= heldAfter(b)) held = 'inferred'", "else if (confirmed && st.now >= heldAfter(b)) held = 'inferred'"]],
   'show-rate-ignores-zoom': [[AT_F, "  if (status === 'confirmed' && outcome === 'held') return 'arrived'\n", '']],
+  'check-writes': [[CHK_F, '  return out\n}\n', "  await db.from('job_runs').insert({ job: 'attendance-check', rows: out.length })\n  return out\n}\n"]],
+  'check-no-auth': [[CHK_R, "  if (!cronAuthorized(req, 'cron/booking-sync/attendance-check')) return", '  if (false) return']],
+  'check-shows-email': [[CHK_F, '.map((p) => ({ minutes: Math.round(p.minutes * 10) / 10,', '.map((p) => ({ email: p.email, minutes: Math.round(p.minutes * 10) / 10,']],
+  'check-own-rule': [[CHK_F, '  const v = decideAttendance(item.zoom_meeting_id, report, item.client_email, staff)',
+    "  const v: any = { outcome: 'rows' in report && report.rows.length ? 'held' : 'missed', reason: 'client_present', evidence: null, nonStaffMinutes: null, errorCode: null }"]],
   'no-meeting-id-marked': [[AT_F, "  if (!lower(meetingId)) return verdict('exception', 'no_meeting_id', { errorCode: 'NO_MEETING_ID' })", "  if (!lower(meetingId)) return verdict('missed', 'no_instance')"]],
   'webhook-staff-imported': [[KW, "  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null", '  return null']],
   'profile-id-none-collides': [[KW, "    if (f === 'profile_id' && notAProfileId(asText(v))) continue\n", '']],
@@ -549,6 +569,7 @@ const RED_OF = {
   'zoom-error-marks-missed': ['A_ZOOM_ERROR'], 'rerun-writes-twice': ['A_RERUN'], 'staff-booking-counted': ['A_STAFF_BOOKING'],
   'email-only-match': ['A_NO_EMAIL'], 'completed-before-verdict': ['A_SYNC_WAIT'], 'missed-not-no-show': ['A_LIFECYCLE'],
   'cyy-held-before-verdict': ['A_CYY'], 'show-rate-ignores-zoom': ['A_KPI'], 'no-meeting-id-marked': ['A_NO_MEETING'],
+  'check-writes': ['A_CHECK_NO_WRITE'], 'check-no-auth': ['A_CHECK_AUTH'], 'check-shows-email': ['A_CHECK_NO_PII'], 'check-own-rule': ['A_CHECK_SAME_RULE'],
   'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
   'suggestion-auto-matched': ['M_NO_AUTO'], 'confirm-writes-other-rows': ['M_CONFIRM_SAME'], 'confirm-twice-writes-twice': ['M_CONFIRM_ONCE'],
   'ambiguous-name-preselected': ['M_AMBIGUOUS'], 'pronoun-or-device-not-stripped': ['M_NORMALISE'],
@@ -586,7 +607,8 @@ for (const rel of TEXTS) {
 // the zoom-import source as compiled (tampers applied), for the Sales and notetaker wiring checks (inbox 025, 026)
 let TEXT_SRC_ZI = fs.readFileSync(path.join(H.ROOT, 'src', ZI), 'utf8').replace(/\r\n/g, '\n')
 for (const t of active) for (const [file, from, to] of TAMPERS[t]) if (file === ZI) TEXT_SRC_ZI = TEXT_SRC_ZI.split(from).join(to)
-const load = H.install(out, { '@/lib/crm-server': { findContactByPhoneNormalized: async () => null } })
+const load = H.install(out, { '@/lib/crm-server': { findContactByPhoneNormalized: async () => null },
+  '@/lib/supabase': { createAdminSupabase: () => global.__checkDb } })
 const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK), MGc = load(MG), M = load(ML)
 const BAm = load(BA), BSm = load(BS)
 const W = load(WB), LC = load(LCF), RGm = load(RG), KWm = load(KW), RFm = load(RF), ZMm = load(ZMF)
@@ -2702,6 +2724,117 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
       const v = AT.decideAttendance(null, null, 'client@x.test', STAFF)
       const w = AT.planAttendanceWrite(null, v, { booking_id: 'B9', org_id: ORG, zoom_meeting_id: null }, at(100))
       check('A_NO_MEETING', v.outcome === 'exception' && v.reason === 'no_meeting_id' && w.kind === 'insert' && w.row.error_code === 'NO_MEETING_ID' && w.row.zoom_meeting_id === null, { v, row: w.row })
+    }
+
+    // ═══ the check-only tool, POST /api/cron/booking-sync/attendance-check ═══
+    {
+      const CK = load(CHK_F), RT = load(CHK_R)
+      const ORG2 = '00000000-0000-0000-0000-000000000002'
+      const nowR = Date.now(), ago = (min) => new Date(nowR - min * MINU).toISOString()
+      const ENDS = ago(180)
+      const rowAt = (email, name, from, to) => ({ name, user_email: email, join_time: new Date(Date.parse(ENDS) - 30 * MINU + from * MINU).toISOString(),
+        leave_time: to === null ? null : new Date(Date.parse(ENDS) - 30 * MINU + to * MINU).toISOString() })
+      const NAMES = ['Casey Client', 'Hana Host', 'Ola Other', 'Tina Team', 'Pat Phone']
+      const EMAILS = ['casey@client.test', 'hana@host.test', 'ola@other.test', 'tina@np.test', 'olga@org2.test']
+      // meeting -> Zoom answer. 900000001 held by email; 900000002 a 3 minute guest (missed); 900000003 host and team only;
+      // 900000004 not found; 900000005 a Zoom error; 900000006 inside the buffer (never fetched); 900000007 no booking
+      const REPORTS = {
+        '900000001': [rowAt('hana@host.test', 'Hana Host', 0, 30), rowAt('casey@client.test', 'Casey Client', 1, 10), rowAt('casey@client.test', 'Casey Client', 12, 28), rowAt(null, 'Pat Phone', 2, null)],
+        '900000002': [rowAt('hana@host.test', 'Hana Host', 0, 30), rowAt('ola@other.test', 'Ola Other', 5, 8)],
+        '900000003': [rowAt('hana@host.test', 'Hana Host', 0, 30), rowAt('tina@np.test', 'Tina Team', 0, 25)],
+        '900000004': 404, '900000005': 400,
+        '900000007': [rowAt('olga@org2.test', 'Olga Org', 0, 20)],
+      }
+      const ITEMS = [
+        { zoom_meeting_id: '900000001', ends_at: ENDS, client_email: 'Casey@Client.test', facilitator_email: 'hana@host.test' },
+        { zoom_meeting_id: '900000002', ends_at: ENDS, client_email: 'casey@client.test', facilitator_email: 'hana@host.test' },
+        { zoom_meeting_id: '900000003', ends_at: ENDS, facilitator_email: 'hana@host.test' },
+        { zoom_meeting_id: '900000004', ends_at: ENDS },
+        { zoom_meeting_id: '900000005', ends_at: ENDS },
+        { zoom_meeting_id: '900000006', ends_at: ago(30) },
+        { zoom_meeting_id: '900000007', ends_at: ENDS },
+      ]
+      const team = [{ org_id: ORG, email: 'tina@np.test', status: 'active' }, { org_id: ORG2, email: 'olga@org2.test', status: 'active' }, { org_id: ORG, email: 'gone@np.test', status: 'inactive' }]
+      const world = () => H.stubDb({
+        nr_bookings: ['900000001', '900000002', '900000003', '900000004', '900000005', '900000006'].map((m) => ({ org_id: ORG, zoom_meeting_id: m })),
+        team_profiles: team,
+      }, { table: (t, ops) => {
+        // the stub ignores .in and .eq on status: apply them here so the tool's reads are honoured
+        let rows = t === 'nr_bookings' ? ['900000001', '900000002', '900000003', '900000004', '900000005', '900000006'].map((m) => ({ org_id: ORG, zoom_meeting_id: m })) : t === 'team_profiles' ? team : null
+        if (!rows || ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))) return undefined
+        for (const [m, a] of ops) { if (m === 'in') rows = rows.filter((r) => a[1].includes(r[a[0]])); if (m === 'eq') rows = rows.filter((r) => r[a[0]] === a[1]) }
+        return { data: rows, error: null }
+      } })
+      const fetched = []
+      const zoomFetch = async (url) => {
+        const u = String(url); fetched.push(u)
+        if (u.startsWith('https://zoom.us/oauth/token')) return new Response(JSON.stringify({ access_token: 'harness', expires_in: 3600 }), { status: 200 })
+        const m = /\/report\/meetings\/(\d+)\/participants/.exec(u)
+        const r = m ? REPORTS[m[1]] : undefined
+        if (r === 404) return new Response(JSON.stringify({ code: 3001, message: 'not found' }), { status: 404 })
+        if (r === 400 || r === undefined) return new Response(JSON.stringify({ code: 300, message: 'bad' }), { status: 400 })
+        return new Response(JSON.stringify({ participants: r, next_page_token: '' }), { status: 200 })
+      }
+      const SECRET = 'harness-cron-placeholder'
+      const req = (auth, body = { items: ITEMS }, qs = '') => new Request(`https://hub.test/api/cron/booking-sync/attendance-check${qs}`,
+        { method: 'POST', headers: { 'content-type': 'application/json', ...(auth === null ? {} : { authorization: auth }) }, body: JSON.stringify(body) })
+      const realFetch = global.fetch, realLog = console.log, realErr = console.error, realWarn = console.warn
+      const logs = []
+      const call = async (auth, secret = SECRET) => {
+        const db = world(); global.__checkDb = db
+        const before = fetched.length
+        const prev = process.env.CRON_SECRET
+        if (secret === null) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = secret
+        global.fetch = zoomFetch
+        console.log = (...a) => logs.push(a.join(' ')); console.error = console.log; console.warn = console.log
+        try { return { res: await RT.POST(req(auth)), db, fetched: fetched.slice(before) } }
+        finally { global.fetch = realFetch; console.log = realLog; console.error = realErr; console.warn = realWarn; if (prev === undefined) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = prev }
+      }
+      process.env.ZOOM_ACCOUNT_ID = process.env.ZOOM_ACCOUNT_ID || 'harness-account'
+      process.env.ZOOM_CLIENT_ID = process.env.ZOOM_CLIENT_ID || 'harness-client'
+      process.env.ZOOM_CLIENT_SECRET = process.env.ZOOM_CLIENT_SECRET || 'harness-placeholder'
+      const ok = await call(`Bearer ${SECRET}`)
+      const results = (ok.res.body && ok.res.body.results) || []
+
+      // ── A_CHECK_NO_WRITE ──
+      {
+        const writes = ok.db.calls.filter((x) => x.rpc || (x.ops && x.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))))
+        const tables = Array.from(new Set(ok.db.calls.map((x) => x.table).filter(Boolean))).sort()
+        const elsewhere = ok.fetched.filter((u) => !u.startsWith('https://zoom.us/oauth/token') && !u.startsWith('https://api.zoom.us/v2/'))
+        check('A_CHECK_NO_WRITE', ok.res.status === 200 && writes.length === 0 && eq(tables, ['nr_bookings', 'team_profiles']) && elsewhere.length === 0,
+          { status: ok.res.status, writes: writes.map((x) => x.table || x.rpc), tables, elsewhere })
+      }
+      // ── A_CHECK_AUTH ──
+      {
+        const none = await call(null), wrong = await call('Bearer not-the-secret'), unset = await call('Bearer undefined', null)
+        const refused = [none, wrong, unset].map((r) => [r.res.status, r.db.calls.length, r.fetched.length])
+        check('A_CHECK_AUTH', eq(refused, [[401, 0, 0], [401, 0, 0], [401, 0, 0]]) && ok.res.status === 200 && results.length === ITEMS.length, { refused, ok: ok.res.status })
+      }
+      // ── A_CHECK_NO_PII ──
+      {
+        const text = JSON.stringify(ok.res.body).toLowerCase() + '\n' + logs.join('\n').toLowerCase()
+        const leaked = [...NAMES, 'Olga Org', ...EMAILS].filter((x) => text.includes(x.toLowerCase()))
+        const shapes = Array.from(new Set(results.flatMap((r) => r.people.map((p) => Object.keys(p).sort().join(',')))))
+        check('A_CHECK_NO_PII', leaked.length === 0 && eq(shapes, ['has_email,is_client,is_staff,minutes']) && !text.includes('@'), { leaked, shapes })
+      }
+      // ── A_CHECK_SAME_RULE ──
+      {
+        // sameness only: what the rule as compiled says (a tamper of the rule itself moves both sides; its own check reddens)
+        const orgStaff = new Set(['tina@np.test']), allStaff = new Set(['tina@np.test', 'olga@org2.test'])
+        const expect = ITEMS.map((i) => {
+          if (!AT.verdictDue({ starts_at: i.ends_at, ends_at: i.ends_at }, Date.now())) return [i.zoom_meeting_id, 'not_due', null, null, null, null, [], false]
+          const r = REPORTS[i.zoom_meeting_id]
+          const report = r === 404 ? { notFound: true } : r === 400 || r === undefined ? { error: 'ZOOM_HTTP_400:300' } : { rows: r }
+          const staff = new Set(i.zoom_meeting_id === '900000007' ? allStaff : orgStaff)
+          if (i.facilitator_email) staff.add(i.facilitator_email)
+          const v = AT.decideAttendance(i.zoom_meeting_id, report, i.client_email ? i.client_email.toLowerCase() : null, staff)
+          const people = report.rows ? AT.attendancePeople(report.rows).map((p) => Math.round(p.minutes * 10) / 10).sort((a, b) => b - a) : []
+          return [i.zoom_meeting_id, v.outcome, v.reason, v.evidence, v.nonStaffMinutes, v.errorCode, people, true]
+        })
+        const got = results.map((r) => [r.zoom_meeting_id, r.report_status === 'not_due' ? 'not_due' : r.outcome, r.reason, r.evidence, r.non_staff_minutes, r.error_code,
+          r.people.map((p) => p.minutes), ok.fetched.some((u) => u.includes(`/${r.zoom_meeting_id}/`))])
+        check('A_CHECK_SAME_RULE', eq(got, expect), { got, expect })
+      }
     }
   }
 

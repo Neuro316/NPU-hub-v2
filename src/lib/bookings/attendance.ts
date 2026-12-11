@@ -104,6 +104,27 @@ export interface Verdict {
 const verdict = (outcome: AttendanceOutcome, reason: AttendanceReason, extra: Partial<Verdict> = {}): Verdict =>
   ({ outcome, reason, evidence: null, nonStaffMinutes: null, errorCode: null, ...extra })
 
+export interface AttendancePerson { email: string; minutes: number }
+
+/**
+ * The report's rows as people, the grouping decideAttendance uses: one person per email, else per display name, else
+ * per row; minutes summed over rejoins; a row with no leave time counts 0 minutes. The check tool
+ * (/api/cron/booking-sync/attendance-check) lists these, without the email, so its list is the rule's own.
+ */
+export function attendancePeople(rows: ReportRow[]): AttendancePerson[] {
+  const people = new Map<string, AttendancePerson>()
+  rows.forEach((r, i) => {
+    const email = lower(r.user_email)
+    const key = email ? `e:${email}` : lower(r.name) ? `n:${lower(r.name).replace(/\s+/g, ' ')}` : `r:${i}`
+    const join = Date.parse(r.join_time), leave = Date.parse(String(r.leave_time ?? ''))
+    const minutes = Number.isFinite(join) && Number.isFinite(leave) && leave > join ? (leave - join) / MIN : 0
+    const p = people.get(key) ?? { email, minutes: 0 }
+    p.minutes += minutes
+    people.set(key, p)
+  })
+  return Array.from(people.values())
+}
+
 /**
  * Pure: held, missed or exception from the report. Rows are grouped per person (email, else the display name), so
  * someone who drops and rejoins is summed. Staff: an email in staffEmails (the org's team and the booking's facilitator).
@@ -115,17 +136,7 @@ export function decideAttendance(meetingId: string | null, report: ReportResult 
   if ('notFound' in report) return verdict('missed', 'no_instance')
   if (!report.rows.length) return verdict('missed', 'no_instance')
 
-  const people = new Map<string, { email: string; minutes: number }>()
-  report.rows.forEach((r, i) => {
-    const email = lower(r.user_email)
-    const key = email ? `e:${email}` : lower(r.name) ? `n:${lower(r.name).replace(/\s+/g, ' ')}` : `r:${i}`
-    const join = Date.parse(r.join_time), leave = Date.parse(String(r.leave_time ?? ''))
-    const minutes = Number.isFinite(join) && Number.isFinite(leave) && leave > join ? (leave - join) / MIN : 0
-    const p = people.get(key) ?? { email, minutes: 0 }
-    p.minutes += minutes
-    people.set(key, p)
-  })
-  const nonStaff = Array.from(people.values()).filter((p) => !(p.email && staffEmails.has(p.email)))
+  const nonStaff = attendancePeople(report.rows).filter((p) => !(p.email && staffEmails.has(p.email)))
   if (!nonStaff.length) return verdict('missed', 'staff_only')
   const best = Math.floor(Math.max(...nonStaff.map((p) => p.minutes)))
   const present = nonStaff.filter((p) => p.minutes >= PRESENT_MINUTES)
