@@ -1,0 +1,108 @@
+// src/lib/metrics/kpi-copy.ts
+// The words on each "Key numbers to watch" card (src/lib/metrics/home-kpis.ts), keyed by card key, from Cameron's
+// canvas "Hub Home KPI Section (draft v1)". tab: the Growth Dashboard tab its Source links to (/analytics?tab=...).
+import type { Tab } from './registry'
+
+export interface KpiCopy { name: string; why: string; ideal: string; bad: string; decision: string; source: string; tab: Tab }
+
+export const KPI_COPY: Record<string, KpiCopy> = {
+  ad_ctr: {
+    name: 'Ad click-through rate',
+    why: 'It tells you whether the ad speaks to what people are actually searching for. A low rate also makes Google charge more for every click.',
+    ideal: 'NP Google 5% or more. WNW Google 6% or more.',
+    bad: 'Under 3% after 1,000 impressions.',
+    decision: 'Rewrite the headline or drop the keyword. An ad under 3% at 1,000 impressions gets replaced.',
+    source: 'Meta link click-through rate from the Ads page; Google from its spend import, NP and WNW apart.',
+    tab: 'acquisition',
+  },
+  cost_per_lead: {
+    name: 'Cost per lead',
+    why: 'The price of one new person raising their hand. It is the number that says which channel earns more budget.',
+    ideal: 'Google NP $25 or less. Meta sign-up $5 to $11.',
+    bad: 'Twice the ideal or more.',
+    decision: 'Move budget between Meta and Google. Pause a keyword at 50 clicks with no lead, or at twice the target cost.',
+    source: 'Cost per lead: marketing spend over leads (Growth Dashboard, Acquisition).',
+    tab: 'acquisition',
+  },
+  leads: {
+    name: 'New inbound leads',
+    why: 'Everything downstream starts here. If this is short, no amount of good follow-up makes the month.',
+    ideal: 'At or above the pace from Targets.',
+    bad: 'Under 75% of pace.',
+    decision: 'Raise ad spend, add a webinar or an outreach push this week.',
+    source: 'Leads (Growth Dashboard, Scorecard).',
+    tab: 'scorecard',
+  },
+  speed_to_lead: {
+    name: 'Speed to lead',
+    why: 'Interest fades fast. The first person to reply is usually the one who gets the call.',
+    ideal: 'Under 1 hour on workdays.',
+    bad: 'Over 10 hours. The Hub already opens a task for these.',
+    decision: 'Who covers the inbox and phone, especially on travel days. Turn on an automatic first text if needed.',
+    source: 'Speed to lead (Growth Dashboard, Acquisition).',
+    tab: 'acquisition',
+  },
+  lead_to_booked_rate: {
+    name: 'Lead to booked call',
+    why: 'Shows whether the follow-up and the offer give people a reason to talk to us.',
+    ideal: '20% or more within 30 days.',
+    bad: 'Under 10%.',
+    decision: 'Fix the follow-up sequence, move the booking link up, or sharpen the offer.',
+    source: 'Lead to booked rate (Growth Dashboard, Acquisition).',
+    tab: 'acquisition',
+  },
+  webinar_show_rate: {
+    name: 'Webinar show rate',
+    why: 'Registrants only turn into clients if they show up. This is the biggest leak in a webinar funnel.',
+    ideal: '40% or more, and above the last webinar.',
+    bad: 'Under 14%, the low end of the last webinar.',
+    decision: 'Reminder cadence (more texts), time slot, and whether the giveaway is pulling people in.',
+    source: 'Webinar scorecard on the Ads page. Fills in after the attendance import.',
+    tab: 'scorecard',
+  },
+  show_rate: {
+    name: 'Call show rate',
+    why: 'A booked call that does not happen costs the same ad money as one that does.',
+    ideal: '60% or more.',
+    bad: 'Under 40%.',
+    decision: 'Confirmation call or text the day before. Needs someone to mark each call held or missed.',
+    source: 'Show rate (Growth Dashboard, Sales). Empty until calls are marked held or missed.',
+    tab: 'sales',
+  },
+  close_rate: {
+    name: 'Close rate',
+    why: 'Of the people who talk to us, how many say yes. It separates a lead problem from a call problem.',
+    ideal: '25% or more.',
+    bad: 'Under 15%.',
+    decision: 'Call script and offer, who takes the calls, and qualifying people better before they book.',
+    source: 'Close rate (Growth Dashboard, Sales).',
+    tab: 'sales',
+  },
+  cost_per_client: {
+    name: 'Cost per new client',
+    why: 'The one number that says whether paid ads pay for themselves.',
+    ideal: 'NP under $500. WNW under $400.',
+    bad: 'Twice the ideal or more.',
+    decision: 'Scale ads up or down overall. Keep a channel only if it earns clients under this line.',
+    source: 'Cost per client (Growth Dashboard, Acquisition).',
+    tab: 'acquisition',
+  },
+  revenue: {
+    name: 'Revenue vs monthly target',
+    why: 'Where the month will land if nothing changes.',
+    ideal: '90% of pace or better.',
+    bad: 'Under 75% of pace.',
+    decision: 'Which push this month gets: webinar, an offer to past buyers, or outreach.',
+    source: 'Revenue against its target (Growth Dashboard, Scorecard).',
+    tab: 'scorecard',
+  },
+  coaching_capacity_used: {
+    name: 'Coaching capacity used',
+    why: 'Selling more than we can deliver hurts the clients we already have.',
+    ideal: 'Under 90% of 10 hours a month.',
+    bad: 'Over 100%.',
+    decision: 'Raise the price, add a coach, or pause selling coaching.',
+    source: 'Coaching capacity used (Growth Dashboard, Scorecard).',
+    tab: 'scorecard',
+  },
+}
