@@ -188,6 +188,50 @@
 //   K_PROFILE_NONE (inbox 022) a profile_id of "None", "null" or empty is not an id: two different people sent with
 //                 profile_id "None" get two records, klaviyo:<their email> each (the CSV import's fallback), never
 //                 klaviyo:None; the second is planned with its own record while the first's is in the org; a real id is kept
+//   S_QUALIFIED   (inbox 025, Shane's ruling Dec 10 4:52 PM ET) a qualified attendee (attended, Q2 ready now or in the
+//                 next few months) is planned for Sales and the write places them at New Lead (hub_pipeline_place, source
+//                 cyy_dec15:qualified) with the marker tag "Qualified: CYY Dec 15"
+//   S_UNQUAL      (inbox 025) just exploring, no Q2, an unknown Q2 and under the attendance threshold are never placed
+//   S_FORWARD     (inbox 025) the placement is forward only: only_forward true, so a card that is further on in Sales when
+//                 the write runs stays there, and no marker tag is written
+//   S_RERUN       (inbox 025) someone already in Sales (New Lead or further) is not planned again; a re-run writes nothing;
+//                 a Confirm of someone already placed records no Sales placement
+//   S_NO_CALL_TASK (inbox 025) the Sales step creates no call task: its write touches only the import's tables
+//   S_STAFF       (inbox 025) staff and test addresses never go to Sales; the planner asks isStaffTest with hub_cyy.test_emails
+//   S_CONFIRM     (inbox 025) a person who becomes qualified through a staff Confirm is planned for Sales in the same write,
+//                 and the confirm entry records it (sales true) for Undo
+//   S_UNDO        (inbox 025) Undo removes the Sales card only when that confirm placed it and it is still at New Lead (the
+//                 marker tag with it, hub_pipeline_remove on the Sales Pipeline only); a card that moved on is left and said
+//                 so; a New Lead card the confirm did not place is never touched
+//   S_GUARD       (inbox 025) an active route on the New Lead stage or the marker tag holds the Sales step (the writer places
+//                 nobody), while the rest of the attendance write is not blocked by it
+//   S_NOTETAKER   (inbox 026) notetaker bots (Read AI, Otter, Fathom, Fireflies, tl;dv, "... Notetaker", "... Bot") are left
+//                 out before matching, so they are never unmatched, attended or eligible; real names are kept
+//   M_NO_AUTO     (inbox 023) a suggestion never matches by itself: a display name that only a suggestion rule fits
+//                 (first name + last initial, unique first name) stays unmatched in the import; the route writes
+//                 attendance only from participants_write and, for one person, from participants_confirm after planConfirm
+//   M_CONFIRM_SAME (inbox 023) a Confirm writes what a matched participant gets: the same attended row (minutes, stayed to
+//                 end, meeting), the same giveaway tag and card moves, through the same writer, the same writes; the only
+//                 addition is metadata.confirms (who, when, the rule); an upgrade likewise
+//   M_CONFIRM_ONCE (inbox 023) the same pair confirmed twice writes nothing the second time; the planner reads the stored
+//                 confirm, so the participant is matched as 'confirmed' and no longer unmatched
+//   M_AMBIGUOUS   (inbox 023) when more than one registrant fits, up to 3 candidates are shown and none is preselected;
+//                 one candidate may be preselected; a registrant already matched takes no name rule; the rules apply in
+//                 order (exact name, first name + last initial, unique first name)
+//   M_NORMALISE   (inbox 023) display names are compared with accents, punctuation, emoji, bracketed pronoun tags and
+//                 device or app words removed; another bracket gives a second form
+//   M_CHAT_UNKNOWN (inbox 023) the saved chat (old and new formats) pairs each typed email with its display name; an email
+//                 with no registrant gives no suggestion and appears nowhere in the answer; two registrants' emails from
+//                 one name show both, none preselected; a name that fits two unmatched participants gives nothing
+//   M_CHAT_PRIVATE (inbox 023) the chat text is read in memory only: the route reads body.chat once, passes it only to
+//                 parseChat, logs nothing about it, and a confirm records only the rule
+//   M_ELIGIBLE_EXCLUDE (inbox 023) the eligible list leaves out staff and test addresses (isStaffTest with
+//                 hub_cyy.test_emails) and hub_cyy.giveaway_excluded_emails, and counts them by rule
+//   M_NO_WINNER   (inbox 023, Cameron Dec 4) nothing draws a winner: no random, shuffle or winner in the attendance code
+//                 and screen; the eligible list is sorted by name whatever the read order
+//   M_UNDO        (inbox 023) Undo removes only what that confirm wrote: the row it inserted, else the metadata as before;
+//                 its tags unless what remains earns them; the card back only from where it put it, never below what
+//                 remains earns; later confirms first; writeUndo touches only that row, those tags and that card
 //   K_RERUN       (no selector) the second run of the same file writes nothing
 //   S_FORWARD     (no selector) a card only moves forward; Enrolled is final; Not Now reopens only for Discovery
 //                 Booked, Discovery Held and Enrolled
@@ -249,7 +293,27 @@
 //   fill-in-overwrites         a fill-in replaces a metadata key the old record already had  {O_FILL}
 //   webhook-staff-imported     the webhook writes a staff test (no staff skip)                {K_WEBHOOK_STAFF}
 //   profile-id-none-collides   profile_id "None" is kept, so two people share klaviyo:None    {K_PROFILE_NONE}
-// TAMPER=1 reddens the sum (57).
+//   suggestion-auto-matched    a unique first name matches in the import without a Confirm     {M_NO_AUTO}
+//   confirm-writes-other-rows  a Confirm adds a tag a normal match would not                  {M_CONFIRM_SAME}
+//   confirm-twice-writes-twice the stored confirm is not seen (a second entry is written)     {M_CONFIRM_ONCE}
+//   ambiguous-name-preselected the first of several candidates is preselected                 {M_AMBIGUOUS}
+//   pronoun-or-device-not-stripped  a bracketed pronoun tag is kept as a name form            {M_NORMALISE}
+//   chat-email-without-registrant-writes  an email with no registrant becomes a candidate    {M_CHAT_UNKNOWN}
+//   chat-text-stored-or-logged the route logs the chat text                                   {M_CHAT_PRIVATE}
+//   staff-or-contractor-eligible  the eligible list keeps staff and excluded emails           {M_ELIGIBLE_EXCLUDE}
+//   winner-drawn               the eligible list is shuffled at random                        {M_NO_WINNER}
+//   undo-removes-other-rows    Undo deletes the attended row even when the confirm did not insert it  {M_UNDO}
+//   qualified-not-in-sales     the writer places at a stage other than New Lead               {S_QUALIFIED}
+//   unqualified-in-sales       every attendee counts as qualified for Sales                   {S_UNQUAL}
+//   sales-moved-back           the Sales placement is made with only_forward false            {S_FORWARD}
+//   rerun-places-twice         a contact already in Sales is planned again                    {S_RERUN}
+//   call-task-created          the Sales step inserts a call task                             {S_NO_CALL_TASK}
+//   staff-in-sales             staff and test addresses go to Sales                           {S_STAFF}
+//   confirm-skips-sales        a confirmed attendee is never planned for Sales                {S_CONFIRM}
+//   undo-removes-other-sales-card  Undo removes a New Lead card the confirm did not place     {S_UNDO}
+//   route-guard-bypassed-for-sales  a route on New Lead or the marker tag holds nothing       {S_GUARD}
+//   notetaker-counted-as-person  no display name is a notetaker                               {S_NOTETAKER}
+// TAMPER=1 reddens the sum (77).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -260,7 +324,9 @@ const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
 const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = 'lib/ads/registrant-feed.ts', ZM = 'lib/ads/zoom.ts'
 // the staff note's route, component and host card are read as text (tampers apply to them too)
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
-const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
+const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
+const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, 'lib/ads/zoom-match.ts', 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
+  'lib/bookings/placement.ts']
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
   'first-touch': [[KI, 'const first = signupTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)',
@@ -325,8 +391,32 @@ const TAMPERS = {
   'second-registration-changes-credit': [[RG, '    if (!had || before(r, had)) out.set(r.contact_id, r)', '    if (!had || !before(r, had)) out.set(r.contact_id, r)']],
   'other-signups-shown-to-participant': [[OS_ROUTE, 'export const GET = withStaff(async (req: NextRequest, ctx) => {', 'export const GET = (async (req: NextRequest, ctx: any) => {']],
   'consent-from-browser': [[KW, '    if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue', '    if (!f || got.has(f)) continue']],
+  'qualified-not-in-sales': [[ZI, 'placeContact(db, p.contactId, plan.salesStageId,', "placeContact(db, p.contactId, plan.salesStageId + ':other',"]],
+  'unqualified-in-sales': [[ZI, 'return isQualifiedLead(attended, f.q2) && ', 'return true && ']],
+  'sales-moved-back': [[ZI, ', true, SALES_SOURCE)', ', false, SALES_SOURCE)']],
+  'rerun-places-twice': [[ZI, ' && f.salesCard == null', '']],
+  'call-task-created': [[ZI, '          res.salesPlaced++\n', "          res.salesPlaced++\n          await db.from('tasks').insert({ org_id: orgId, contact_id: p.contactId, source: 'campaign', title: 'Choose Your Year call', status: 'todo' })\n"]],
+  'staff-in-sales': [[ZI, ' && !f.staffTest', '']],
+  'confirm-skips-sales': [[ZI, '  const sales = !!s.sales && salesPlacement(true, f)', "  const sales = !!s.sales && person.matchedBy !== 'confirmed' && salesPlacement(true, f)"]],
+  'undo-removes-other-sales-card': [[ZMF, '  const salesRemove = entry.sales === true && now.salesCard === SALES_NEW_LEAD', '  const salesRemove = now.salesCard === SALES_NEW_LEAD']],
+  'route-guard-bypassed-for-sales': [[ZI, '  return listeningRoutes(routeKeys, [QUALIFIED_MARKER_TAG], [newLeadStageId])', '  return []']],
+  'notetaker-counted-as-person': [[ZMF, '  return NOTETAKER.test(normText(display))', '  return false']],
   'webhook-staff-imported': [[KW, "  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null", '  return null']],
   'profile-id-none-collides': [[KW, "    if (f === 'profile_id' && notAProfileId(asText(v))) continue\n", '']],
+  'suggestion-auto-matched': [[ZI, "  if (confirmed) return { contactId: confirmed, by: 'confirmed' }\n",
+    "  if (confirmed) return { contactId: confirmed, by: 'confirmed' }\n  const auto = Array.from(ix.byName.entries()).find(([n, ids]) => ids.length === 1 && !!full && n.split(' ')[0] === full.split(' ')[0])\n  if (auto) return { contactId: auto[1][0], by: 'name' }\n"]],
+  'confirm-writes-other-rows': [[ZMF, "    return { plan: { ...p, insert: { ...p.insert, metadata: { ...md, confirms: [entry] } } }, outcome: 'confirm' }",
+    "    return { plan: { ...p, tagsToAdd: [...p.tagsToAdd, 'zoom_confirmed'], insert: { ...p.insert, metadata: { ...md, confirms: [entry] } } }, outcome: 'confirm' }"]],
+  'confirm-twice-writes-twice': [[ZMF, "  if (have.some((c) => c.key === e.key)) return { plan: null, outcome: 'already_confirmed' }\n", '']],
+  'ambiguous-name-preselected': [[ZMF, 'preselect: uniq.length === 1 ? uniq[0].id : null }', 'preselect: uniq[0].id }']],
+  'pronoun-or-device-not-stripped': [[ZMF, '    if (!PRONOUN_TAG.test(g.trim())) inner.push(g)', '    inner.push(g)']],
+  'chat-email-without-registrant-writes': [[ZMF, '    const reg = byEmail.get(p.email)\n    if (!reg) continue',
+    '    const reg = byEmail.get(p.email) ?? { id: `email:${p.email}`, first_name: null, last_name: null, email: p.email }']],
+  'chat-text-stored-or-logged': [[ZR, "    const chatText = typeof body?.chat === 'string' ? body.chat.slice(0, MAX_CHAT_CHARS) : ''\n",
+    "    const chatText = typeof body?.chat === 'string' ? body.chat.slice(0, MAX_CHAT_CHARS) : ''\n    console.info(`[zoom-intake] chat ${chatText}`)\n"]],
+  'staff-or-contractor-eligible': [[ZI, '      if (why) { leftOut[why]++; continue }\n', '']],
+  'winner-drawn': [[ZI, '  return { rows: out.sort((a, b) => a.name.localeCompare(b.name)), leftOut }', '  return { rows: out.sort(() => Math.random() - 0.5), leftOut }']],
+  'undo-removes-other-rows': [[ZMF, '  if (entry.inserted && !rest.length) deleteId = row.id', '  if (!rest.length) deleteId = row.id']],
 }
 const RED_OF = {
   'dedupe': ['A_DEDUPE'], 'first-touch': ['A_FIRST_TOUCH'], 'consent-never-downgraded': ['A_CONSENT'],
@@ -348,7 +438,14 @@ const RED_OF = {
   'staff-test-counted': ['R_STAFF'], 'consent-from-browser': ['K_BROWSER_TEXT'],
   'second-registration-changes-credit': ['O_CREDIT'], 'other-signups-shown-to-participant': ['O_STAFF_ONLY'],
   'lookback-ignored': ['D_LOOKBACK'], 'fill-in-overwrites': ['O_FILL'],
+  'qualified-not-in-sales': ['S_QUALIFIED'], 'unqualified-in-sales': ['S_UNQUAL'], 'sales-moved-back': ['S_FORWARD'], 'rerun-places-twice': ['S_RERUN'],
+  'call-task-created': ['S_NO_CALL_TASK'], 'staff-in-sales': ['S_STAFF'], 'confirm-skips-sales': ['S_CONFIRM'],
+  'undo-removes-other-sales-card': ['S_UNDO'], 'route-guard-bypassed-for-sales': ['S_GUARD'], 'notetaker-counted-as-person': ['S_NOTETAKER'],
   'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
+  'suggestion-auto-matched': ['M_NO_AUTO'], 'confirm-writes-other-rows': ['M_CONFIRM_SAME'], 'confirm-twice-writes-twice': ['M_CONFIRM_ONCE'],
+  'ambiguous-name-preselected': ['M_AMBIGUOUS'], 'pronoun-or-device-not-stripped': ['M_NORMALISE'],
+  'chat-email-without-registrant-writes': ['M_CHAT_UNKNOWN'], 'chat-text-stored-or-logged': ['M_CHAT_PRIVATE'],
+  'staff-or-contractor-eligible': ['M_ELIGIBLE_EXCLUDE'], 'winner-drawn': ['M_NO_WINNER'], 'undo-removes-other-rows': ['M_UNDO'],
 }
 
 // ── compile only the files this harness needs (the shared compiler's folder list does not include lib/ads) ──
@@ -368,7 +465,7 @@ for (const rel of FILES) {
   fs.writeFileSync(dest, js)
 }
 const TEXT = {}
-for (const rel of [OS_ROUTE, OS_CARD, OS_HOST]) {
+for (const rel of [OS_ROUTE, OS_CARD, OS_HOST, ZR, ZPAGE]) {
   let src = fs.readFileSync(path.join(H.ROOT, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -377,9 +474,12 @@ for (const rel of [OS_ROUTE, OS_CARD, OS_HOST]) {
   }
   TEXT[rel] = src
 }
+// the zoom-import source as compiled (tampers applied), for the Sales and notetaker wiring checks (inbox 025, 026)
+let TEXT_SRC_ZI = fs.readFileSync(path.join(H.ROOT, 'src', ZI), 'utf8').replace(/\r\n/g, '\n')
+for (const t of active) for (const [file, from, to] of TAMPERS[t]) if (file === ZI) TEXT_SRC_ZI = TEXT_SRC_ZI.split(from).join(to)
 const load = H.install(out)
 const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK), MGc = load(MG), M = load(ML)
-const W = load(WB), LC = load(LCF), RGm = load(RG), KWm = load(KW), RFm = load(RF)
+const W = load(WB), LC = load(LCF), RGm = load(RG), KWm = load(KW), RFm = load(RF), ZMm = load(ZMF)
 
 
 const rows = []
@@ -1733,6 +1833,214 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     check('K_BROWSER_TEXT', w.ok && grantsOk && csvOk && refuseOk && routeOk, { grants: p && p.consent.map((g) => [g.channel, g.text_from]), csvOk, refuseOk, routeOk })
   }
 
+  // ══ inbox 023: suggested matches, Confirm and Undo, the chat, the eligible list ══
+  const MT = 'Choose Your Year Dec 15', G23 = C.TAGS.giveawayEligible
+  const reg23 = (id, first, last, email, tags = [MT]) => ({ id, email, phone: null, tags, first_name: first, last_name: last, created_at: '2020-01-01T00:00:00Z' })
+  const R23 = [reg23('A', 'Ann', 'Lee', 'ann@x.com'), reg23('B', 'Sam', 'Park', 'sam@x.com'), reg23('C', 'Sam', 'Pell', 'pell@x.com'), reg23('D', 'Dee', 'Fox', 'dee@x.com'),
+    reg23('F', 'José', 'Núñez', 'jose@x.com'), reg23('H', 'Bo', 'Hart', 'bo@x.com')]
+  const asReg = (c) => ({ id: c.id, first_name: c.first_name, last_name: c.last_name, email: c.email })
+  const ix23 = () => ({ people: K.buildIndex(R23), byRegistrant: new Map(), byName: Z.nameIndex(R23), byConfirmed: new Map() })
+  const writesOf23 = (db) => db.calls.filter((c) => (c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))) || c.rpc)
+    .map((c) => c.rpc ? `rpc:${c.rpc}` : `${c.table}:${c.ops.find((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))[0]}`)
+  const strip23 = (t) => t.replace(/\{\/\*[\s\S]*?\*\/\}/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '')
+
+  // ── M_NO_AUTO ── (a suggestion never matches by itself)
+  {
+    const g = Z.groupParticipants([pj('17:00', '18:00', { email: null, name: 'Dee', line: 2 }), pj('17:00', '18:00', { email: null, name: 'Ann L', line: 3 })], ix23(), SET.end)
+    const sg = ZMm.suggestionsFor(g.unmatched, R23.map(asReg), new Set(), new Map())
+    const stays = g.people.length === 0 && g.unmatched.length === 2 && !!sg['n:dee'] && sg['n:dee'][0].rule === 'unique first name' && !!sg['n:ann l']
+    const rc = strip23(TEXT[ZR])
+    const writes = rc.split('writeParticipantImport(').length - 1
+    const confirmAt = rc.indexOf("action === 'participants_confirm'"), pcAt = rc.indexOf('planConfirm(person'), wAt = rc.indexOf('writeParticipantImport(ctx.db, orgId, { ...plan, plans: [c.plan] })')
+    const routeOk = writes === 2 && confirmAt > 0 && pcAt > confirmAt && wAt > pcAt
+    check('M_NO_AUTO', stays && routeOk, { people: g.people.length, unmatched: g.unmatched.length, sg: Object.keys(sg), writes, routeOk })
+  }
+
+  // ── M_CONFIRM_SAME ── (Confirm writes what a matched participant gets, by the same writer)
+  {
+    const rows = [pj('17:00', '18:00', { email: null, name: 'Ann L' })]
+    const f = { stored: null, tags: [], card: 'Registered' }
+    const normal = Z.planAttendee({ contactId: 'E', matchedBy: 'name', rows }, f, SET)
+    const conf = ZMm.planConfirm(Z.planAttendee({ contactId: 'E', matchedBy: 'confirmed', rows }, f, SET), null, { key: 'n:ann l', by: 'U1', at: NOW, rule: 'first name + last initial' })
+    const cp = conf.plan
+    const md = cp && cp.insert && cp.insert.metadata
+    const strip = (i) => { const { metadata, ...rest } = i; return rest }
+    const sameRow = !!cp && eq(strip(cp.insert), strip(normal.insert)) && md.minutes === normal.insert.metadata.minutes && md.stayed_to_end === normal.insert.metadata.stayed_to_end
+      && md.meeting_id === normal.insert.metadata.meeting_id && md.matched_by === 'confirmed' && md.confirms.length === 1
+      && md.confirms[0].by === 'U1' && md.confirms[0].rule === 'first name + last initial' && md.confirms[0].at === NOW && md.confirms[0].inserted === true
+    const same = !!cp && eq(cp.tagsToAdd, normal.tagsToAdd) && eq(cp.moves, normal.moves) && cp.upgrade === null && eq(md.confirms[0].tags, normal.tagsToAdd)
+    const dbN = H.stubDb(CYY_DB), dbC = H.stubDb(CYY_DB)
+    await Z.writeParticipantImport(dbN, ORG, { problem: null, blockedBy: [], plans: [normal] })
+    if (cp) await Z.writeParticipantImport(dbC, ORG, { problem: null, blockedBy: [], plans: [cp] })
+    const sameWrites = eq(writesOf23(dbN), writesOf23(dbC)) && writesOf23(dbC).length > 0
+    // an upgrade: a stored row from an earlier match; the confirmed joins add minutes and stayed to end
+    const st = { id: 'AT1', metadata: { minutes: 20, stayed_to_end: false, matched_by: 'email', meeting_id: MEET } }
+    const fu = { stored: st, tags: [], card: 'Attended' }
+    const nU = Z.planAttendee({ contactId: 'E', matchedBy: 'email', rows }, fu, SET)
+    const cU = ZMm.planConfirm(Z.planAttendee({ contactId: 'E', matchedBy: 'email', rows }, fu, SET), st, { key: 'n:ann l', by: 'U1', at: NOW, rule: 'exact name' }).plan
+    const { confirms, ...cMd } = (cU && cU.upgrade && cU.upgrade.metadata) || {}
+    const upOk = !!cU && !!nU.upgrade && eq(cMd, nU.upgrade.metadata) && !!confirms && confirms.length === 1 && confirms[0].prev.minutes === 20 && confirms[0].prev.stayed_to_end === false
+      && confirms[0].inserted === false && eq(cU.tagsToAdd, nU.tagsToAdd) && eq(cU.moves, nU.moves) && confirms[0].move.from === 'Attended' && confirms[0].move.to === 'Stayed to End'
+    check('M_CONFIRM_SAME', sameRow && same && sameWrites && upOk, { sameRow, same, sameWrites, n: writesOf23(dbN), c: writesOf23(dbC), upOk })
+  }
+
+  // ── M_CONFIRM_ONCE ── (the same pair twice writes nothing the second time)
+  {
+    const rows = [pj('17:00', '18:00', { email: null, name: 'Ann L' })]
+    const e = { key: 'n:ann l', by: 'U1', at: NOW, rule: 'first name + last initial' }
+    const first = ZMm.planConfirm(Z.planAttendee({ contactId: 'A', matchedBy: 'confirmed', rows }, { stored: null, tags: [], card: 'Registered' }, SET), null, e)
+    const stored = { id: 'AT1', metadata: first.plan ? first.plan.insert.metadata : {} }
+    const p2 = Z.planAttendee({ contactId: 'A', matchedBy: 'confirmed', rows }, { stored, tags: [G23], card: 'Stayed to End' }, SET)
+    const again = ZMm.planConfirm(p2, stored, { ...e, at: '2026-12-16T15:05:00.000Z' })
+    let wrote = 0
+    if (again.plan) { const d = H.stubDb(CYY_DB); await Z.writeParticipantImport(d, ORG, { problem: null, blockedBy: [], plans: [again.plan] }); wrote = writesOf23(d).length }
+    // the planner reads the stored confirm: the same participant is now matched as 'confirmed', not unmatched
+    const pdb = H.stubDb({ ...CYY_DB, contacts: R23.map((c) => ({ ...c, org_id: ORG, merged_into_id: null, archived_at: null })), contact_attribution: [], campaign_routes: [],
+      ad_events: [{ id: 'AT1', org_id: ORG, contact_id: 'A', event: 'attended', external_id: `zoom:${MEET}`, metadata: stored.metadata }] })
+    const plan = await Z.planParticipantImport(pdb, ORG, { meeting_id: MEET, drawing_time: SET.drawingTime, start_at: '2026-12-15T12:00:00-05:00' }, rows, 0)
+    const pa = plan.plans.find((x) => x.contactId === 'A')
+    const plannerOk = !plan.problem && plan.unmatched.length === 0 && !!pa && pa.matchedBy === 'confirmed' && plan.summary.matchedByConfirmed === 1
+    check('M_CONFIRM_ONCE', first.outcome === 'confirm' && again.outcome === 'already_confirmed' && wrote === 0 && plannerOk,
+      { first: first.outcome, again: again.outcome, wrote, problem: plan.problem, unmatched: plan.unmatched.length, pa: pa && pa.matchedBy })
+  }
+
+  // ── M_AMBIGUOUS ── (several fit: up to 3, none preselected)
+  {
+    const open = R23.map(asReg)
+    const two = ZMm.nameSuggestion('Sam P', open)
+    const many = ZMm.suggestion('first name + last initial', [1, 2, 3, 4, 5].map((i) => ({ id: `X${i}`, first_name: 'Kim', last_name: 'Ray', email: null })))
+    const one = ZMm.nameSuggestion('Ann L.', open)
+    const exactFirst = ZMm.nameSuggestion('Sam Park', open)
+    const uniqueFirst = ZMm.nameSuggestion('Bo', open)
+    const notUniqueFirst = ZMm.nameSuggestion('Sam', open)
+    const matchedOut = ZMm.suggestionsFor([{ key: 'n:ann l', name: 'Ann L' }], open, new Set(['A']), new Map())
+    // two registrants' emails typed by one chat name: both shown, none preselected
+    const chatTwo = ZMm.chatSuggestions([{ name: 'Sam P', email: 'sam@x.com' }, { name: 'Sam P', email: 'pell@x.com' }], [{ key: 'n:sam p', name: 'Sam P' }], open).get('n:sam p')
+    const ok = !!two && two.rule === 'first name + last initial' && two.candidates.length === 2 && two.preselect === null
+      && many.candidates.length === 3 && many.preselect === null && !!one && one.rule === 'first name + last initial' && one.preselect === 'A'
+      && !!exactFirst && exactFirst.rule === 'exact name' && exactFirst.preselect === 'B' && !!uniqueFirst && uniqueFirst.rule === 'unique first name' && uniqueFirst.preselect === 'H'
+      && notUniqueFirst === null && !matchedOut['n:ann l'] && !!chatTwo && chatTwo.candidates.length === 2 && chatTwo.preselect === null
+    check('M_AMBIGUOUS', ok, { two, many: many.preselect, one: one && one.preselect, exactFirst: exactFirst && exactFirst.rule, uniqueFirst: uniqueFirst && uniqueFirst.rule, notUniqueFirst })
+  }
+
+  // ── M_NORMALISE ── (accents, punctuation, emoji, pronoun tags and device words)
+  {
+    const v = (s) => ZMm.nameVariants(s)
+    const cases = [
+      eq(v('Ann Lee (she/her)'), ['ann lee']), eq(v('[he / him] Bo Hart'), ['bo hart']), eq(v("Ann's iPhone"), ['ann']), eq(v('Bo Hart iPad'), ['bo hart']),
+      eq(v('José  Núñez \u{1F389}'), ['jose nunez']), eq(v('Zoom user'), []), eq(v('Galaxy S21'), ['s21']), eq(v('Android'), []),
+      eq(v("Annie's iPad (Ann Lee)"), ['annie', 'ann lee']), eq(v('ANN-LEE!!'), ['ann lee']), eq(v('Dee (they/them) Fox'), ['dee fox']),
+    ]
+    const fx = ZMm.nameSuggestion('Jose Nunez (he/him)', R23.map(asReg))
+    check('M_NORMALISE', cases.every(Boolean) && !!fx && fx.rule === 'exact name' && fx.preselect === 'F', { cases: cases.map((x) => (x ? 1 : 0)).join(''), fx: fx && fx.rule })
+  }
+
+  // ── M_CHAT_UNKNOWN ── (an email with no registrant gives nothing and is not in the answer)
+  {
+    const chat = [
+      '12:41:07 From Ann L to Everyone: my email is Ann@X.com.',
+      '12:42:10\t From  Stranger One : stranger@nowhere.io',
+      '12:43:00 From Sam P to Everyone:',
+      '\tsam@x.com or pell@x.com',
+      '12:44:00 From Bo to Everyone : hi all',
+    ].join('\n')
+    const msgs = ZMm.parseChat(chat)
+    const pairs = ZMm.chatEmails(msgs)
+    const parseOk = msgs.length === 4 && msgs[0].name === 'Ann L' && msgs[1].name === 'Stranger One' && msgs[2].name === 'Sam P' && /sam@x\.com/.test(msgs[2].text)
+      && eq(pairs.map((x) => x.email), ['ann@x.com', 'stranger@nowhere.io', 'sam@x.com', 'pell@x.com'])
+    const un = [{ key: 'n:ann l', name: 'Ann L' }, { key: 'n:stranger one', name: 'Stranger One' }, { key: 'n:sam p', name: 'Sam P (he/him)' }]
+    const reg = R23.map(asReg)
+    const cs = ZMm.chatSuggestions(pairs, un, reg)
+    const all = ZMm.suggestionsFor(un, reg, new Set(), cs)
+    const a = cs.get('n:ann l'), sp = cs.get('n:sam p')
+    const ok = !!a && a.rule === 'email from chat' && a.preselect === 'A' && !cs.has('n:stranger one') && !!sp && sp.candidates.length === 2
+      && all['n:ann l'][0].rule === 'email from chat' && !JSON.stringify(all).includes('nowhere.io') && !JSON.stringify(Array.from(cs.values())).includes('nowhere.io')
+    const twoSame = ZMm.chatSuggestions([{ name: 'Ann L', email: 'ann@x.com' }], [{ key: 'k1', name: 'Ann L' }, { key: 'k2', name: 'ann l' }], reg)
+    check('M_CHAT_UNKNOWN', parseOk && ok && twoSame.size === 0, { parseOk, msgs: msgs.map((m) => m.name), keys: Array.from(cs.keys()), all: Object.keys(all) })
+  }
+
+  // ── M_CHAT_PRIVATE ── (the chat text is read in memory only)
+  {
+    const rc = strip23(TEXT[ZR])
+    const logs = rc.split('\n').filter((l) => /console\.(log|info|warn|error)/.test(l))
+    const reads = (rc.match(/body\??\.chat\b/g) || []).length
+    const uses = rc.split('\n').filter((l) => /chatText/.test(l))
+    const usesOk = uses.length === 3 && /const chatText = typeof body\?\.chat === 'string'/.test(uses[0]) && /parseChat\(chatText\)/.test(uses[1]) && /chat_used: !!chatText/.test(uses[2])
+    const zm = strip23(fs.readFileSync(path.join(H.SRC, 'lib/ads/zoom-match.ts'), 'utf8'))
+    const pureOk = !/console\.|\bdb\b|\.rpc\(|fetch\(|insert\(|update\(/.test(zm)
+    const conf = ZMm.planConfirm(Z.planAttendee({ contactId: 'E', matchedBy: 'confirmed', rows: [pj('17:00', '18:00', { email: null, name: 'Ann L' })] }, { stored: null, tags: [], card: null }, SET),
+      null, { key: 'n:ann l', by: 'U1', at: NOW, rule: 'email from chat' })
+    const entryKeys = conf.plan ? Object.keys(conf.plan.insert.metadata.confirms[0]).sort() : []
+    const entryOk = eq(entryKeys, ['at', 'by', 'contact_id', 'inserted', 'key', 'move', 'prev', 'rule', 'sales', 'tags'])
+    check('M_CHAT_PRIVATE', !logs.some((l) => /chat/i.test(l)) && reads === 2 && usesOk && pureOk && entryOk,
+      { logs: logs.filter((l) => /chat/i.test(l)).length, reads, uses: uses.length, pureOk, entryKeys })
+  }
+
+  // ── M_ELIGIBLE_EXCLUDE ── (staff, test, contractors and family are left out, counted by rule)
+  {
+    const o = { testEmails: ['qa@x.com'], excludedEmails: ['vendor@definedmedia.com'] }
+    const rule = [ZMm.giveawayExclusion('a@neuroprogeny.com', o), ZMm.giveawayExclusion('b+test@gmail.com', o), ZMm.giveawayExclusion('QA@x.com', o),
+      ZMm.giveawayExclusion('Vendor@DefinedMedia.com', o), ZMm.giveawayExclusion('ok@x.com', o), ZMm.giveawayExclusion(null, o)]
+    const ruleOk = eq(rule, ['staff_or_test', 'staff_or_test', 'staff_or_test', 'giveaway_excluded', null, null])
+    const people = [['P1', 'a@neuroprogeny.com'], ['P2', 'b+test@gmail.com'], ['P3', 'qa@x.com'], ['P4', 'vendor@definedmedia.com'], ['P5', 'zed@x.com'], ['P6', 'amy@x.com']]
+    const edb = H.stubDb({ ad_events: people.map(([id]) => ({ org_id: ORG, contact_id: id, event: 'attended', external_id: `zoom:${MEET}`, metadata: { minutes: 50, stayed_to_end: true } })),
+      contacts: people.map(([id, email], i) => ({ id, email, first_name: ['Ann', 'Bo', 'Cy', 'Di', 'Zed', 'Amy'][i], last_name: 'X', tags: [G23] })) })
+    const list = await Z.eligibleList(edb, ORG, MEET, { test_emails: ['qa@x.com'], giveaway_excluded_emails: [' Vendor@DefinedMedia.com '] })
+    // who is on the list, whatever the order (the order is M_NO_WINNER's)
+    const listOk = eq(list.rows.map((r) => r.email).sort(), ['amy@x.com', 'zed@x.com']) && eq(list.leftOut, { staff_or_test: 3, giveaway_excluded: 1 })
+    const lenient = eq(ZMm.readExcludedEmails(undefined), []) && eq(ZMm.readExcludedEmails('x'), []) && eq(ZMm.readExcludedEmails([' A@B.com ', 3, '']), ['a@b.com'])
+    check('M_ELIGIBLE_EXCLUDE', ruleOk && listOk && lenient, { rule, rows: list.rows.map((r) => r.email), leftOut: list.leftOut, lenient })
+  }
+
+  // ── M_NO_WINNER ── (nothing draws, ranks for selection or randomises)
+  {
+    const built = ['lib/ads/zoom-import.js', 'lib/ads/zoom-match.js'].map((f) => fs.readFileSync(path.join(out, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, ''))
+    const texts = [strip23(TEXT[ZR]), strip23(TEXT[ZPAGE]), ...built]
+    const banned = /Math\.random|randomInt|randomBytes|getRandomValues|shuffle|winner|giveawayWinnerPhase1|giveaway_winner/i
+    const hits = texts.filter((t) => banned.test(t)).length
+    const mk = (order) => H.stubDb({ ad_events: order.map((id) => ({ org_id: ORG, contact_id: id, event: 'attended', external_id: `zoom:${MEET}`, metadata: { minutes: 40, stayed_to_end: true } })),
+      contacts: order.map((id) => ({ id, email: `${id.toLowerCase()}@x.com`, first_name: { Q: 'Quinn', R: 'Rae', S: 'Abe', T: 'Mo' }[id], last_name: 'Y', tags: [G23] })) })
+    const l1 = await Z.eligibleList(mk(['Q', 'R', 'S', 'T']), ORG, MEET, {}), l2 = await Z.eligibleList(mk(['T', 'S', 'R', 'Q']), ORG, MEET, {})
+    const want = ['Abe Y', 'Mo Y', 'Quinn Y', 'Rae Y']
+    const sorted = eq(l1.rows.map((r) => r.name), want) && eq(l2.rows.map((r) => r.name), want)
+    check('M_NO_WINNER', hits === 0 && sorted, { hits, l1: l1.rows.map((r) => r.name), l2: l2.rows.map((r) => r.name) })
+  }
+
+  // ── M_UNDO ── (Undo removes only what that confirm wrote)
+  {
+    const e = (o) => ({ key: 'k1', contact_id: 'E', by: 'U1', at: NOW, rule: 'exact name', inserted: false, prev: null, tags: [], move: null, ...o })
+    // a) the confirm inserted the row: the row, its tag, the card back
+    const a = ZMm.planUndo({ id: 'AT1', metadata: { minutes: 60, stayed_to_end: true, confirms: [e({ inserted: true, tags: [G23], move: { from: 'Registered', to: 'Stayed to End' } })] } }, 'k1',
+      { card: 'Stayed to End', tags: ['hook:H3', G23] })
+    const aOk = a.outcome === 'undo' && a.deleteId === 'AT1' && a.restore === null && eq(a.removeTags, [G23]) && a.cardTo === 'Registered'
+    // b) the confirm upgraded a row the import wrote: restored, never deleted; the tag goes (no longer eligible); card back to Attended
+    const b = ZMm.planUndo({ id: 'AT2', metadata: { minutes: 60, stayed_to_end: true, matched_by: 'email', confirms: [e({ prev: { minutes: 20, stayed_to_end: false }, tags: [G23], move: { from: 'Attended', to: 'Stayed to End' } })] } }, 'k1',
+      { card: 'Stayed to End', tags: [G23] })
+    const bOk = b.deleteId === null && !!b.restore && b.restore.metadata.minutes === 20 && b.restore.metadata.stayed_to_end === false && !('confirms' in b.restore.metadata)
+      && b.restore.metadata.matched_by === 'email' && b.cardTo === 'Attended'
+      // the tag follows THE eligibility rule on what remains (K_GIVEAWAY proves the rule itself)
+      && eq(b.removeTags, C.giveawayEligible({ attended: true, stayed_to_end: false }) ? [] : [G23])
+    // c) what remains still earns the tag and the stage: nothing removed, the card stays
+    const c = ZMm.planUndo({ id: 'AT3', metadata: { minutes: 60, stayed_to_end: true, confirms: [e({ prev: { minutes: 30, stayed_to_end: true }, tags: [G23], move: { from: 'Registered', to: 'Stayed to End' } })] } }, 'k1',
+      { card: 'Stayed to End', tags: [G23] })
+    const cOk = c.deleteId === null && eq(c.removeTags, []) && c.cardTo === null
+    // d) an earlier confirm waits for the later one; e) a card moved on since is left; a tag the confirm did not add is kept
+    const d = ZMm.planUndo({ id: 'AT4', metadata: { confirms: [e({ key: 'k0' }), e({ key: 'k1' })] } }, 'k0', { card: null, tags: [] })
+    const f2 = ZMm.planUndo({ id: 'AT5', metadata: { minutes: 60, stayed_to_end: true, confirms: [e({ inserted: true, tags: [], move: { from: 'Registered', to: 'Stayed to End' } })] } }, 'k1',
+      { card: 'Discovery Booked', tags: [G23, 'hook:H3'] })
+    const dOk = d.outcome === 'not_last' && f2.cardTo === null && eq(f2.removeTags, []) && f2.deleteId === 'AT5'
+    // writeUndo touches only that row, those tags and that card
+    const udb = H.stubDb({ ...CYY_DB, contacts: [{ id: 'E', tags: ['hook:H3', G23] }] })
+    await Z.writeUndo(udb, ORG, 'E', a)
+    const w = writesOf23(udb)
+    const del = udb.calls.find((x) => x.table === 'ad_events' && x.ops.some((o) => o[0] === 'delete'))
+    const tagUpd = udb.calls.find((x) => x.table === 'contacts' && x.ops.some((o) => o[0] === 'update'))
+    const place = udb.calls.find((x) => x.rpc === 'hub_pipeline_place')
+    const wOk = eq(w, ['ad_events:delete', 'contacts:update', 'rpc:hub_pipeline_place']) && !!del && del.ops.some((o) => o[0] === 'eq' && o[1][0] === 'id' && o[1][1] === 'AT1')
+      && !!tagUpd && eq(tagUpd.ops.find((o) => o[0] === 'update')[1][0].tags, ['hook:H3']) && !!place && place.args.p_only_forward === false
+    check('M_UNDO', aOk && bOk && cOk && dOk && wOk, { aOk, bOk, cOk, dOk, w, b })
+  }
+
   // ── K_WEBHOOK_STAFF ── (the webhook skips staff tests before planning, by THE rule)
   {
     const skip = (email, extra = {}) => { const w = KWm.webhookCsv({ email, profile_id: '01S', ...extra }); return w.ok ? KWm.webhookStaffSkip(w, [' Pat@Partner.io ']) : 'refused' }
@@ -1764,6 +2072,128 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const b0 = plan && plan.plans[0]
     const planOk = !!b0 && !!b0.leadEvent && b0.leadEvent.external_id === 'klaviyo:ben@x.com'
     check('K_PROFILE_NONE', idsOk && planOk, { ids, lead: b0 && b0.leadEvent && b0.leadEvent.external_id, problem: plan && plan.problem })
+  }
+
+  // ══ inbox 025: qualified attendees to the Sales Pipeline at New Lead; inbox 026: notetakers are not people ══
+  const NL = 'S-NL', MARK = Z.QUALIFIED_MARKER_TAG
+  const SALES_DB = { ...CYY_DB,
+    pipelines: [...CYY_DB.pipelines, { id: 'P-SALES', legacy_key: 'default', name: 'Sales Pipeline', position: 0, org_id: ORG }],
+    pipeline_stages: [...CYY_DB.pipeline_stages, { id: NL, pipeline_id: 'P-SALES', legacy_key: 'stage-0', name: 'New Lead', position: 0, org_id: ORG },
+      { id: 'S-DCS', pipeline_id: 'P-SALES', legacy_key: 'stage-1', name: 'Discovery call Scheduled', position: 1, org_id: ORG }],
+    contacts: [{ id: 'E', tags: [] }] }
+  const sPerson = (by = 'email') => ({ contactId: 'E', matchedBy: by, rows: [pj('17:00', '18:30', { email: 'q@x.com' })] })
+  const sFacts = (o = {}) => ({ stored: null, tags: [], card: 'Registered', q2: 'ready_now', staffTest: false, salesCard: null, ...o })
+  const sPlan = (o = {}, by = 'email') => Z.planAttendee(sPerson(by), sFacts(o), { ...SET, sales: true })
+  const sWrite = async (plans, rpc, held = []) => {
+    const db = H.stubDb(SALES_DB, { rpc: rpc || (() => ({ data: { placed: true }, error: null })) })
+    const res = await Z.writeParticipantImport(db, ORG, { problem: null, blockedBy: [], plans, salesStageId: NL, salesHeldBy: held })
+    return { db, res, places: db.calls.filter((c) => c.rpc === 'hub_pipeline_place' && c.args.p_stage === NL),
+      tagWrites: db.calls.filter((c) => c.table === 'contacts' && c.ops.some((o) => o[0] === 'update')).map((c) => c.ops.find((o) => o[0] === 'update')[1][0].tags || []) }
+  }
+
+  // ── S_QUALIFIED ── (a qualified attendee is placed in Sales at New Lead, with the marker tag)
+  {
+    const a = sPlan(), b = sPlan({ q2: 'In the next few months' })
+    const w = await sWrite([a])
+    const placed = w.places.length === 1 && w.places[0].args.p_source === 'cyy_dec15:qualified' && w.places[0].args.p_contact === 'E' && w.res.salesPlaced === 1
+    const marked = w.tagWrites.some((t) => t.includes(MARK)) && MARK === 'Qualified: CYY Dec 15'
+    check('S_QUALIFIED', a.sales === true && b.sales === true && placed && marked, { a: a.sales, b: b.sales, places: w.places.length, placed: w.res.salesPlaced, tags: w.tagWrites })
+  }
+
+  // ── S_UNQUAL ── (not qualified: never placed in Sales)
+  {
+    // the Sales step follows THE qualified rule (isQualifiedLead, checked on its own by P_QUALIFIED), never its own
+    const q2s = ['just_exploring', null, 'something else', 'ready_now']
+    const cases = q2s.map((q2) => sPlan({ q2 }).sales === C.isQualifiedLead(true, q2))
+      .concat([Z.salesPlacement(false, { q2: 'ready_now', staffTest: false, salesCard: null }) === C.isQualifiedLead(false, 'ready_now')])
+    const short = Z.planAttendee({ contactId: 'E', matchedBy: 'email', rows: [pj('18:20', '18:25', { email: 'q@x.com' })] }, sFacts(), { ...SET, sales: true })
+    check('S_UNQUAL', cases.every(Boolean) && short.sales === false, { cases, short: short.sales })
+  }
+
+  // ── S_FORWARD ── (forward only: the placement never moves anyone back in Sales)
+  {
+    // the plan saw no Sales card, but one appeared further on before the write: hub_pipeline_place must keep it there
+    const race = (name, args) => name === 'hub_pipeline_place' && args.p_source === 'cyy_dec15:qualified'
+      ? { data: args.p_only_forward ? { placed: false, reason: 'already_further' } : { placed: true, moved: true }, error: null } : { data: { placed: true }, error: null }
+    const w = await sWrite([sPlan()], race)
+    const flag = w.db.calls.filter((c) => c.rpc === 'hub_pipeline_place' && c.args.p_source === 'cyy_dec15:qualified').every((c) => c.args.p_only_forward === true)
+    check('S_FORWARD', flag && w.res.salesPlaced === 0 && !w.tagWrites.some((t) => t.includes(MARK)), { places: w.places.map((c) => c.args.p_only_forward), placed: w.res.salesPlaced })
+  }
+
+  // ── S_RERUN ── (a re-run, a second import or a Confirm of someone already in Sales writes nothing new)
+  {
+    const stored = { id: 'AR', metadata: { minutes: 90, stayed_to_end: true, matched_by: 'email', meeting_id: MEET } }
+    const again = sPlan({ stored, tags: [C.TAGS.giveawayEligible, MARK], card: 'Stayed to End', salesCard: 'New Lead' })
+    const further = sPlan({ salesCard: 'Discovery call Scheduled' })
+    const conf = ZMm.planConfirm(sPlan({ salesCard: 'New Lead' }, 'confirmed'), null, { key: 'n:q', by: 'U1', at: NOW, rule: 'exact name' })
+    const entry = conf.plan && conf.plan.insert.metadata.confirms[0]
+    check('S_RERUN', again.sales === false && Z.attendeeWritesNothing(again) && further.sales === false && !!entry && entry.sales === false && conf.plan.sales === false,
+      { again: again.sales, nothing: Z.attendeeWritesNothing(again), further: further.sales, entry: entry && entry.sales })
+  }
+
+  // ── S_NO_CALL_TASK ── (the Sales step creates no call task: it writes positions and the marker tag only)
+  {
+    const w = await sWrite([sPlan()])
+    const tables = Array.from(new Set(w.db.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
+    check('S_NO_CALL_TASK', !tables.includes('tasks') && tables.every((t) => Z.ZOOM_WRITE_TABLES.includes(t)), { tables, placed: w.res.salesPlaced })
+  }
+
+  // ── S_STAFF ── (staff and test addresses never go to Sales; the planner asks THE rule with hub_cyy.test_emails)
+  {
+    const staff = sPlan({ staffTest: true })
+    const zi = TEXT_SRC_ZI
+    const wired = zi.includes('staffTest: isStaffTest(emailOf.get(id), { testEmails })') && zi.includes('const testEmails = readTestEmails(settings.test_emails)')
+    check('S_STAFF', staff.sales === false && Z.salesPlacement(true, { q2: 'ready_now', staffTest: true, salesCard: null }) === false && wired, { staff: staff.sales, wired })
+  }
+
+  // ── S_CONFIRM ── (a person qualified through a staff Confirm gets the same placement, recorded on the confirm)
+  {
+    const p = sPlan({}, 'confirmed')
+    const conf = ZMm.planConfirm(p, null, { key: 'n:q', by: 'U1', at: NOW, rule: 'exact name' })
+    const entry = conf.plan && conf.plan.insert.metadata.confirms[0]
+    check('S_CONFIRM', p.sales === true && !!conf.plan && conf.plan.sales === true && !!entry && entry.sales === true, { planned: p.sales, entry: entry && entry.sales })
+  }
+
+  // ── S_UNDO ── (Undo removes the Sales card only if that confirm placed it and it is still at New Lead)
+  {
+    const ent = (sales) => ({ key: 'n:q', contact_id: 'E', by: 'U1', at: NOW, rule: 'exact name', inserted: true, prev: null, tags: [], move: null, sales })
+    const row = (sales) => ({ id: 'AR', metadata: { minutes: 30, stayed_to_end: false, confirms: [ent(sales)] } })
+    const placedStill = ZMm.planUndo(row(true), 'n:q', { card: null, tags: [MARK], salesCard: 'New Lead' })
+    const movedOn = ZMm.planUndo(row(true), 'n:q', { card: null, tags: [MARK], salesCard: 'Discovery call Scheduled' })
+    const notOurs = ZMm.planUndo(row(false), 'n:q', { card: null, tags: [], salesCard: 'New Lead' })
+    const db = H.stubDb(SALES_DB, { rpc: () => ({ data: true, error: null }) })
+    const res = await Z.writeUndo(db, ORG, 'E', { outcome: 'undo', deleteId: null, restore: null, removeTags: [], cardTo: null, cardLeft: false, salesRemove: true, salesLeft: false })
+    const removes = db.calls.filter((c) => c.rpc === 'hub_pipeline_remove')
+    const pure = placedStill.salesRemove && placedStill.removeTags.includes(MARK) && !movedOn.salesRemove && movedOn.salesLeft && !movedOn.removeTags.includes(MARK)
+      && !notOurs.salesRemove && !notOurs.salesLeft
+    const wrote = removes.length === 1 && removes[0].args.p_pipeline === 'P-SALES' && res.salesRemoved === true
+    check('S_UNDO', pure && wrote, { placedStill: placedStill.salesRemove, movedOn: [movedOn.salesRemove, movedOn.salesLeft], notOurs: notOurs.salesRemove, removes: removes.map((c) => c.args.p_pipeline) })
+  }
+
+  // ── S_GUARD ── (an active route on Sales New Lead or the marker tag holds the Sales step; the rest of the write goes on)
+  {
+    const onStage = Z.salesGuard(['stage:S-NL', 'stage:OTHER'], NL), onTag = Z.salesGuard(['tag:qualified-cyy-dec-15'], NL), other = Z.salesGuard(['stage:S2', 'tag:giveaway-eligible'], NL)
+    const w = await sWrite([sPlan()], null, ['stage:S-NL'])
+    const wired = TEXT_SRC_ZI.includes('{ ...base, sales: !!salesStageId && !salesHeldBy.length }')
+    // the guard is THE route matcher (listeningRoutes, checked on its own by K_NO_ENROLL) on New Lead and the marker tag
+    const same = [['stage:S-NL', 'stage:OTHER'], ['tag:qualified-cyy-dec-15'], ['stage:S2', 'tag:giveaway-eligible']]
+      .every((k) => eq(Z.salesGuard(k, NL), K.listeningRoutes(k, [MARK], [NL])))
+    check('S_GUARD', eq(onStage, ['stage:S-NL']) && same && eq(other, []) && w.places.length === 0 && wired,
+      { onStage, onTag, other, same, places: w.places.length, wired })
+  }
+
+  // ── S_NOTETAKER ── (inbox 026: notetaker bots are not people)
+  {
+    const bots = ['read.ai meeting notes', 'Read AI', 'Otter.ai', 'OtterPilot', 'Fathom Notetaker', 'Fathom', 'Fireflies.ai Notetaker', 'Fred from Fireflies.ai',
+      'tl;dv Recorder', 'Notetaker', 'Shane’s Notetaker', 'Meeting Bot']
+    const people = ['Fred Smith', 'Jane Otter', 'Ann Abbott', 'Talbot Ray', 'Robert Lee', 'Bo Hart', 'Readie Aiken']
+    const split = ZMm.splitNotetakers([pj('17:00', '18:30', { email: null, name: 'read.ai meeting notes', line: 2 }), pj('17:00', '18:30', { email: null, name: 'Cameron Allen', line: 3 }),
+      pj('17:05', '18:30', { email: null, name: 'read.ai meeting notes', line: 4 })])
+    const g = Z.groupParticipants(split.people, { people: K.buildIndex([]), byRegistrant: new Map(), byName: new Map(), byConfirmed: new Map() }, SET.end)
+    const wired = TEXT_SRC_ZI.includes('groupParticipants(personRows, ix, end)')
+    check('S_NOTETAKER', bots.every((n) => ZMm.isNotetaker(n)) && people.every((n) => !ZMm.isNotetaker(n)) && eq(split.notetakers, ['read.ai meeting notes'])
+      && g.unmatched.length === 1 && g.unmatched[0].name === 'Cameron Allen' && wired,
+    { bots: bots.filter((n) => !ZMm.isNotetaker(n)), people: people.filter((n) => ZMm.isNotetaker(n)), notetakers: split.notetakers, unmatched: g.unmatched.map((u) => u.name) })
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

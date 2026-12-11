@@ -173,6 +173,12 @@ export interface HubCyySettings {
   auto_pull?: boolean
   /** Optional: extra staff test emails, never counted as registrants and left out of the backfill (registrations.ts isStaffTest). */
   test_emails?: string[]
+  /**
+   * Optional: emails left out of the giveaway eligible list beyond the staff and test rule: contractors (for example
+   * Defined Media) and family members, who are not on a staff domain (official rules; hub-ingest inbox 023). Absent: [].
+   * Set by a person. Read leniently (zoom-match.ts readExcludedEmails).
+   */
+  giveaway_excluded_emails?: string[]
 }
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────────────────────────────────────────
