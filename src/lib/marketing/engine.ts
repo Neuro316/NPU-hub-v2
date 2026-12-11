@@ -19,6 +19,7 @@ import { BOOKING_TOKEN, CHECKOUT_TOKEN, applyLinks, checkoutUrl, parseEntryPaywa
 import { discoveryBookingUrl, resolveCheckoutPaywall } from './checkout-link'
 import type { EmailProvider, SmsProvider } from './providers/types'
 import { campaignSendMode, holdStep, sweepHeld } from './held'
+import { liveShowLinks, planStep, readAnchor } from './live-show'
 
 export const STEP_LEASE_MINUTES = 10
 export const RETRY_MINUTES = 15
@@ -213,6 +214,15 @@ async function runOne(deps: EngineDeps, enr: any, now: Date, flagCache: Map<stri
   const { data: step } = await db.from('sequence_steps').select('*')
     .eq('sequence_id', enr.sequence_id).eq('step_order', enr.current_step).maybeSingle()
   if (!step) return { ...base, outcome: await next() }
+  // ── step columns (live-show.ts): a switched-off step, a rule nothing runs yet and a passed anchored step are never
+  //    sent; an anchored step not yet due waits for its time. Before the gate, so nothing is claimed or logged. ──
+  const anchor = step.timing === 'anchor_offset' && !testDrive ? await readAnchor(db, orgId, step.anchor_setting) : null
+  const plan = planStep(step, anchor, now, testDrive)
+  if (plan.action === 'skip') return { ...base, outcome: `skipped_${plan.reason}_${await next()}` }
+  if (plan.action === 'wait') {
+    await one(db.from('sequence_enrollments').update({ next_step_at: plan.until }).eq('id', enr.id).select('id'), 'wait for anchor')
+    return { ...base, outcome: 'waiting_anchor' }
+  }
   if (step.channel === 'wait' || step.channel === 'task') return { ...base, outcome: `${step.channel}_${await next()}` }
 
   // ── links (src/lib/marketing/links.ts). {{checkout_link}} and a campaign's entry paywall limit resolve from the
@@ -238,6 +248,11 @@ async function runOne(deps: EngineDeps, enr: any, now: Date, flagCache: Map<stri
     if (url) links[BOOKING_TOKEN] = url
     else linkProblem = linkProblem ?? 'booking_url_unset'
   }
+  // {{join_url}}, {{replay_url}}, {{booking_url}}: per person, from the campaign's live show settings (live-show.ts)
+  const live = await liveShowLinks(db, { orgId, contactId: enr.contact_id, goal: (camp as any).goal,
+    text: `${step.subject ?? ''}\n${step.body ?? ''}`, bookingUrl: () => discoveryBookingUrl(db, orgId) })
+  Object.assign(links, live.links)
+  if (live.problem) linkProblem = linkProblem ?? live.problem
 
   const channel = step.channel as 'email' | 'sms'
   note.channel = channel
