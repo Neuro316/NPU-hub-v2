@@ -35,7 +35,7 @@ export const PROPOSED_LINE: Record<string, string> = {
   ad_ctr: 'Ideal 5%+ (NP), 6%+ (WNW). Act under 3%.',
   cost_per_lead: 'Ideal $25 or less (Google NP), $5 to $11 (Meta sign-up). Act at 2x.',
   leads: 'At or above the pace set in Targets.',
-  speed_to_lead: 'Ideal under 1 hour on workdays. Act over 24 hours.',
+  speed_to_lead: 'Ideal under 1 hour on workdays. Act over 10 hours.',
   lead_to_booked_rate: 'Ideal 20%+. Act under 10%.',
   webinar_show_rate: 'Ideal 40%+.',
   show_rate: 'Ideal 60%+. Act under 40%.',

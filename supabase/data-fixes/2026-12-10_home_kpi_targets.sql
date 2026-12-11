@@ -1,4 +1,5 @@
 -- 2026-12-10_home_kpi_targets.sql  (data fix, not a migration)
+-- APPLIED Dec 10 2026, nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm), on Shane's go at 6:53 PM CST; read-back identical on both.
 --
 -- STATUS: PROPOSED, NOT RUN. Every statement below is commented out, so this file runs nothing on its own.
 -- Shane or Cameron gives the go in the Hub chat; the Hub chat runs the COUNT, then the FIX (uncommented), nonprod first

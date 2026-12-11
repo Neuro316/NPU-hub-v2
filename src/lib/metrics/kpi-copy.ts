@@ -37,7 +37,7 @@ export const KPI_COPY: Record<string, KpiCopy> = {
     name: 'Speed to lead',
     why: 'Interest fades fast. The first person to reply is usually the one who gets the call.',
     ideal: 'Under 1 hour on workdays.',
-    bad: 'Over 24 hours. The Hub already opens a task for these.',
+    bad: 'Over 10 hours. The Hub already opens a task for these.',
     decision: 'Who covers the inbox and phone, especially on travel days. Turn on an automatic first text if needed.',
     source: 'Speed to lead (Growth Dashboard, Acquisition).',
     tab: 'acquisition',
