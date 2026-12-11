@@ -594,13 +594,14 @@ export default function ImportPage() {
               <Blocked routes={aPrev.blocked_by} />
               <SalesLine s={aPrev.sales} />
               <CallTasksLine c={aPrev.call_tasks} />
+              {aPrev.notetakers?.length > 0 && <div className="text-sm text-gray-700">Notetakers left out: {aPrev.notetakers.length} ({aPrev.notetakers.join(', ')}). They are not people, so they are in no count, not attended and not eligible.</div>}
               {aPrev.report_end && <div className="text-xs text-gray-500">Report end (open joins close here): {new Date(aPrev.report_end).toLocaleString()}. Drawing time: {aPrev.drawing_time ? new Date(aPrev.drawing_time).toLocaleString() : 'not set'}.</div>}
               {as && (
                 <Tiles items={[
                   ['Participants read', as.participantsRead], ['People', as.people], ['By email', as.matchedByEmail], ['By registrant', as.matchedByRegistrant],
                   ['By name', as.matchedByName], ['Confirmed by staff', as.matchedByConfirmed ?? 0], ['Unmatched', as.unmatched], ['Attended', as.attended],
                   ['Stayed to end', as.stayedToEnd], ['Giveaway eligible', as.eligible], ['Rows upgraded', as.upgrades], ['Already done', as.alreadyDone],
-                  ['To Sales New Lead', as.salesToPlace ?? 0],
+                  ['To Sales New Lead', as.salesToPlace ?? 0], ['Notetakers left out', as.notetakers ?? 0],
                 ]} />
               )}
               {as && as.attended > 0 && as.alreadyDone === as.attended && <div className="text-sm text-gray-700">Every attendee is already recorded. Writing again would write nothing.</div>}

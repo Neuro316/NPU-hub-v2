@@ -24,7 +24,7 @@
 // SALES NEW LEAD (inbox 025): participants_write and participants_confirm place each qualified attendee in the Sales
 // Pipeline at New Lead, forward only, with the marker tag, in the same write (zoom-import.ts). A route on New Lead or the
 // marker tag holds that step only (sales.held_by). The call-task step below is unchanged: hub_cyy.call_assignee_email is
-// empty, so it creates no task.
+// empty, so it creates no task. Notetaker bots are left out of every count and listed by display name (inbox 026).
 // NEVER matches automatically: a suggestion is written only by participants_confirm. Nothing here draws a winner.
 // A nonprod server accepts meeting_id in the body (digits) to test on a past meeting; production always uses hub_cyy.
 // The meeting id is always hub_cyy.meeting_id, read at run time.
@@ -200,11 +200,11 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     const view = { environment, meeting_id: meeting, source, hash, headers, skipped: skippedLines, problem: plan.problem,
       problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null, blocked_by: plan.blockedBy, summary: plan.summary,
       warnings: plan.warnings, report_end: plan.end, drawing_time: settings.drawing_time, unmatched: plan.unmatched,
-      suggestions, confirmed, chat_used: !!chatText, eligible_now: listNow.rows.length,
+      suggestions, confirmed, chat_used: !!chatText, eligible_now: listNow.rows.length, notetakers: plan.notetakers,
       sales: { problem: plan.salesProblem, problem_text: plan.salesProblem ? PROBLEMS[plan.salesProblem] : null, held_by: plan.salesHeldBy,
         to_place: plan.summary.salesToPlace, held: plan.summary.salesHeld },
       registrants: plan.registrants.map((r) => ({ id: r.id, name: nameOf.get(r.id) ?? '', email: r.email })) }
-    console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} suggested=${Object.keys(suggestions).length} attended=${plan.summary.attended} sales=${plan.summary.salesToPlace} sales_held=${plan.summary.salesHeld} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
+    console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} notetakers=${plan.summary.notetakers} suggested=${Object.keys(suggestions).length} attended=${plan.summary.attended} sales=${plan.summary.salesToPlace} sales_held=${plan.summary.salesHeld} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
     // the people this write marks attended: the call-task step treats them as attended in the preview
     const attendedNow = plan.plans.filter((p) => p.attended && p.contactId).map((p) => p.contactId as string)
     if (action === 'participants_preview') {

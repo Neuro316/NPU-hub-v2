@@ -205,6 +205,8 @@
 //                 so; a New Lead card the confirm did not place is never touched
 //   S_GUARD       (inbox 025) an active route on the New Lead stage or the marker tag holds the Sales step (the writer places
 //                 nobody), while the rest of the attendance write is not blocked by it
+//   S_NOTETAKER   (inbox 026) notetaker bots (Read AI, Otter, Fathom, Fireflies, tl;dv, "... Notetaker", "... Bot") are left
+//                 out before matching, so they are never unmatched, attended or eligible; real names are kept
 //   M_NO_AUTO     (inbox 023) a suggestion never matches by itself: a display name that only a suggestion rule fits
 //                 (first name + last initial, unique first name) stays unmatched in the import; the route writes
 //                 attendance only from participants_write and, for one person, from participants_confirm after planConfirm
@@ -310,7 +312,8 @@
 //   confirm-skips-sales        a confirmed attendee is never planned for Sales                {S_CONFIRM}
 //   undo-removes-other-sales-card  Undo removes a New Lead card the confirm did not place     {S_UNDO}
 //   route-guard-bypassed-for-sales  a route on New Lead or the marker tag holds nothing       {S_GUARD}
-// TAMPER=1 reddens the sum (76).
+//   notetaker-counted-as-person  no display name is a notetaker                               {S_NOTETAKER}
+// TAMPER=1 reddens the sum (77).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -397,6 +400,7 @@ const TAMPERS = {
   'confirm-skips-sales': [[ZI, '  const sales = !!s.sales && salesPlacement(true, f)', "  const sales = !!s.sales && person.matchedBy !== 'confirmed' && salesPlacement(true, f)"]],
   'undo-removes-other-sales-card': [[ZMF, '  const salesRemove = entry.sales === true && now.salesCard === SALES_NEW_LEAD', '  const salesRemove = now.salesCard === SALES_NEW_LEAD']],
   'route-guard-bypassed-for-sales': [[ZI, '  return listeningRoutes(routeKeys, [QUALIFIED_MARKER_TAG], [newLeadStageId])', '  return []']],
+  'notetaker-counted-as-person': [[ZMF, '  return NOTETAKER.test(normText(display))', '  return false']],
   'webhook-staff-imported': [[KW, "  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null", '  return null']],
   'profile-id-none-collides': [[KW, "    if (f === 'profile_id' && notAProfileId(asText(v))) continue\n", '']],
   'suggestion-auto-matched': [[ZI, "  if (confirmed) return { contactId: confirmed, by: 'confirmed' }\n",
@@ -436,7 +440,7 @@ const RED_OF = {
   'lookback-ignored': ['D_LOOKBACK'], 'fill-in-overwrites': ['O_FILL'],
   'qualified-not-in-sales': ['S_QUALIFIED'], 'unqualified-in-sales': ['S_UNQUAL'], 'sales-moved-back': ['S_FORWARD'], 'rerun-places-twice': ['S_RERUN'],
   'call-task-created': ['S_NO_CALL_TASK'], 'staff-in-sales': ['S_STAFF'], 'confirm-skips-sales': ['S_CONFIRM'],
-  'undo-removes-other-sales-card': ['S_UNDO'], 'route-guard-bypassed-for-sales': ['S_GUARD'],
+  'undo-removes-other-sales-card': ['S_UNDO'], 'route-guard-bypassed-for-sales': ['S_GUARD'], 'notetaker-counted-as-person': ['S_NOTETAKER'],
   'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
   'suggestion-auto-matched': ['M_NO_AUTO'], 'confirm-writes-other-rows': ['M_CONFIRM_SAME'], 'confirm-twice-writes-twice': ['M_CONFIRM_ONCE'],
   'ambiguous-name-preselected': ['M_AMBIGUOUS'], 'pronoun-or-device-not-stripped': ['M_NORMALISE'],
@@ -470,7 +474,7 @@ for (const rel of [OS_ROUTE, OS_CARD, OS_HOST, ZR, ZPAGE]) {
   }
   TEXT[rel] = src
 }
-// the zoom-import source as compiled (tampers applied), for the Sales wiring checks (inbox 025)
+// the zoom-import source as compiled (tampers applied), for the Sales and notetaker wiring checks (inbox 025, 026)
 let TEXT_SRC_ZI = fs.readFileSync(path.join(H.ROOT, 'src', ZI), 'utf8').replace(/\r\n/g, '\n')
 for (const t of active) for (const [file, from, to] of TAMPERS[t]) if (file === ZI) TEXT_SRC_ZI = TEXT_SRC_ZI.split(from).join(to)
 const load = H.install(out)
@@ -2070,7 +2074,7 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     check('K_PROFILE_NONE', idsOk && planOk, { ids, lead: b0 && b0.leadEvent && b0.leadEvent.external_id, problem: plan && plan.problem })
   }
 
-  // ══ inbox 025: qualified attendees to the Sales Pipeline at New Lead ══
+  // ══ inbox 025: qualified attendees to the Sales Pipeline at New Lead; inbox 026: notetakers are not people ══
   const NL = 'S-NL', MARK = Z.QUALIFIED_MARKER_TAG
   const SALES_DB = { ...CYY_DB,
     pipelines: [...CYY_DB.pipelines, { id: 'P-SALES', legacy_key: 'default', name: 'Sales Pipeline', position: 0, org_id: ORG }],
@@ -2176,6 +2180,20 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
       .every((k) => eq(Z.salesGuard(k, NL), K.listeningRoutes(k, [MARK], [NL])))
     check('S_GUARD', eq(onStage, ['stage:S-NL']) && same && eq(other, []) && w.places.length === 0 && wired,
       { onStage, onTag, other, same, places: w.places.length, wired })
+  }
+
+  // ── S_NOTETAKER ── (inbox 026: notetaker bots are not people)
+  {
+    const bots = ['read.ai meeting notes', 'Read AI', 'Otter.ai', 'OtterPilot', 'Fathom Notetaker', 'Fathom', 'Fireflies.ai Notetaker', 'Fred from Fireflies.ai',
+      'tl;dv Recorder', 'Notetaker', 'Shane’s Notetaker', 'Meeting Bot']
+    const people = ['Fred Smith', 'Jane Otter', 'Ann Abbott', 'Talbot Ray', 'Robert Lee', 'Bo Hart', 'Readie Aiken']
+    const split = ZMm.splitNotetakers([pj('17:00', '18:30', { email: null, name: 'read.ai meeting notes', line: 2 }), pj('17:00', '18:30', { email: null, name: 'Cameron Allen', line: 3 }),
+      pj('17:05', '18:30', { email: null, name: 'read.ai meeting notes', line: 4 })])
+    const g = Z.groupParticipants(split.people, { people: K.buildIndex([]), byRegistrant: new Map(), byName: new Map(), byConfirmed: new Map() }, SET.end)
+    const wired = TEXT_SRC_ZI.includes('groupParticipants(personRows, ix, end)')
+    check('S_NOTETAKER', bots.every((n) => ZMm.isNotetaker(n)) && people.every((n) => !ZMm.isNotetaker(n)) && eq(split.notetakers, ['read.ai meeting notes'])
+      && g.unmatched.length === 1 && g.unmatched[0].name === 'Cameron Allen' && wired,
+    { bots: bots.filter((n) => !ZMm.isNotetaker(n)), people: people.filter((n) => ZMm.isNotetaker(n)), notetakers: split.notetakers, unmatched: g.unmatched.map((u) => u.name) })
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))

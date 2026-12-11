@@ -36,7 +36,7 @@ import { cyyPipeline, forwardMove, moveForward } from '@/lib/pipelines/live-show
 import { loadPipelines, placeContact, removeFromPipeline, type PipelineRef } from '@/lib/pipelines/positions'
 import type { ZoomRegistrantRow, ZoomParticipantRow } from '@/lib/ads/zoom'
 import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill, readTestEmails, isStaffTest } from '@/lib/ads/registrations'
-import { confirmsOf, giveawayExclusion, readExcludedEmails, SALES_NEW_LEAD as NEW_LEAD, SALES_MARKER, type ExclusionRule, type Registrant, type UndoPlan } from '@/lib/ads/zoom-match'
+import { confirmsOf, giveawayExclusion, readExcludedEmails, splitNotetakers, SALES_NEW_LEAD as NEW_LEAD, SALES_MARKER, type ExclusionRule, type Registrant, type UndoPlan } from '@/lib/ads/zoom-match'
 import { routeStage } from '@/lib/bookings/placement'
 
 /** Tables these imports write, and RPCs they call. Nothing else. */
@@ -606,12 +606,14 @@ export interface ParticipantSummary {
   salesToPlace: number
   /** qualified attendees the Sales step holds (a route listens on New Lead or the marker tag) */
   salesHeld: number
+  /** notetaker bots left out of every count (inbox 026) */
+  notetakers: number
 }
 
 export function summariseParticipants(read: number, skipped: number, plans: AttendeePlan[], unmatched: Unmatched[]): ParticipantSummary {
   const s: ParticipantSummary = { participantsRead: read, rowsSkipped: skipped, people: plans.length + unmatched.length, matchedByEmail: 0,
     matchedByRegistrant: 0, matchedByName: 0, matchedByConfirmed: 0, unmatched: unmatched.length, attended: 0, stayedToEnd: 0, eligible: 0, upgrades: 0,
-    newAttendedRows: 0, cardsToMove: 0, alreadyDone: 0, salesToPlace: 0, salesHeld: 0 }
+    newAttendedRows: 0, cardsToMove: 0, alreadyDone: 0, salesToPlace: 0, salesHeld: 0, notetakers: 0 }
   for (const p of plans) {
     if (p.matchedBy === 'email') s.matchedByEmail++; else if (p.matchedBy === 'registrant') s.matchedByRegistrant++
     else if (p.matchedBy === 'confirmed') s.matchedByConfirmed++; else s.matchedByName++
@@ -646,6 +648,8 @@ export interface ParticipantPlan {
   salesProblem: string | null
   /** active routes on the New Lead stage or the marker tag: the Sales step is held (the rest of the write goes on) */
   salesHeldBy: string[]
+  /** notetaker bots' display names, left out of people, unmatched, attended and eligible */
+  notetakers: string[]
 }
 
 /**
@@ -655,11 +659,13 @@ export interface ParticipantPlan {
 export async function planParticipantImport(db: SupabaseClient, orgId: string, settings: HubCyySettings, rows: PRow[], skipped: number,
   opts: { confirm?: { key: string; contactId: string } } = {}): Promise<ParticipantPlan> {
   const empty = (problem: string): ParticipantPlan => ({ plans: [], unmatched: [], summary: summariseParticipants(rows.length, skipped, [], []), end: null,
-    warnings: [], blockedBy: [], problem, registrants: [], stored: new Map(), salesStageId: null, salesProblem: null, salesHeldBy: [] })
+    warnings: [], blockedBy: [], problem, registrants: [], stored: new Map(), salesStageId: null, salesProblem: null, salesHeldBy: [], notetakers: [] })
   const pipelines = await loadPipelines(db, orgId)
   const cyy = cyyPipeline(pipelines)
   if (!cyy) return empty('pipeline_missing')
   if (!rows.length) return empty('no_rows')
+  // notetaker bots are not people: out before anything is matched or counted (their joins still set the report's end)
+  const { people: personRows, notetakers } = splitNotetakers(rows)
   const { end, noLeaveTimes } = reportEnd(rows)
   if (!end) return empty('no_rows')
 
@@ -677,7 +683,7 @@ export async function planParticipantImport(db: SupabaseClient, orgId: string, s
   for (const r of meetingRows) for (const c of confirmsOf(r.metadata)) byConfirmed.set(c.key, r.contact_id)
   if (opts.confirm) byConfirmed.set(opts.confirm.key, opts.confirm.contactId)
   const ix: ParticipantIndex = { people: buildIndex(contacts), byRegistrant, byName: nameIndex(contacts), byConfirmed }
-  const { people, unmatched } = groupParticipants(rows, ix, end)
+  const { people, unmatched } = groupParticipants(personRows, ix, end)
 
   const warnings: string[] = []
   if (noLeaveTimes) warnings.push('no_leave_times')
@@ -717,8 +723,8 @@ export async function planParticipantImport(db: SupabaseClient, orgId: string, s
   const blockedBy = listeningRoutes(routeKeys, [TAGS.giveawayEligible], ATTENDANCE_STAGES.map((n) => cyy.stages.get(n)!.id))
   const registrants: Registrant[] = contacts.filter((c) => (c.tags ?? []).includes(TAGS.campaign))
     .map((c) => ({ id: c.id, first_name: c.first_name ?? null, last_name: c.last_name ?? null, email: c.email ?? null }))
-  const summary = { ...summariseParticipants(rows.length, skipped, plans, unmatched), salesHeld }
-  return { plans, unmatched, summary, end, warnings, blockedBy, problem: null, registrants, stored, salesStageId, salesProblem, salesHeldBy }
+  const summary = { ...summariseParticipants(rows.length, skipped, plans, unmatched), salesHeld, notetakers: notetakers.length }
+  return { plans, unmatched, summary, end, warnings, blockedBy, problem: null, registrants, stored, salesStageId, salesProblem, salesHeldBy, notetakers }
 }
 
 /** This meeting's attended rows (id, contact, metadata). Reads only. */

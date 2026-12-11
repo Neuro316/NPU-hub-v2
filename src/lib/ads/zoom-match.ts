@@ -13,6 +13,9 @@
 //   CONFIRM      planConfirm turns the import's own plan for that person into the confirm's plan: the same attended row,
 //                minutes, stayed to end, giveaway tag and card move, plus one entry in the attended row's
 //                metadata.confirms (who, when, the rule, and what it wrote). planUndo removes exactly that.
+//   NOTETAKERS   isNotetaker: meeting notetaker bots (Read AI, Otter, Fathom, Fireflies, tl;dv, any "... Notetaker" or
+//                "... Bot") are not people: left out of people, unmatched, attended, stayed to end and the eligible list,
+//                and shown as their own count (inbox 026).
 //   ELIGIBLE     giveawayExclusion: who the eligible list leaves out (staff and test addresses by isStaffTest, and
 //                hub_cyy.giveaway_excluded_emails for contractors and family). The list picks nothing: the Hub never
 //                draws the winner (Cameron, Dec 4 2026).
@@ -176,6 +179,26 @@ export function suggestionsFor(unmatched: OpenParticipant[], registrants: Regist
     if (list.length) out[u.key] = list
   }
   return out
+}
+
+// ─── Notetakers ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Notetaker bots by their normalised display name (normText). "fred" counts only with "fireflies" (Fred is a person's name). */
+const NOTETAKER = /\b(?:read ai|readai|meeting notes|otter ai|otterpilot|fathom|fireflies|tl dv|tldv|notetaker|note taker)\b|^otter$|\bbot$/
+
+/** Pure: a meeting notetaker bot, by display name. */
+export function isNotetaker(display: string | null | undefined): boolean {
+  return NOTETAKER.test(normText(display))
+}
+
+/** Pure: the report's rows without the notetakers' joins, and the notetakers' display names (once each, as shown). */
+export function splitNotetakers<R extends { name: string | null }>(rows: R[]): { people: R[]; notetakers: string[] } {
+  const people: R[] = [], names = new Map<string, string>()
+  for (const r of rows) {
+    if (isNotetaker(r.name)) { const k = normText(r.name); if (!names.has(k)) names.set(k, String(r.name ?? '').trim()) }
+    else people.push(r)
+  }
+  return { people, notetakers: Array.from(names.values()) }
 }
 
 // ─── Confirm and undo ───────────────────────────────────────────────────────────────────────────────────────────
