@@ -30,7 +30,7 @@ import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spen
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
 import { webinarEntry } from '@/lib/ads/webinar-entry'
-import { signupHooksOf, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
+import { signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
   outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE,
