@@ -7,8 +7,8 @@
 //     for a lead the webhook /api/intake/meta did not deliver.
 // The same planners and writers as the staff buttons on /ads/import, through src/lib/ads/registrant-feed.ts: a repeat
 // writes nothing, first touch is never overwritten, a route listening on what it writes holds the write back. Never
-// needs the typed PRODUCTION word; refuses on an unknown Supabase project. Never sends, never opens a call task, never
-// enrolls. Klaviyo arrives by its own webhook (/api/webhooks/klaviyo-cyy).
+// needs the typed PRODUCTION word; refuses on an unknown Supabase project. Never sends, never opens a call task; it
+// enrolls only through an SMS marketing grant (cyy-sms-enroll.ts, inbox 023). Klaviyo arrives by its own webhook (/api/webhooks/klaviyo-cyy).
 //
 // Auth: fails closed (src/lib/cron-auth.ts). /api/cron is outside the session middleware, so this check is the only
 // gate. Records every run in job_runs (job cyy-registrants). Logs counts only.

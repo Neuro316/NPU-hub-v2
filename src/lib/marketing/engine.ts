@@ -119,9 +119,49 @@ export async function advance(db: SupabaseClient, enr: any, now: Date, noDelay =
 /** A campaign send left 'sending' this long had its outcome lost (a crash after the provider call). */
 export const STUCK_SEND_MINUTES = 30
 
-export async function processCampaignSteps(deps: EngineDeps, limit = 25): Promise<StepOutcome[]> {
+/** One run takes due enrollments in batches of this many, batch after batch, until none is due or the budget is spent (inbox 023). */
+export const RUN_BATCH = 25
+/** Wall-clock budget of one run: a new batch starts only inside it, so a run ends well inside the cron route's maxDuration (60 s). */
+export const RUN_BUDGET_MS = 35_000
+/** Enrollments of one batch run side by side, this many at a time, never two of the same person at once. */
+export const RUN_CONCURRENCY = 5
+/** Steps one enrollment may move through in one run: a step passed without a send goes straight on, at most this often. */
+export const MAX_STEPS_PER_RUN = 20
+/**
+ * Outcomes that sent nothing and need no wait, after which the enrollment's next step runs in the same run: a new
+ * enrollment's step 0 (enroll() starts at 0; no step has that order), a switched-off step, a rule nothing runs yet, a
+ * repeat and a passed anchored step (live-show.ts planStep). Nothing else goes straight on: a send, a gate decision, a
+ * wait, a wait or task step, an error or the end of the sequence each ends the enrollment's turn. The next step still
+ * runs only when it is due now, so a delay step waits its delay.
+ */
+export const PASS_THROUGH = /^(advanced|skipped_(inactive|rules_unsupported|repeat_unsupported|anchor_passed)_advanced)$/
+
+export interface RunOptions {
+  batch?: number
+  budgetMs?: number
+  /** wall clock in ms, for the budget (the harness passes its own) */
+  clock?: () => number
+}
+
+const DUE_COLUMNS = 'id, sequence_id, contact_id, current_step, next_step_at, campaign_enrollment_id'
+
+/** Pure: a batch split into groups run one after another, each at most `width` wide and never holding one person twice. */
+export function waves<T extends { contact_id: string }>(rows: T[], width: number): T[][] {
+  const out: T[][] = []
+  for (const r of rows) {
+    const w = out.find((g) => g.length < width && !g.some((x) => x.contact_id === r.contact_id))
+    if (w) w.push(r); else out.push([r])
+  }
+  return out
+}
+
+export async function processCampaignSteps(deps: EngineDeps, opts: RunOptions = {}): Promise<StepOutcome[]> {
   const { db } = deps
   const now = deps.now()
+  const clock = opts.clock ?? Date.now
+  const started = clock()
+  const batch = opts.batch ?? RUN_BATCH
+  const budget = opts.budgetMs ?? RUN_BUDGET_MS
   // ── reaper: a send stuck in 'sending' may or may not have gone out. It is recorded as
   //    outcome_unknown and never retried, so nobody can receive it twice. ──
   const { data: reaped } = await db.from('message_sends')
@@ -131,32 +171,67 @@ export async function processCampaignSteps(deps: EngineDeps, limit = 25): Promis
   // a held step (held.ts) whose person has left the campaign can no longer be sent
   await sweepHeld(db, now).catch(() => 0)
 
-  const { data: due, error } = await db.from('sequence_enrollments')
-    .select('id, sequence_id, contact_id, current_step, next_step_at, campaign_enrollment_id')
-    .eq('status', 'active').not('campaign_enrollment_id', 'is', null)
-    .lte('next_step_at', now.toISOString()).order('next_step_at', { ascending: true }).limit(limit)
-  if (error) throw new Error(`due enrollments read failed: ${error.code ?? 'unknown'}`)
-
   const out: StepOutcome[] = []
   const flagCache = new Map<string, Flags>()
-  for (const enr of due ?? []) {
+  // An enrollment is taken at most once per run: whatever it did, its next turn is the next run (a delay step waits its
+  // delay, a test drive moves one step per run). A row this run moved can be due again (next_step_at = now) and tie with
+  // rows not yet taken, so each read asks for `seen` more rows than a batch: the batch is filled whatever the order.
+  const seen = new Set<string>()
+  for (let first = true; clock() - started < budget; first = false) {
+    const want = batch + seen.size
+    const { data: due, error } = await db.from('sequence_enrollments').select(DUE_COLUMNS)
+      .eq('status', 'active').not('campaign_enrollment_id', 'is', null)
+      .lte('next_step_at', now.toISOString()).order('next_step_at', { ascending: true }).limit(want)
+    if (error) {
+      if (first) throw new Error(`due enrollments read failed: ${error.code ?? 'unknown'}`)
+      console.error(`[engine] due enrollments read failed after ${out.length} outcomes: ${error.code ?? 'unknown'}`)
+      break
+    }
+    const fresh = (due ?? []).filter((e: any) => !seen.has(e.id))
+    const take = fresh.slice(0, batch)
+    if (!take.length) break
+    for (const e of take) seen.add(e.id)
+    for (const group of waves(take, RUN_CONCURRENCY)) {
+      const rs = await Promise.all(group.map((enr) => runEnrollment(deps, enr, now, flagCache)))
+      for (const r of rs) out.push(...r)
+    }
+    if ((due ?? []).length < want && fresh.length <= batch) break
+  }
+  return out
+}
+
+/**
+ * One enrollment's turn in a run: its due step, and then, while that step passed without a send (PASS_THROUGH) and the
+ * next one is due now, the next, each under its own lease, at most MAX_STEPS_PER_RUN steps. A test drive moves one step.
+ */
+async function runEnrollment(deps: EngineDeps, first: any, now: Date, flagCache: Map<string, Flags>): Promise<StepOutcome[]> {
+  const { db } = deps
+  const res: StepOutcome[] = []
+  let enr = first
+  for (let i = 0; i < MAX_STEPS_PER_RUN; i++) {
     // ── lease: only the run that moves next_step_at owns this enrollment ──
     const { data: leased } = await db.from('sequence_enrollments')
       .update({ next_step_at: minutes(now, STEP_LEASE_MINUTES) })
       .eq('id', enr.id).eq('next_step_at', enr.next_step_at).eq('status', 'active').select('id')
-    if ((leased?.length ?? 0) !== 1) { out.push({ enrollment: enr.id, step: enr.current_step, outcome: 'not_leased' }); continue }
+    if ((leased?.length ?? 0) !== 1) { res.push({ enrollment: enr.id, step: enr.current_step, outcome: 'not_leased' }); break }
     const note: TestNote = { testDrive: false }
+    let r: StepOutcome
     try {
-      const r = await runOne(deps, enr, now, flagCache, note)
-      out.push(r)
+      r = await runOne(deps, enr, now, flagCache, note)
+      res.push(r)
       if (note.testDrive) await recordTestStep(db, note, r, now)
     } catch (e: any) {
       console.error(`[engine] enrollment=${enr.id} step=${enr.current_step} threw ${e?.name ?? 'Error'}: ${String(e?.message ?? '').slice(0, 200)}`)
-      out.push({ enrollment: enr.id, step: enr.current_step, outcome: 'error' })
+      res.push({ enrollment: enr.id, step: enr.current_step, outcome: 'error' })
       // the lease expires and the step is retried; the claim and the reaper stop a double send
+      break
     }
+    if (note.testDrive || !PASS_THROUGH.test(r.outcome)) break
+    const { data: nxt, error } = await db.from('sequence_enrollments').select(DUE_COLUMNS).eq('id', enr.id).eq('status', 'active').maybeSingle()
+    if (error || !nxt || !nxt.next_step_at || new Date(nxt.next_step_at).getTime() > now.getTime()) break
+    enr = nxt
   }
-  return out
+  return res
 }
 
 /**

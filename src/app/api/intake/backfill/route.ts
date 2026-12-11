@@ -18,7 +18,7 @@
 //   sources   any of 'klaviyo', 'zoom', 'meta' (default all three; klaviyo needs klaviyo_csv)
 //   meta_since  YYYY-MM-DD, default 2026-12-04
 // A second run writes nothing twice (each registration record is found by its source id). NEVER SENDS: no call task, no
-// email, no SMS, no enrollment (registrant-feed.ts imports none of that code; a listening route holds the write back).
+// email, no SMS, no enrollment except an SMS marketing grant's (cyy-sms-enroll.ts, inbox 023; a listening route holds the write back).
 // Logs carry counts and codes only.
 import { NextRequest, NextResponse } from 'next/server'
 import { randomBytes } from 'node:crypto'

@@ -24,7 +24,8 @@
 // answered 200 {"skipped":"staff_test"} before planning, and writes nothing: no contact, record, tag, card or consent.
 // While an active campaign route listens on a tag or stage this writes, nothing is written and the
 // answer is 409 held, so nothing ever enrolls from here; the sign-up is picked up by the CSV import once the route is off.
-// Never sends, never opens a call task, never enrolls. An unknown Supabase project never writes (503).
+// Never sends and never opens a call task. It enrolls in one case only (inbox 023): an SMS marketing grant from the
+// text box enrolls the contact in the text campaign named by hub_cyy.sms_campaign_id (cyy-sms-enroll.ts). An unknown Supabase project never writes (503).
 // Logs carry counts and codes only: never the body, a name, an email, a phone or an answer.
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabase } from '@/lib/supabase'
@@ -82,9 +83,9 @@ export async function POST(req: NextRequest) {
     }
     const r = await writeImport(db, org.orgId, plan, null)
     const outcome = r.contactsCreated ? 'created' : r.leadEvents ? 'registered' : r.rowsUnchanged ? 'duplicate' : 'updated'
-    console.info(`${TAG} outcome=${outcome} created=${r.contactsCreated} attribution=${r.attributionRows} lead=${r.leadEvents} tags=${r.tagsAdded} consent=${r.consentGrants} card=${r.cardsPlaced} errors=${r.errors.map((e) => `${e.step}:${e.code}`).join(',') || 'none'}`)
+    console.info(`${TAG} outcome=${outcome} enrolled=${r.smsEnrolled} created=${r.contactsCreated} attribution=${r.attributionRows} lead=${r.leadEvents} tags=${r.tagsAdded} consent=${r.consentGrants} card=${r.cardsPlaced} errors=${r.errors.map((e) => `${e.step}:${e.code}`).join(',') || 'none'}`)
     if (r.errors.length) return NextResponse.json({ error: 'partial', outcome }, { status: 500 })
-    return NextResponse.json({ ok: true, outcome })
+    return NextResponse.json({ ok: true, outcome, enrolled: r.smsEnrolled })
   } catch (e) {
     console.error(`${TAG} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'failed' }, { status: 500 })
