@@ -9,7 +9,8 @@
 //                never backward when the route says so; store the answers; timeline entry
 //   later runs   a new time (reschedule) or a cancellation rewrites the stored booking
 //                and adds a timeline entry. A cancellation never moves the stage.
-//   completed    once the call's end has passed and it was held (confirmed or arrived), the
+//   completed    once the call's end has passed and it was held (confirmed or arrived; a confirmed Zoom call
+//                once its Zoom verdict is held, src/lib/bookings/attendance.ts), the
 //                contact moves forward to the type's completed stage in the same pipeline
 //                (org_settings 'booking_completed_stages'), once, with a timeline entry
 //   answers      phone and "how did you hear about us" fill the contact's field only where
@@ -27,6 +28,7 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 import { answerFill, answerList, bookingComplete, completedStageFor, placementOf, routeStage, type Pipeline, type Placement } from './placement'
 import { parseConfig, parseTypeRoutes } from '@/lib/lifecycle/rules'
+import { attendanceGate, loadAttendanceFacts } from './attendance'
 import {
   BOOKING_ATTRIBUTION_SOURCE, LATEST_SELECT, discoveryTypeIds, planBookingTouch, readBookingTouch, writeBookingTouch,
 } from '@/lib/ads/booking-attribution'
@@ -285,6 +287,8 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
     return completedByOrg.get(orgId)
   }
   const now = new Date()
+  // a confirmed Zoom call waits for its Zoom verdict before it counts as held (inbox 021, Shane Dec 11 2026)
+  const attendance = await loadAttendanceFacts(db, (bookings as Booking[]).filter(b => b.status === 'confirmed').map(b => b.id))
 
   for (const b of bookings as Booking[]) {
     if (Date.now() > deadline) break
@@ -318,7 +322,7 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
 
         // the call has been held: forward to the type's completed stage, once
         const doneStage = completedStageFor(await completedFor(b.org_id), b.appointment_type_id)
-        if (doneStage && contactId && bookingComplete(b, now)) {
+        if (doneStage && contactId && bookingComplete(b, now, attendanceGate(b, attendance.get(b.id), now.getTime()))) {
           const { data: seen, error: tErr } = await db.from('contact_timeline').select('id')
             .eq('contact_id', contactId).eq('event_type', 'booking_completed').eq('source_id', b.id).limit(1)
           if (tErr) throw new Error(`completed check ${tErr.code ?? 'unknown'}`)
