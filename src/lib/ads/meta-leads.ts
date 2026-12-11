@@ -11,6 +11,8 @@
 // route rule (listeningRoutes), the card (forwardMove, placeContact) and the call-task step (planCallTasks,
 // writeCallTasks).
 //
+// ONE EXCEPTION (hub-campaigns inbox 023): a recorded SMS marketing grant on a Choose Your Year form enrolls the contact
+// in the text campaign named by hub_cyy.sms_campaign_id, through cyy-sms-enroll.ts only. Otherwise:
 // NEVER SENDS, NEVER ENROLLS: writes only META_WRITE_TABLES and META_WRITE_RPCS (and, through the call-task step, its
 // tasks). No enroll, send or entry-event code. A tag add or a card placement that an active campaign route listens on
 // is held back and recorded on the lead row (metadata.stage_move_skipped, listed on /ads/calls); the rows are always
@@ -35,6 +37,7 @@ import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 import { readLead, readForm, listFormLeads, type GraphLead, type GraphForm } from '@/lib/ads/meta'
 import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
+import { cyySmsEnroller, isSmsMarketingGrant } from '@/lib/ads/cyy-sms-enroll'
 
 /** Tables this module writes, and RPCs it calls. Nothing else (the call-task step writes tasks, CALL_WRITE_TABLES). */
 export const META_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -533,13 +536,16 @@ export interface MetaWriteResult {
   alreadyStored: number
   /** the contacts of Choose Your Year leads written (the call-task step runs on them) */
   cyyContactIds: string[]
+  /** contacts enrolled in the Choose Your Year text campaign after their SMS grant (cyy-sms-enroll.ts, inbox 023) */
+  smsEnrolled: number
   errors: Array<{ lead: string; step: string; code: string }>
 }
 
 /** Writes the plans, lead by lead. A lead that fails one step records the error; the rest continue. */
 export async function writeMetaPlans(db: SupabaseClient, ctx: MetaContext, plans: MetaPlan[], items: LeadInput[], actor: string | null,
   run: RunStamp | null = null): Promise<MetaWriteResult> {
-  const res: MetaWriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, leadsFilled: 0, cardsPlaced: 0, alreadyStored: 0, cyyContactIds: [], errors: [] }
+  const res: MetaWriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, leadsFilled: 0, cardsPlaced: 0, alreadyStored: 0, cyyContactIds: [], smsEnrolled: 0, errors: [] }
+  const enrollAfterSmsGrant = cyySmsEnroller(db, ctx.orgId)
   const byId = new Map(items.map((i) => [i.mapped.lead.lead_id, i]))
   for (const p of plans) {
     if (p.duplicate) { res.alreadyStored++; continue }
@@ -580,6 +586,8 @@ export async function writeMetaPlans(db: SupabaseClient, ctx: MetaContext, plans
       if (run) args.p_evidence = { ...(args.p_evidence as Record<string, unknown>), run_id: run.id }
       const { error } = await db.rpc('record_consent', args)
       if (error) err(`consent_${g.channel}`, error); else { res.consentGrants++; consentWrote++ }
+      // a Choose Your Year form's SMS box ticked: enrolled in the text campaign at once (never throws, never fails the lead)
+      if (!error && p.cyy && isSmsMarketingGrant(g) && (await enrollAfterSmsGrant(contactId!)) === 'enrolled') res.smsEnrolled++
     }
     if (p.leadEvent) {
       const lead = stampRun(p.leadEvent, run, { contact: !!p.create, attribution: wroteAttr, tags: tagsWrote, card: p.place, consent: consentWrote })

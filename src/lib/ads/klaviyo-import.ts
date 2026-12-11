@@ -7,6 +7,9 @@
 // listeningRoutes, summarise) so scripts/ads/ingest-tamper.cjs tests them with no database. The database layer
 // (loadFacts, planImport, writeImport) only reads and writes what the plan says.
 //
+// ONE EXCEPTION (hub-campaigns inbox 023, Shane's go Dec 11 2026): a recorded SMS marketing grant from the text box enrolls
+// the contact in the Choose Your Year text campaign named by hub_cyy.sms_campaign_id, through cyy-sms-enroll.ts only.
+// Otherwise:
 // NEVER SENDS, NEVER ENROLLS (Cameron, Dec 2 2026, "Klaviyo for everything"): the Hub never emails or texts these
 // contacts for this event. This file does not call route_and_enroll, enroll, raise_entry_event, claim_send or any
 // send route, and writes none of campaign_enrollments, sequence_enrollments, entry_events, form_submissions,
@@ -35,6 +38,7 @@ import {
 import { cyyPipeline, forwardMove } from '@/lib/pipelines/live-show'
 import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill } from '@/lib/ads/registrations'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
+import { cyySmsEnroller, isSmsMarketingGrant } from '@/lib/ads/cyy-sms-enroll'
 
 /** Tables this module writes, and RPCs it calls. Nothing else. */
 export const WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -748,14 +752,17 @@ export interface WriteResult {
   rowsUnchanged: number
   /** ids of the contacts this run created (the call-task step adds them to the matched ones) */
   createdIds: string[]
+  /** contacts enrolled in the Choose Your Year text campaign after their SMS grant (cyy-sms-enroll.ts, inbox 023) */
+  smsEnrolled: number
   errors: Array<{ line: number; step: string; code: string }>
 }
 
 /** Writes the plan, row by row. A row that fails one step records the error and the rest of the file continues. */
 export async function writeImport(db: SupabaseClient, orgId: string, plan: ImportPlan, actor: string | null, run: RunStamp | null = null): Promise<WriteResult> {
   const res: WriteResult = { contactsCreated: 0, attributionRows: 0, tagsAdded: 0, consentGrants: 0, leadEvents: 0, leadsFilled: 0, cardsPlaced: 0,
-    alreadyRecorded: 0, rowsUnchanged: 0, createdIds: [], errors: [] }
+    alreadyRecorded: 0, rowsUnchanged: 0, createdIds: [], smsEnrolled: 0, errors: [] }
   if (plan.problem || plan.blockedBy.length || !plan.registeredStageId) throw new Error('import is not allowed to write')
+  const enrollAfterSmsGrant = cyySmsEnroller(db, orgId)
   const byLine = new Map<number, ParsedRow>(plan.read.rows.map((r) => [r.line, r]))
   for (const p of plan.plans) {
     if (writesNothing(p)) { res.rowsUnchanged++; continue }
@@ -790,6 +797,8 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
       if (run) args.p_evidence = { ...(args.p_evidence as Record<string, unknown>), run_id: run.id }
       const { error } = await db.rpc('record_consent', args)
       if (error) err(`consent_${g.channel}`, error); else { res.consentGrants++; consentWrote++ }
+      // the text box ticked: enrolled in the Choose Your Year text campaign at once (never throws, never fails the row)
+      if (!error && isSmsMarketingGrant(g) && (await enrollAfterSmsGrant(contactId!, { utmSource: row.cyy_utm_source })) === 'enrolled') res.smsEnrolled++
     }
     if (p.leadEvent) {
       const lead = stampRun(p.leadEvent, run, { contact: !!p.create, attribution: wroteAttr, tags: tagsWrote, card: p.place, consent: consentWrote })

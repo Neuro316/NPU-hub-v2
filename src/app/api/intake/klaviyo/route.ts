@@ -12,7 +12,7 @@
 //            ENVIRONMENT: the server derives its own Supabase project from NEXT_PUBLIC_SUPABASE_URL (the URL its
 //            client uses) and asks writeGate: nonprod writes; production writes only with confirm === 'PRODUCTION'
 //            typed on the screen; an unknown project never writes. Every answer carries `environment`.
-// Never sends, never enrolls. Logs carry counts and codes only.
+// Never sends; enrolls only through an SMS marketing grant (cyy-sms-enroll.ts, inbox 023). Logs carry counts and codes only.
 import { NextRequest, NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { withStaff, requireOrg, bad } from '@/lib/api-guard'

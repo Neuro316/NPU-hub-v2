@@ -8,6 +8,8 @@
 // Each source goes through its own existing planner and writer (planImport and writeImport, planRegistrantSync and
 // writeRegistrantSync, planMetaLeads and writeMetaPlans). No second mapper.
 //
+// ONE EXCEPTION (hub-campaigns inbox 023): the writers it calls enroll a contact whose SMS marketing grant they just
+// recorded in the Choose Your Year text campaign (cyy-sms-enroll.ts); that campaign sends, through the gate. Otherwise:
 // NOTHING IS SENT, NOTHING ENROLLS: this module never imports call-task, send, enrollment or entry-event code. Klaviyo and
 // Zoom refuse to write at all while an active campaign route listens on a tag or stage they write (blockedBy); a Meta
 // lead holds back exactly the tags and the card a route listens on and writes the rest (meta-leads.ts). So no
