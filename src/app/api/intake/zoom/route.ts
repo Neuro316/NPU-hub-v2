@@ -21,6 +21,10 @@
 //                          wrote) goes in the attended row's metadata.confirms. The same pair again writes nothing.
 //   participants_undo      { key, contact_id }: removes exactly what that confirm wrote (zoom-match.ts planUndo).
 //   eligible               the giveaway eligible list now, with how many were left out by rule. Reads only.
+// SALES NEW LEAD (inbox 025): participants_write and participants_confirm place each qualified attendee in the Sales
+// Pipeline at New Lead, forward only, with the marker tag, in the same write (zoom-import.ts). A route on New Lead or the
+// marker tag holds that step only (sales.held_by). The call-task step below is unchanged: hub_cyy.call_assignee_email is
+// empty, so it creates no task.
 // NEVER matches automatically: a suggestion is written only by participants_confirm. Nothing here draws a winner.
 // A nonprod server accepts meeting_id in the body (digits) to test on a past meeting; production always uses hub_cyy.
 // The meeting id is always hub_cyy.meeting_id, read at run time.
@@ -59,6 +63,8 @@ const PROBLEMS: Record<string, string> = {
   no_rows: 'The participant report has no rows.',
   missing_join_time_header: 'The file has no Join Time column. Export the meeting participants report from Zoom.',
   missing_identity_header: 'The file has no email, name or registrant id column.',
+  sales_pipeline_missing: 'The Sales Pipeline (legacy key default) is not in this workspace, so nobody is placed at New Lead. The rest of the write goes on.',
+  sales_stage_missing: 'The Sales Pipeline has no New Lead stage, so nobody is placed there. The rest of the write goes on.',
 }
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const problem = (code: string, extra: Record<string, unknown> = {}) =>
@@ -134,8 +140,8 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       const u = planUndo(row, key, await cardAndTags(ctx.db, orgId, contactId))
       if (u.outcome === 'not_last') return NextResponse.json({ error: 'A later confirm on this person must be undone first.', environment }, { status: 409 })
       const result = await writeUndo(ctx.db, orgId, contactId, u)
-      console.info(`[zoom-intake] undo org=${orgId} deleted=${result.deleted} restored=${result.restored} tags=${result.tagsRemoved} card=${result.cardMoved ? 'moved' : u.cardLeft ? 'left' : 'unchanged'} errors=${result.errors.length}`)
-      return NextResponse.json({ ok: true, environment, outcome: 'undone', result, card_left: u.cardLeft })
+      console.info(`[zoom-intake] undo org=${orgId} deleted=${result.deleted} restored=${result.restored} tags=${result.tagsRemoved} card=${result.cardMoved ? 'moved' : u.cardLeft ? 'left' : 'unchanged'} sales=${result.salesRemoved ? 'removed' : u.salesLeft ? 'left' : 'unchanged'} errors=${result.errors.length}`)
+      return NextResponse.json({ ok: true, environment, outcome: 'undone', result, card_left: u.cardLeft, sales_left: u.salesLeft })
     }
 
     // participants
@@ -179,8 +185,8 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
         return NextResponse.json({ ok: true, environment, outcome: c.outcome })
       }
       const result = await writeParticipantImport(ctx.db, orgId, { ...plan, plans: [c.plan] })
-      console.info(`[zoom-intake] confirm org=${orgId} rule=${rule} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} errors=${result.errors.length}`)
-      return NextResponse.json({ ok: true, environment, outcome: 'confirmed', result })
+      console.info(`[zoom-intake] confirm org=${orgId} rule=${rule} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} sales=${result.salesPlaced} sales_held=${plan.salesHeldBy.length} errors=${result.errors.length}`)
+      return NextResponse.json({ ok: true, environment, outcome: 'confirmed', result, sales_held_by: plan.salesHeldBy, sales_problem: plan.salesProblem })
     }
 
     const plan = await planParticipantImport(ctx.db, orgId, runSettings, rows, skipped)
@@ -195,8 +201,10 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       problem_text: plan.problem ? PROBLEMS[plan.problem] ?? plan.problem : null, blocked_by: plan.blockedBy, summary: plan.summary,
       warnings: plan.warnings, report_end: plan.end, drawing_time: settings.drawing_time, unmatched: plan.unmatched,
       suggestions, confirmed, chat_used: !!chatText, eligible_now: listNow.rows.length,
+      sales: { problem: plan.salesProblem, problem_text: plan.salesProblem ? PROBLEMS[plan.salesProblem] : null, held_by: plan.salesHeldBy,
+        to_place: plan.summary.salesToPlace, held: plan.summary.salesHeld },
       registrants: plan.registrants.map((r) => ({ id: r.id, name: nameOf.get(r.id) ?? '', email: r.email })) }
-    console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} suggested=${Object.keys(suggestions).length} attended=${plan.summary.attended} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
+    console.info(`[zoom-intake] ${action} org=${orgId} source=${source} rows=${plan.summary.participantsRead} people=${plan.summary.people} unmatched=${plan.summary.unmatched} suggested=${Object.keys(suggestions).length} attended=${plan.summary.attended} sales=${plan.summary.salesToPlace} sales_held=${plan.summary.salesHeld} blocked=${plan.blockedBy.length} problem=${plan.problem ?? 'none'}`)
     // the people this write marks attended: the call-task step treats them as attended in the preview
     const attendedNow = plan.plans.filter((p) => p.attended && p.contactId).map((p) => p.contactId as string)
     if (action === 'participants_preview') {
@@ -207,7 +215,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     if (plan.problem) return NextResponse.json({ error: view.problem_text, ...view }, { status: 409 })
     if (plan.blockedBy.length) return NextResponse.json({ error: 'A campaign route listens on giveaway_eligible or an attendance stage, so writing would enroll people. Turn those routes off first.', ...view }, { status: 409 })
     const result = await writeParticipantImport(ctx.db, orgId, plan)
-    console.info(`[zoom-intake] participants wrote org=${orgId} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} errors=${result.errors.length}`)
+    console.info(`[zoom-intake] participants wrote org=${orgId} attended=${result.attendedRows} upgraded=${result.upgraded} tags=${result.tagsAdded} cards=${result.cardsMoved} sales=${result.salesPlaced} errors=${result.errors.length}`)
     const ct = await planCallTasks(ctx.db, orgId, runSettings, attendedNow)
     const tasks = await writeCallTasks(ctx.db, ct)
     console.info(`[zoom-intake] call tasks org=${orgId} created=${tasks.created} closed=${tasks.closed} off=${ct.off ? 'yes' : 'no'} errors=${tasks.errors.length}`)

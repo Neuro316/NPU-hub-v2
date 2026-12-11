@@ -17,25 +17,39 @@
 // (listeningRoutes). A Zoom registration carries no marketing or SMS consent, so record_consent is never called.
 // CALL TASKS: after a registrant sync write the route adds the missing call tasks (src/lib/ads/call-tasks.ts),
 // public.tasks only.
+// SALES NEW LEAD (inbox 025, Shane's ruling relayed Dec 10 4:52 PM ET): the attendance write places each QUALIFIED
+// attendee (isQualifiedLead, staff and test addresses left out) in the Sales Pipeline (legacy key default) at New Lead,
+// forward only (hub_pipeline_place, only_forward true, source cyy_dec15:qualified), with the marker tag
+// QUALIFIED_MARKER_TAG. Anyone already in Sales (New Lead or further) is left where they are. No call task is created
+// by this step. A route listening on the New Lead stage or the marker tag holds this step only (salesHeldBy).
 //
 // Logs carry counts and codes only: never a name, an email or a registrant id.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
-  TAGS, SETTINGS_KEY, attendance, giveawayEligible, hookTags, type HubCyySettings, type PipelineStageName,
+  TAGS, SETTINGS_KEY, attendance, giveawayEligible, hookTags, isQualifiedLead, type HubCyySettings, type PipelineStageName,
 } from '@/lib/ads/contract'
 import {
   buildIndex, matchRow, liveContacts, existingClientEmails, createContact, addMissingTags, listeningRoutes, parseCsv,
   normHeader, isoOrNull, chunks, type ContactSnap,
 } from '@/lib/ads/klaviyo-import'
 import { cyyPipeline, forwardMove, moveForward } from '@/lib/pipelines/live-show'
-import { loadPipelines, placeContact, type PipelineRef } from '@/lib/pipelines/positions'
+import { loadPipelines, placeContact, removeFromPipeline, type PipelineRef } from '@/lib/pipelines/positions'
 import type { ZoomRegistrantRow, ZoomParticipantRow } from '@/lib/ads/zoom'
-import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill, readTestEmails } from '@/lib/ads/registrations'
-import { confirmsOf, giveawayExclusion, readExcludedEmails, type ExclusionRule, type Registrant, type UndoPlan } from '@/lib/ads/zoom-match'
+import { registrationRecord, signupTags, stampRun, planFill, fillUpdate, FILLED_BY_LIVE, type RunStamp, type ExistingLead, type LeadFill, readTestEmails, isStaffTest } from '@/lib/ads/registrations'
+import { confirmsOf, giveawayExclusion, readExcludedEmails, SALES_NEW_LEAD as NEW_LEAD, SALES_MARKER, type ExclusionRule, type Registrant, type UndoPlan } from '@/lib/ads/zoom-match'
+import { routeStage } from '@/lib/bookings/placement'
 
 /** Tables these imports write, and RPCs they call. Nothing else. */
 export const ZOOM_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
-export const ZOOM_WRITE_RPCS = ['hub_pipeline_place'] as const
+export const ZOOM_WRITE_RPCS = ['hub_pipeline_place', 'hub_pipeline_remove'] as const
+
+/** The Sales Pipeline's legacy key and first stage: where a qualified attendee is placed (inbox 025). */
+export const SALES_PIPELINE_KEY = 'default'
+export const SALES_NEW_LEAD = NEW_LEAD
+/** contact_pipeline_positions.source of that placement. */
+export const SALES_SOURCE = 'cyy_dec15:qualified'
+/** The tag written with that placement, saying why the person is in Sales. Removed only by the Undo of the confirm that placed them. */
+export const QUALIFIED_MARKER_TAG = SALES_MARKER
 
 /** contacts.source for a contact the registrant sync creates: starts with 'import', so metrics never count it as a new arrival. */
 export const ZOOM_CONTACT_SOURCE = 'import_zoom_cyy'
@@ -496,6 +510,26 @@ export interface AttendeeFacts {
   stored: { id: string; metadata: Record<string, unknown> } | null
   tags: string[]
   card: string | null
+  /** contact_attribution.q2 (for isQualifiedLead) */
+  q2?: string | null
+  /** a staff or test address (isStaffTest with hub_cyy.test_emails) */
+  staffTest?: boolean
+  /** stage name of the contact's card in the Sales Pipeline, or null when they have none there */
+  salesCard?: string | null
+}
+
+/**
+ * Pure: whether this attendee is placed in Sales at New Lead: a qualified lead (attended AND Q2 ready now or in the next
+ * few months), not a staff or test address, with no Sales card yet (New Lead is the first stage, so any card there is
+ * already at New Lead or further and stays where it is).
+ */
+export function salesPlacement(attended: boolean, f: Pick<AttendeeFacts, 'q2' | 'staffTest' | 'salesCard'>): boolean {
+  return isQualifiedLead(attended, f.q2) && !f.staffTest && f.salesCard == null
+}
+
+/** Pure: the active routes that listen on what the Sales step writes (the New Lead stage, the marker tag). */
+export function salesGuard(routeKeys: string[], newLeadStageId: string): string[] {
+  return listeningRoutes(routeKeys, [QUALIFIED_MARKER_TAG], [newLeadStageId])
 }
 
 export interface AttendeePlan {
@@ -513,17 +547,19 @@ export interface AttendeePlan {
   moves: PipelineStageName[]
   /** the card's stage when planned (null: no card in the pipeline) */
   cardBefore: string | null
+  /** place in the Sales Pipeline at New Lead, with the marker tag (inbox 025) */
+  sales: boolean
 }
 
 /**
  * Pure: what one person's joins write. Nothing for someone who did not attend. A stored row only moves forward:
  * minutes never go down, stayed_to_end is never unset.
  */
-export function planAttendee(person: Person, f: AttendeeFacts, s: { drawingTime: string; end: string; meetingId: string; orgId: string }): AttendeePlan {
+export function planAttendee(person: Person, f: AttendeeFacts, s: { drawingTime: string; end: string; meetingId: string; orgId: string; sales?: boolean }): AttendeePlan {
   const a = attendance(asJoins(person.rows), s.drawingTime, s.end)
   const minutes = Math.round(a.minutes * 10) / 10
   const none: AttendeePlan = { contactId: person.contactId, matchedBy: person.matchedBy, minutes, attended: a.attended, stayedToEnd: a.stayed_to_end,
-    eligible: false, insert: null, upgrade: null, tagsToAdd: [], moves: [], cardBefore: f.card }
+    eligible: false, insert: null, upgrade: null, tagsToAdd: [], moves: [], cardBefore: f.card, sales: false }
   if (!a.attended) return none
   const sm = f.stored?.metadata ?? {}
   const storedMin = Number(sm.minutes)
@@ -544,10 +580,11 @@ export function planAttendee(person: Person, f: AttendeeFacts, s: { drawingTime:
   for (const t of (effStayed ? ['Attended', 'Stayed to End'] : ['Attended']) as PipelineStageName[]) {
     if (forwardMove(cur, t)) { moves.push(t); cur = t }
   }
-  return { ...none, minutes: effMinutes, stayedToEnd: effStayed, eligible, insert, upgrade, tagsToAdd, moves }
+  const sales = !!s.sales && salesPlacement(true, f)
+  return { ...none, minutes: effMinutes, stayedToEnd: effStayed, eligible, insert, upgrade, tagsToAdd, moves, sales }
 }
 
-export const attendeeWritesNothing = (p: AttendeePlan) => !p.insert && !p.upgrade && !p.tagsToAdd.length && !p.moves.length
+export const attendeeWritesNothing = (p: AttendeePlan) => !p.insert && !p.upgrade && !p.tagsToAdd.length && !p.moves.length && !p.sales
 
 export interface ParticipantSummary {
   participantsRead: number
@@ -565,12 +602,16 @@ export interface ParticipantSummary {
   newAttendedRows: number
   cardsToMove: number
   alreadyDone: number
+  /** qualified attendees this write places in Sales at New Lead */
+  salesToPlace: number
+  /** qualified attendees the Sales step holds (a route listens on New Lead or the marker tag) */
+  salesHeld: number
 }
 
 export function summariseParticipants(read: number, skipped: number, plans: AttendeePlan[], unmatched: Unmatched[]): ParticipantSummary {
   const s: ParticipantSummary = { participantsRead: read, rowsSkipped: skipped, people: plans.length + unmatched.length, matchedByEmail: 0,
     matchedByRegistrant: 0, matchedByName: 0, matchedByConfirmed: 0, unmatched: unmatched.length, attended: 0, stayedToEnd: 0, eligible: 0, upgrades: 0,
-    newAttendedRows: 0, cardsToMove: 0, alreadyDone: 0 }
+    newAttendedRows: 0, cardsToMove: 0, alreadyDone: 0, salesToPlace: 0, salesHeld: 0 }
   for (const p of plans) {
     if (p.matchedBy === 'email') s.matchedByEmail++; else if (p.matchedBy === 'registrant') s.matchedByRegistrant++
     else if (p.matchedBy === 'confirmed') s.matchedByConfirmed++; else s.matchedByName++
@@ -581,6 +622,7 @@ export function summariseParticipants(read: number, skipped: number, plans: Atte
     if (p.upgrade) s.upgrades++
     if (p.insert) s.newAttendedRows++
     if (p.moves.length) s.cardsToMove++
+    if (p.sales) s.salesToPlace++
     if (attendeeWritesNothing(p)) s.alreadyDone++
   }
   return s
@@ -598,6 +640,12 @@ export interface ParticipantPlan {
   registrants: Registrant[]
   /** this meeting's stored attended rows, by contact id */
   stored: Map<string, { id: string; metadata: Record<string, unknown> }>
+  /** the Sales Pipeline's New Lead stage id, or null when the step is stopped (salesProblem) */
+  salesStageId: string | null
+  /** why the Sales step is stopped: sales_pipeline_missing or sales_stage_missing; null when it runs */
+  salesProblem: string | null
+  /** active routes on the New Lead stage or the marker tag: the Sales step is held (the rest of the write goes on) */
+  salesHeldBy: string[]
 }
 
 /**
@@ -607,8 +655,9 @@ export interface ParticipantPlan {
 export async function planParticipantImport(db: SupabaseClient, orgId: string, settings: HubCyySettings, rows: PRow[], skipped: number,
   opts: { confirm?: { key: string; contactId: string } } = {}): Promise<ParticipantPlan> {
   const empty = (problem: string): ParticipantPlan => ({ plans: [], unmatched: [], summary: summariseParticipants(rows.length, skipped, [], []), end: null,
-    warnings: [], blockedBy: [], problem, registrants: [], stored: new Map() })
-  const cyy = cyyPipeline(await loadPipelines(db, orgId))
+    warnings: [], blockedBy: [], problem, registrants: [], stored: new Map(), salesStageId: null, salesProblem: null, salesHeldBy: [] })
+  const pipelines = await loadPipelines(db, orgId)
+  const cyy = cyyPipeline(pipelines)
   if (!cyy) return empty('pipeline_missing')
   if (!rows.length) return empty('no_rows')
   const { end, noLeaveTimes } = reportEnd(rows)
@@ -642,12 +691,34 @@ export async function planParticipantImport(db: SupabaseClient, orgId: string, s
   for (const r of meetingRows) stored.set(r.contact_id, { id: r.id, metadata: r.metadata })
   const cards = await cardsFor(db, cyy.pipeline, ids)
   const tagsOf = new Map<string, string[]>(contacts.map((c) => [c.id, c.tags ?? []]))
-  const plans = people.map((p) => planAttendee(p, { stored: stored.get(p.contactId) ?? null, tags: tagsOf.get(p.contactId) ?? [], card: cards.get(p.contactId) ?? null },
-    { drawingTime: settings.drawing_time, end, meetingId: settings.meeting_id, orgId }))
-  const blockedBy = listeningRoutes(await activeRouteKeys(db, orgId), [TAGS.giveawayEligible], ATTENDANCE_STAGES.map((n) => cyy.stages.get(n)!.id))
+  const emailOf = new Map<string, string | null>(contacts.map((c) => [c.id, c.email ?? null]))
+  const routeKeys = await activeRouteKeys(db, orgId)
+
+  // the Sales step (inbox 025): the stage by pipeline key and name, as the booking sync's route lookup resolves it
+  const target = routeStage(pipelines, { pipeline_id: SALES_PIPELINE_KEY, stage_name: SALES_NEW_LEAD })
+  const salesStageId = target.ok ? target.stage.id : null
+  const salesProblem = target.ok ? null : target.reason === 'pipeline_unknown' ? 'sales_pipeline_missing' : 'sales_stage_missing'
+  const salesHeldBy = salesStageId ? salesGuard(routeKeys, salesStageId) : []
+  const salesPipe = target.ok ? pipelines.find((p) => p.id === target.pipeline.id) ?? null : null
+  const salesCards = salesPipe ? await cardsFor(db, salesPipe, ids) : new Map<string, string>()
+  const q2 = new Map<string, string | null>()
+  for (const ch of chunks(ids, 200)) {
+    const { data, error } = await db.from('contact_attribution').select('contact_id, q2').in('contact_id', ch)
+    if (error) throw fail('contact_attribution', error)
+    ;((data ?? []) as any[]).forEach((r) => q2.set(r.contact_id, r.q2 ?? null))
+  }
+  const testEmails = readTestEmails(settings.test_emails)
+  const factsOf = (id: string): AttendeeFacts => ({ stored: stored.get(id) ?? null, tags: tagsOf.get(id) ?? [], card: cards.get(id) ?? null,
+    q2: q2.get(id) ?? null, staffTest: isStaffTest(emailOf.get(id), { testEmails }), salesCard: salesCards.get(id) ?? null })
+  const base = { drawingTime: settings.drawing_time, end, meetingId: settings.meeting_id, orgId }
+  const plans = people.map((p) => planAttendee(p, factsOf(p.contactId), { ...base, sales: !!salesStageId && !salesHeldBy.length }))
+  // held: who the Sales step would place if no route listened (shown on the screen as held)
+  const salesHeld = salesHeldBy.length ? people.filter((p) => planAttendee(p, factsOf(p.contactId), { ...base, sales: true }).sales).length : 0
+  const blockedBy = listeningRoutes(routeKeys, [TAGS.giveawayEligible], ATTENDANCE_STAGES.map((n) => cyy.stages.get(n)!.id))
   const registrants: Registrant[] = contacts.filter((c) => (c.tags ?? []).includes(TAGS.campaign))
     .map((c) => ({ id: c.id, first_name: c.first_name ?? null, last_name: c.last_name ?? null, email: c.email ?? null }))
-  return { plans, unmatched, summary: summariseParticipants(rows.length, skipped, plans, unmatched), end, warnings, blockedBy, problem: null, registrants, stored }
+  const summary = { ...summariseParticipants(rows.length, skipped, plans, unmatched), salesHeld }
+  return { plans, unmatched, summary, end, warnings, blockedBy, problem: null, registrants, stored, salesStageId, salesProblem, salesHeldBy }
 }
 
 /** This meeting's attended rows (id, contact, metadata). Reads only. */
@@ -663,16 +734,20 @@ export async function attendedRows(db: SupabaseClient, orgId: string, meetingId:
   return out
 }
 
-/** The contact's card in the Choose Your Year pipeline (stage name, or null) and tags. Reads only. */
-export async function cardAndTags(db: SupabaseClient, orgId: string, contactId: string): Promise<{ card: string | null; tags: string[] }> {
-  const cyy = cyyPipeline(await loadPipelines(db, orgId))
+/** The contact's card in the Choose Your Year pipeline and in the Sales Pipeline (stage names, or null) and tags. Reads only. */
+export async function cardAndTags(db: SupabaseClient, orgId: string, contactId: string): Promise<{ card: string | null; tags: string[]; salesCard: string | null }> {
+  const pipelines = await loadPipelines(db, orgId)
+  const cyy = cyyPipeline(pipelines)
   const cards = cyy ? await cardsFor(db, cyy.pipeline, [contactId]) : new Map<string, string>()
+  const sales = routeStage(pipelines, { pipeline_id: SALES_PIPELINE_KEY, stage_name: SALES_NEW_LEAD })
+  const salesPipe = sales.ok ? pipelines.find((p) => p.id === sales.pipeline.id) ?? null : null
+  const salesCards = salesPipe ? await cardsFor(db, salesPipe, [contactId]) : new Map<string, string>()
   const { data, error } = await db.from('contacts').select('tags').eq('id', contactId).maybeSingle()
   if (error) throw fail('contacts', error)
-  return { card: cards.get(contactId) ?? null, tags: (((data as any)?.tags ?? []) as string[]) }
+  return { card: cards.get(contactId) ?? null, tags: (((data as any)?.tags ?? []) as string[]), salesCard: salesCards.get(contactId) ?? null }
 }
 
-export interface UndoWriteResult { deleted: number; restored: number; tagsRemoved: number; cardMoved: boolean; errors: Array<{ step: string; code: string }> }
+export interface UndoWriteResult { deleted: number; restored: number; tagsRemoved: number; cardMoved: boolean; salesRemoved: boolean; errors: Array<{ step: string; code: string }> }
 
 /**
  * Undoes one confirm (zoom-match.ts planUndo): deletes the attended row it inserted (by id) or restores the row's
@@ -680,7 +755,7 @@ export interface UndoWriteResult { deleted: number; restored: number; tagsRemove
  * forward) when it is still where the confirm put it. Touches nothing else.
  */
 export async function writeUndo(db: SupabaseClient, orgId: string, contactId: string, u: UndoPlan): Promise<UndoWriteResult> {
-  const res: UndoWriteResult = { deleted: 0, restored: 0, tagsRemoved: 0, cardMoved: false, errors: [] }
+  const res: UndoWriteResult = { deleted: 0, restored: 0, tagsRemoved: 0, cardMoved: false, salesRemoved: false, errors: [] }
   if (u.outcome !== 'undo') return res
   const err = (step: string, code: string | null | undefined) => res.errors.push({ step, code: code ?? 'unknown' })
   if (u.deleteId) {
@@ -711,18 +786,26 @@ export async function writeUndo(db: SupabaseClient, orgId: string, contactId: st
       else { const r = await placeContact(db, contactId, stage.id, false, 'zoom_confirm_undo'); res.cardMoved = !!r.placed }
     } catch (e) { err('pipeline', (e as Error).message.replace(/^place: /, '')) }
   }
+  // the Sales card this confirm placed, only while it is still at New Lead (planUndo decided); never another pipeline
+  if (u.salesRemove) {
+    try {
+      const sales = routeStage(await loadPipelines(db, orgId), { pipeline_id: SALES_PIPELINE_KEY, stage_name: SALES_NEW_LEAD })
+      if (!sales.ok) err('sales', sales.reason)
+      else res.salesRemoved = await removeFromPipeline(db, contactId, sales.pipeline.id, null, 'zoom_confirm_undo')
+    } catch (e) { err('sales', (e as Error).message) }
+  }
   return res
 }
 
 export interface ParticipantWriteResult {
-  attendedRows: number; upgraded: number; tagsAdded: number; cardsMoved: number; alreadyRecorded: number; unchanged: number
+  attendedRows: number; upgraded: number; tagsAdded: number; cardsMoved: number; alreadyRecorded: number; unchanged: number; salesPlaced: number
   errors: Array<{ step: string; code: string }>
 }
 
 /** Writes the plan person by person. A failed step records the error and the rest continue. */
 export async function writeParticipantImport(db: SupabaseClient, orgId: string, plan: ParticipantPlan): Promise<ParticipantWriteResult> {
   if (plan.problem || plan.blockedBy.length) throw new Error('participant import is not allowed to write')
-  const res: ParticipantWriteResult = { attendedRows: 0, upgraded: 0, tagsAdded: 0, cardsMoved: 0, alreadyRecorded: 0, unchanged: 0, errors: [] }
+  const res: ParticipantWriteResult = { attendedRows: 0, upgraded: 0, tagsAdded: 0, cardsMoved: 0, alreadyRecorded: 0, unchanged: 0, salesPlaced: 0, errors: [] }
   const pipelines = await loadPipelines(db, orgId)
   for (const p of plan.plans) {
     if (attendeeWritesNothing(p)) { res.unchanged++; continue }
@@ -749,6 +832,17 @@ export async function writeParticipantImport(db: SupabaseClient, orgId: string, 
       } catch (e) { err('pipeline', (e as Error).message) }
     }
     if (moved) res.cardsMoved++
+    // the Sales step: New Lead, forward only (anyone already in Sales stays where they are); the marker tag with it
+    if (p.sales && plan.salesStageId && !plan.salesHeldBy.length) {
+      try {
+        const r = await placeContact(db, p.contactId, plan.salesStageId, true, SALES_SOURCE)
+        if (r.placed) {
+          res.salesPlaced++
+          const t = await addMissingTags(db, p.contactId, [QUALIFIED_MARKER_TAG])
+          if (t.code) err('sales_tag', t.code); else res.tagsAdded += t.added
+        }
+      } catch (e) { err('sales', (e as Error).message.replace(/^place: /, '')) }
+    }
   }
   return res
 }

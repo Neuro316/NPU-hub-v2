@@ -54,6 +54,15 @@ const Blocked = ({ routes }: { routes: string[] }) => routes?.length
   ? <div className="text-sm text-red-700">Writing is blocked: these active campaign routes would enroll people from what this writes. Turn them off first: {routes.join(', ')}</div>
   : null
 
+/** The Sales step of the attendance write (inbox 025): qualified attendees to the Sales Pipeline at New Lead. */
+const SalesLine = ({ s }: { s: any }) => !s ? null : (
+  <div className="space-y-1">
+    {s.problem_text && <div className="text-sm text-red-700">{s.problem_text}</div>}
+    {s.held_by?.length > 0 && <div className="text-sm text-red-700">Sales placement held: these active campaign routes listen on Sales New Lead or the qualified tag, so {s.held} qualified {s.held === 1 ? 'person is' : 'people are'} not placed. The rest of the write goes on. Turn the routes off, then write again: {s.held_by.join(', ')}</div>}
+    {!s.problem_text && !s.held_by?.length && <div className="text-sm text-gray-700">To the Sales Pipeline at New Lead: {s.to_place}. Only a qualified lead goes there (attended, and ready now or in the next few months; staff and test addresses left out). Anyone already in Sales stays where they are.</div>}
+  </div>
+)
+
 /** The call tasks a write would create, or the one line saying they are off. */
 const CallTasksLine = ({ c }: { c: any }) => !c ? null : c.off
   ? <div className="text-sm text-gray-700">{c.off}</div>
@@ -182,7 +191,7 @@ export default function ImportPage() {
     setANote('')
     const r = await call(`a-confirm-${key}`, '/api/intake/zoom', { action: 'participants_confirm', ...aInput(), preview_hash: aPrev?.hash, key, contact_id: pick.id, rule: pick.rule })
     if (!r?.ok) return
-    setANote(r.data.outcome === 'confirmed' ? 'Confirmed and written.' : r.data.outcome === 'already_confirmed' ? 'Already confirmed: nothing written.'
+    setANote(r.data.outcome === 'confirmed' ? (r.data.sales_held_by?.length ? 'Confirmed and written. The Sales placement is held: a campaign route listens on Sales New Lead or the qualified tag.' : r.data.result?.salesPlaced ? 'Confirmed and written, and placed in Sales at New Lead (qualified).' : 'Confirmed and written.') : r.data.outcome === 'already_confirmed' ? 'Already confirmed: nothing written.'
       : 'Under 10 minutes in total, so nothing is written (the same as a matched person).')
     await aRun(false)
   }
@@ -190,7 +199,8 @@ export default function ImportPage() {
     setANote('')
     const r = await call(`a-undo-${key}`, '/api/intake/zoom', { action: 'participants_undo', ...aInput(), key, contact_id: contactId })
     if (!r?.ok) return
-    setANote(r.data.card_left ? 'Undone. The card was added by that confirm and is left in place: move it by hand if needed.' : 'Undone: what that confirm wrote is removed.')
+    setANote([r.data.card_left ? 'Undone. The card was added by that confirm and is left in place: move it by hand if needed.' : 'Undone: what that confirm wrote is removed.',
+      r.data.sales_left ? 'The Sales card that confirm placed has moved on from New Lead, so Sales is left as it is.' : r.data.result?.salesRemoved ? 'The Sales card it placed at New Lead is removed.' : ''].filter(Boolean).join(' '))
     await aRun(false)
   }
   const aEligible = async () => {
@@ -207,7 +217,7 @@ export default function ImportPage() {
     return ((aPrev?.registrants ?? []) as any[]).filter((r) => String(r.name ?? '').toLowerCase().includes(t) || String(r.email ?? '').toLowerCase().includes(t)).slice(0, 8)
   }
   const as = aPrev?.summary
-  const aCanWrite = !!aPrev && !aPrev.problem && !aPrev.blocked_by?.length && !!as && (as.attended > as.alreadyDone || aPrev.call_tasks?.would_create > 0 || aPrev.call_tasks?.would_close > 0) && !aDone && canWriteEnv
+  const aCanWrite = !!aPrev && !aPrev.problem && !aPrev.blocked_by?.length && !!as && (as.attended > as.alreadyDone || as.salesToPlace > 0 || aPrev.call_tasks?.would_create > 0 || aPrev.call_tasks?.would_close > 0) && !aDone && canWriteEnv
   const q = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
   const saveCsv = (name: string, lines: string[]) => {
     const a = document.createElement('a')
@@ -582,6 +592,7 @@ export default function ImportPage() {
               {aPrev.warnings?.includes('no_leave_times') && <div className="text-sm text-red-700">The report has no leave times, so minutes are counted to the latest join only. Use a report taken after the meeting ended.</div>}
               {aPrev.headers?.unrecognised?.length > 0 && <div className="text-sm text-gray-700">Columns not recognised (ignored): {aPrev.headers.unrecognised.join(', ')}</div>}
               <Blocked routes={aPrev.blocked_by} />
+              <SalesLine s={aPrev.sales} />
               <CallTasksLine c={aPrev.call_tasks} />
               {aPrev.report_end && <div className="text-xs text-gray-500">Report end (open joins close here): {new Date(aPrev.report_end).toLocaleString()}. Drawing time: {aPrev.drawing_time ? new Date(aPrev.drawing_time).toLocaleString() : 'not set'}.</div>}
               {as && (
@@ -589,6 +600,7 @@ export default function ImportPage() {
                   ['Participants read', as.participantsRead], ['People', as.people], ['By email', as.matchedByEmail], ['By registrant', as.matchedByRegistrant],
                   ['By name', as.matchedByName], ['Confirmed by staff', as.matchedByConfirmed ?? 0], ['Unmatched', as.unmatched], ['Attended', as.attended],
                   ['Stayed to end', as.stayedToEnd], ['Giveaway eligible', as.eligible], ['Rows upgraded', as.upgrades], ['Already done', as.alreadyDone],
+                  ['To Sales New Lead', as.salesToPlace ?? 0],
                 ]} />
               )}
               {as && as.attended > 0 && as.alreadyDone === as.attended && <div className="text-sm text-gray-700">Every attendee is already recorded. Writing again would write nothing.</div>}
@@ -597,6 +609,7 @@ export default function ImportPage() {
                 <div className="space-y-1 text-sm border-t pt-3">
                   <div className="font-semibold text-gray-900 flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-green-600" /> Attendance written</div>
                   <div>Attended rows {aDone.result.attendedRows}, upgraded {aDone.result.upgraded}, giveaway tags {aDone.result.tagsAdded}, cards moved {aDone.result.cardsMoved}, already recorded {aDone.result.alreadyRecorded}, unchanged {aDone.result.unchanged}.</div>
+                  <div>Placed in Sales at New Lead: {aDone.result.salesPlaced ?? 0}.</div>
                   <CallTasksDone c={aDone.call_tasks} />
                   {aDone.result.errors.length > 0 && <div className="text-red-700">Errors (run it again to retry): {aDone.result.errors.map((e: any) => `${e.step} (${e.code})`).join(', ')}</div>}
                 </div>

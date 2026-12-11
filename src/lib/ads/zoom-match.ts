@@ -195,6 +195,8 @@ export interface ConfirmEntry {
   tags: string[]
   /** the card move this confirm made (from the card before, to the last stage moved to) */
   move: { from: string | null; to: string } | null
+  /** this confirm placed the person in Sales at New Lead, with the marker tag (inbox 025) */
+  sales?: boolean
 }
 
 /** The part of the import's AttendeePlan a confirm works from (zoom-import.ts). */
@@ -206,6 +208,7 @@ export interface PlanShape {
   tagsToAdd: string[]
   moves: string[]
   cardBefore: string | null
+  sales?: boolean
 }
 
 export const confirmsOf = (md: Record<string, unknown> | null | undefined): ConfirmEntry[] =>
@@ -227,6 +230,7 @@ export function planConfirm<P extends PlanShape>(p: P, stored: { id: string; met
     key: e.key, contact_id: p.contactId, by: e.by, at: e.at, rule: e.rule, inserted: !!p.insert,
     prev: stored ? { minutes: Number.isFinite(prevMin) ? prevMin : null, stayed_to_end: sm.stayed_to_end === true } : null,
     tags: [...p.tagsToAdd], move: p.moves.length ? { from: p.cardBefore, to: p.moves[p.moves.length - 1] } : null,
+    sales: !!p.sales,
   }
   if (p.insert) {
     const md = (p.insert.metadata ?? {}) as Record<string, unknown>
@@ -248,7 +252,15 @@ export interface UndoPlan {
   cardTo: string | null
   /** the confirm added the card to the pipeline (it had none): the card is left in place and the screen says so */
   cardLeft: boolean
+  /** remove the Sales card: this confirm placed it and it is still at New Lead (the marker tag goes with it) */
+  salesRemove: boolean
+  /** this confirm placed a Sales card that has since moved on: it is left where it is and the screen says so */
+  salesLeft: boolean
 }
+
+/** The Sales Pipeline's first stage, where a qualified attendee is placed, and the marker tag written with it (inbox 025). */
+export const SALES_NEW_LEAD = 'New Lead'
+export const SALES_MARKER = 'Qualified: CYY Dec 15'
 
 /**
  * Pure: what undoing the LAST confirm on an attended row removes: the row if the confirm inserted it, else the row's
@@ -256,8 +268,8 @@ export interface UndoPlan {
  * card back to where it was, only when the card is still where the confirm put it and never below what remains earns.
  * An earlier confirm is undone only after the later ones (not_last).
  */
-export function planUndo(row: { id: string; metadata: Record<string, unknown> }, key: string, now: { card: string | null; tags: string[] }): UndoPlan {
-  const none: UndoPlan = { outcome: 'not_confirmed', deleteId: null, restore: null, removeTags: [], cardTo: null, cardLeft: false }
+export function planUndo(row: { id: string; metadata: Record<string, unknown> }, key: string, now: { card: string | null; tags: string[]; salesCard?: string | null }): UndoPlan {
+  const none: UndoPlan = { outcome: 'not_confirmed', deleteId: null, restore: null, removeTags: [], cardTo: null, cardLeft: false, salesRemove: false, salesLeft: false }
   const list = confirmsOf(row.metadata)
   const at = list.findIndex((c) => c.key === key)
   if (at === -1) return none
@@ -275,7 +287,11 @@ export function planUndo(row: { id: string; metadata: Record<string, unknown> },
     after = { stayed: md.stayed_to_end === true }
   }
   const stillEligible = !!after && giveawayEligible({ attended: true, stayed_to_end: after.stayed })
-  const removeTags = entry.tags.filter((t) => now.tags.includes(t) && !(t === TAGS.giveawayEligible && stillEligible))
+  // Sales: only the card this confirm placed, and only while it is still at New Lead; otherwise Sales is left alone
+  const salesRemove = entry.sales === true && now.salesCard === SALES_NEW_LEAD
+  const salesLeft = entry.sales === true && !salesRemove && now.salesCard != null
+  const removeTags = [...entry.tags.filter((t) => now.tags.includes(t) && !(t === TAGS.giveawayEligible && stillEligible)),
+    ...(salesRemove && now.tags.includes(SALES_MARKER) ? [SALES_MARKER] : [])]
   let cardTo: string | null = null, cardLeft = false
   if (entry.move && now.card === entry.move.to) {
     const earned = after ? (after.stayed ? 'Stayed to End' : 'Attended') : null
@@ -284,7 +300,7 @@ export function planUndo(row: { id: string; metadata: Record<string, unknown> },
     if (target === null) cardLeft = true
     else if (target !== now.card) cardTo = target
   }
-  return { outcome: 'undo', deleteId, restore, removeTags, cardTo, cardLeft }
+  return { outcome: 'undo', deleteId, restore, removeTags, cardTo, cardLeft, salesRemove, salesLeft }
 }
 
 // ─── Eligible list ──────────────────────────────────────────────────────────────────────────────────────────────

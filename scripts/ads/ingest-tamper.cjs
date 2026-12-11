@@ -188,6 +188,23 @@
 //   K_PROFILE_NONE (inbox 022) a profile_id of "None", "null" or empty is not an id: two different people sent with
 //                 profile_id "None" get two records, klaviyo:<their email> each (the CSV import's fallback), never
 //                 klaviyo:None; the second is planned with its own record while the first's is in the org; a real id is kept
+//   S_QUALIFIED   (inbox 025, Shane's ruling Dec 10 4:52 PM ET) a qualified attendee (attended, Q2 ready now or in the
+//                 next few months) is planned for Sales and the write places them at New Lead (hub_pipeline_place, source
+//                 cyy_dec15:qualified) with the marker tag "Qualified: CYY Dec 15"
+//   S_UNQUAL      (inbox 025) just exploring, no Q2, an unknown Q2 and under the attendance threshold are never placed
+//   S_FORWARD     (inbox 025) the placement is forward only: only_forward true, so a card that is further on in Sales when
+//                 the write runs stays there, and no marker tag is written
+//   S_RERUN       (inbox 025) someone already in Sales (New Lead or further) is not planned again; a re-run writes nothing;
+//                 a Confirm of someone already placed records no Sales placement
+//   S_NO_CALL_TASK (inbox 025) the Sales step creates no call task: its write touches only the import's tables
+//   S_STAFF       (inbox 025) staff and test addresses never go to Sales; the planner asks isStaffTest with hub_cyy.test_emails
+//   S_CONFIRM     (inbox 025) a person who becomes qualified through a staff Confirm is planned for Sales in the same write,
+//                 and the confirm entry records it (sales true) for Undo
+//   S_UNDO        (inbox 025) Undo removes the Sales card only when that confirm placed it and it is still at New Lead (the
+//                 marker tag with it, hub_pipeline_remove on the Sales Pipeline only); a card that moved on is left and said
+//                 so; a New Lead card the confirm did not place is never touched
+//   S_GUARD       (inbox 025) an active route on the New Lead stage or the marker tag holds the Sales step (the writer places
+//                 nobody), while the rest of the attendance write is not blocked by it
 //   M_NO_AUTO     (inbox 023) a suggestion never matches by itself: a display name that only a suggestion rule fits
 //                 (first name + last initial, unique first name) stays unmatched in the import; the route writes
 //                 attendance only from participants_write and, for one person, from participants_confirm after planConfirm
@@ -284,7 +301,16 @@
 //   staff-or-contractor-eligible  the eligible list keeps staff and excluded emails           {M_ELIGIBLE_EXCLUDE}
 //   winner-drawn               the eligible list is shuffled at random                        {M_NO_WINNER}
 //   undo-removes-other-rows    Undo deletes the attended row even when the confirm did not insert it  {M_UNDO}
-// TAMPER=1 reddens the sum (67).
+//   qualified-not-in-sales     the writer places at a stage other than New Lead               {S_QUALIFIED}
+//   unqualified-in-sales       every attendee counts as qualified for Sales                   {S_UNQUAL}
+//   sales-moved-back           the Sales placement is made with only_forward false            {S_FORWARD}
+//   rerun-places-twice         a contact already in Sales is planned again                    {S_RERUN}
+//   call-task-created          the Sales step inserts a call task                             {S_NO_CALL_TASK}
+//   staff-in-sales             staff and test addresses go to Sales                           {S_STAFF}
+//   confirm-skips-sales        a confirmed attendee is never planned for Sales                {S_CONFIRM}
+//   undo-removes-other-sales-card  Undo removes a New Lead card the confirm did not place     {S_UNDO}
+//   route-guard-bypassed-for-sales  a route on New Lead or the marker tag holds nothing       {S_GUARD}
+// TAMPER=1 reddens the sum (76).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -296,7 +322,8 @@ const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = '
 // the staff note's route, component and host card are read as text (tampers apply to them too)
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
-const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, 'lib/ads/zoom-match.ts', 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts']
+const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, 'lib/ads/zoom-match.ts', 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
+  'lib/bookings/placement.ts']
 const TAMPERS = {
   'dedupe': [[KI, '  return p ? idx.get(`p:${p}`) ?? null : null\n', '  return null\n']],
   'first-touch': [[KI, 'const first = signupTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)',
@@ -361,6 +388,15 @@ const TAMPERS = {
   'second-registration-changes-credit': [[RG, '    if (!had || before(r, had)) out.set(r.contact_id, r)', '    if (!had || !before(r, had)) out.set(r.contact_id, r)']],
   'other-signups-shown-to-participant': [[OS_ROUTE, 'export const GET = withStaff(async (req: NextRequest, ctx) => {', 'export const GET = (async (req: NextRequest, ctx: any) => {']],
   'consent-from-browser': [[KW, '    if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue', '    if (!f || got.has(f)) continue']],
+  'qualified-not-in-sales': [[ZI, 'placeContact(db, p.contactId, plan.salesStageId,', "placeContact(db, p.contactId, plan.salesStageId + ':other',"]],
+  'unqualified-in-sales': [[ZI, 'return isQualifiedLead(attended, f.q2) && ', 'return true && ']],
+  'sales-moved-back': [[ZI, ', true, SALES_SOURCE)', ', false, SALES_SOURCE)']],
+  'rerun-places-twice': [[ZI, ' && f.salesCard == null', '']],
+  'call-task-created': [[ZI, '          res.salesPlaced++\n', "          res.salesPlaced++\n          await db.from('tasks').insert({ org_id: orgId, contact_id: p.contactId, source: 'campaign', title: 'Choose Your Year call', status: 'todo' })\n"]],
+  'staff-in-sales': [[ZI, ' && !f.staffTest', '']],
+  'confirm-skips-sales': [[ZI, '  const sales = !!s.sales && salesPlacement(true, f)', "  const sales = !!s.sales && person.matchedBy !== 'confirmed' && salesPlacement(true, f)"]],
+  'undo-removes-other-sales-card': [[ZMF, '  const salesRemove = entry.sales === true && now.salesCard === SALES_NEW_LEAD', '  const salesRemove = now.salesCard === SALES_NEW_LEAD']],
+  'route-guard-bypassed-for-sales': [[ZI, '  return listeningRoutes(routeKeys, [QUALIFIED_MARKER_TAG], [newLeadStageId])', '  return []']],
   'webhook-staff-imported': [[KW, "  return isStaffTest(m.email, { testEmails, utmSource: m.utmSource }) ? 'staff_test' : null", '  return null']],
   'profile-id-none-collides': [[KW, "    if (f === 'profile_id' && notAProfileId(asText(v))) continue\n", '']],
   'suggestion-auto-matched': [[ZI, "  if (confirmed) return { contactId: confirmed, by: 'confirmed' }\n",
@@ -398,6 +434,9 @@ const RED_OF = {
   'staff-test-counted': ['R_STAFF'], 'consent-from-browser': ['K_BROWSER_TEXT'],
   'second-registration-changes-credit': ['O_CREDIT'], 'other-signups-shown-to-participant': ['O_STAFF_ONLY'],
   'lookback-ignored': ['D_LOOKBACK'], 'fill-in-overwrites': ['O_FILL'],
+  'qualified-not-in-sales': ['S_QUALIFIED'], 'unqualified-in-sales': ['S_UNQUAL'], 'sales-moved-back': ['S_FORWARD'], 'rerun-places-twice': ['S_RERUN'],
+  'call-task-created': ['S_NO_CALL_TASK'], 'staff-in-sales': ['S_STAFF'], 'confirm-skips-sales': ['S_CONFIRM'],
+  'undo-removes-other-sales-card': ['S_UNDO'], 'route-guard-bypassed-for-sales': ['S_GUARD'],
   'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
   'suggestion-auto-matched': ['M_NO_AUTO'], 'confirm-writes-other-rows': ['M_CONFIRM_SAME'], 'confirm-twice-writes-twice': ['M_CONFIRM_ONCE'],
   'ambiguous-name-preselected': ['M_AMBIGUOUS'], 'pronoun-or-device-not-stripped': ['M_NORMALISE'],
@@ -431,6 +470,9 @@ for (const rel of [OS_ROUTE, OS_CARD, OS_HOST, ZR, ZPAGE]) {
   }
   TEXT[rel] = src
 }
+// the zoom-import source as compiled (tampers applied), for the Sales wiring checks (inbox 025)
+let TEXT_SRC_ZI = fs.readFileSync(path.join(H.ROOT, 'src', ZI), 'utf8').replace(/\r\n/g, '\n')
+for (const t of active) for (const [file, from, to] of TAMPERS[t]) if (file === ZI) TEXT_SRC_ZI = TEXT_SRC_ZI.split(from).join(to)
 const load = H.install(out)
 const C = load(CT), K = load(KI), L = load(LS), Z = load(ZI), B = load(BE), T = load(CTK), MGc = load(MG), M = load(ML)
 const W = load(WB), LC = load(LCF), RGm = load(RG), KWm = load(KW), RFm = load(RF), ZMm = load(ZMF)
@@ -1925,7 +1967,7 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const conf = ZMm.planConfirm(Z.planAttendee({ contactId: 'E', matchedBy: 'confirmed', rows: [pj('17:00', '18:00', { email: null, name: 'Ann L' })] }, { stored: null, tags: [], card: null }, SET),
       null, { key: 'n:ann l', by: 'U1', at: NOW, rule: 'email from chat' })
     const entryKeys = conf.plan ? Object.keys(conf.plan.insert.metadata.confirms[0]).sort() : []
-    const entryOk = eq(entryKeys, ['at', 'by', 'contact_id', 'inserted', 'key', 'move', 'prev', 'rule', 'tags'])
+    const entryOk = eq(entryKeys, ['at', 'by', 'contact_id', 'inserted', 'key', 'move', 'prev', 'rule', 'sales', 'tags'])
     check('M_CHAT_PRIVATE', !logs.some((l) => /chat/i.test(l)) && reads === 2 && usesOk && pureOk && entryOk,
       { logs: logs.filter((l) => /chat/i.test(l)).length, reads, uses: uses.length, pureOk, entryKeys })
   }
@@ -2026,6 +2068,114 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
     const b0 = plan && plan.plans[0]
     const planOk = !!b0 && !!b0.leadEvent && b0.leadEvent.external_id === 'klaviyo:ben@x.com'
     check('K_PROFILE_NONE', idsOk && planOk, { ids, lead: b0 && b0.leadEvent && b0.leadEvent.external_id, problem: plan && plan.problem })
+  }
+
+  // ══ inbox 025: qualified attendees to the Sales Pipeline at New Lead ══
+  const NL = 'S-NL', MARK = Z.QUALIFIED_MARKER_TAG
+  const SALES_DB = { ...CYY_DB,
+    pipelines: [...CYY_DB.pipelines, { id: 'P-SALES', legacy_key: 'default', name: 'Sales Pipeline', position: 0, org_id: ORG }],
+    pipeline_stages: [...CYY_DB.pipeline_stages, { id: NL, pipeline_id: 'P-SALES', legacy_key: 'stage-0', name: 'New Lead', position: 0, org_id: ORG },
+      { id: 'S-DCS', pipeline_id: 'P-SALES', legacy_key: 'stage-1', name: 'Discovery call Scheduled', position: 1, org_id: ORG }],
+    contacts: [{ id: 'E', tags: [] }] }
+  const sPerson = (by = 'email') => ({ contactId: 'E', matchedBy: by, rows: [pj('17:00', '18:30', { email: 'q@x.com' })] })
+  const sFacts = (o = {}) => ({ stored: null, tags: [], card: 'Registered', q2: 'ready_now', staffTest: false, salesCard: null, ...o })
+  const sPlan = (o = {}, by = 'email') => Z.planAttendee(sPerson(by), sFacts(o), { ...SET, sales: true })
+  const sWrite = async (plans, rpc, held = []) => {
+    const db = H.stubDb(SALES_DB, { rpc: rpc || (() => ({ data: { placed: true }, error: null })) })
+    const res = await Z.writeParticipantImport(db, ORG, { problem: null, blockedBy: [], plans, salesStageId: NL, salesHeldBy: held })
+    return { db, res, places: db.calls.filter((c) => c.rpc === 'hub_pipeline_place' && c.args.p_stage === NL),
+      tagWrites: db.calls.filter((c) => c.table === 'contacts' && c.ops.some((o) => o[0] === 'update')).map((c) => c.ops.find((o) => o[0] === 'update')[1][0].tags || []) }
+  }
+
+  // ── S_QUALIFIED ── (a qualified attendee is placed in Sales at New Lead, with the marker tag)
+  {
+    const a = sPlan(), b = sPlan({ q2: 'In the next few months' })
+    const w = await sWrite([a])
+    const placed = w.places.length === 1 && w.places[0].args.p_source === 'cyy_dec15:qualified' && w.places[0].args.p_contact === 'E' && w.res.salesPlaced === 1
+    const marked = w.tagWrites.some((t) => t.includes(MARK)) && MARK === 'Qualified: CYY Dec 15'
+    check('S_QUALIFIED', a.sales === true && b.sales === true && placed && marked, { a: a.sales, b: b.sales, places: w.places.length, placed: w.res.salesPlaced, tags: w.tagWrites })
+  }
+
+  // ── S_UNQUAL ── (not qualified: never placed in Sales)
+  {
+    // the Sales step follows THE qualified rule (isQualifiedLead, checked on its own by P_QUALIFIED), never its own
+    const q2s = ['just_exploring', null, 'something else', 'ready_now']
+    const cases = q2s.map((q2) => sPlan({ q2 }).sales === C.isQualifiedLead(true, q2))
+      .concat([Z.salesPlacement(false, { q2: 'ready_now', staffTest: false, salesCard: null }) === C.isQualifiedLead(false, 'ready_now')])
+    const short = Z.planAttendee({ contactId: 'E', matchedBy: 'email', rows: [pj('18:20', '18:25', { email: 'q@x.com' })] }, sFacts(), { ...SET, sales: true })
+    check('S_UNQUAL', cases.every(Boolean) && short.sales === false, { cases, short: short.sales })
+  }
+
+  // ── S_FORWARD ── (forward only: the placement never moves anyone back in Sales)
+  {
+    // the plan saw no Sales card, but one appeared further on before the write: hub_pipeline_place must keep it there
+    const race = (name, args) => name === 'hub_pipeline_place' && args.p_source === 'cyy_dec15:qualified'
+      ? { data: args.p_only_forward ? { placed: false, reason: 'already_further' } : { placed: true, moved: true }, error: null } : { data: { placed: true }, error: null }
+    const w = await sWrite([sPlan()], race)
+    const flag = w.db.calls.filter((c) => c.rpc === 'hub_pipeline_place' && c.args.p_source === 'cyy_dec15:qualified').every((c) => c.args.p_only_forward === true)
+    check('S_FORWARD', flag && w.res.salesPlaced === 0 && !w.tagWrites.some((t) => t.includes(MARK)), { places: w.places.map((c) => c.args.p_only_forward), placed: w.res.salesPlaced })
+  }
+
+  // ── S_RERUN ── (a re-run, a second import or a Confirm of someone already in Sales writes nothing new)
+  {
+    const stored = { id: 'AR', metadata: { minutes: 90, stayed_to_end: true, matched_by: 'email', meeting_id: MEET } }
+    const again = sPlan({ stored, tags: [C.TAGS.giveawayEligible, MARK], card: 'Stayed to End', salesCard: 'New Lead' })
+    const further = sPlan({ salesCard: 'Discovery call Scheduled' })
+    const conf = ZMm.planConfirm(sPlan({ salesCard: 'New Lead' }, 'confirmed'), null, { key: 'n:q', by: 'U1', at: NOW, rule: 'exact name' })
+    const entry = conf.plan && conf.plan.insert.metadata.confirms[0]
+    check('S_RERUN', again.sales === false && Z.attendeeWritesNothing(again) && further.sales === false && !!entry && entry.sales === false && conf.plan.sales === false,
+      { again: again.sales, nothing: Z.attendeeWritesNothing(again), further: further.sales, entry: entry && entry.sales })
+  }
+
+  // ── S_NO_CALL_TASK ── (the Sales step creates no call task: it writes positions and the marker tag only)
+  {
+    const w = await sWrite([sPlan()])
+    const tables = Array.from(new Set(w.db.calls.filter((c) => c.table && c.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((c) => c.table)))
+    check('S_NO_CALL_TASK', !tables.includes('tasks') && tables.every((t) => Z.ZOOM_WRITE_TABLES.includes(t)), { tables, placed: w.res.salesPlaced })
+  }
+
+  // ── S_STAFF ── (staff and test addresses never go to Sales; the planner asks THE rule with hub_cyy.test_emails)
+  {
+    const staff = sPlan({ staffTest: true })
+    const zi = TEXT_SRC_ZI
+    const wired = zi.includes('staffTest: isStaffTest(emailOf.get(id), { testEmails })') && zi.includes('const testEmails = readTestEmails(settings.test_emails)')
+    check('S_STAFF', staff.sales === false && Z.salesPlacement(true, { q2: 'ready_now', staffTest: true, salesCard: null }) === false && wired, { staff: staff.sales, wired })
+  }
+
+  // ── S_CONFIRM ── (a person qualified through a staff Confirm gets the same placement, recorded on the confirm)
+  {
+    const p = sPlan({}, 'confirmed')
+    const conf = ZMm.planConfirm(p, null, { key: 'n:q', by: 'U1', at: NOW, rule: 'exact name' })
+    const entry = conf.plan && conf.plan.insert.metadata.confirms[0]
+    check('S_CONFIRM', p.sales === true && !!conf.plan && conf.plan.sales === true && !!entry && entry.sales === true, { planned: p.sales, entry: entry && entry.sales })
+  }
+
+  // ── S_UNDO ── (Undo removes the Sales card only if that confirm placed it and it is still at New Lead)
+  {
+    const ent = (sales) => ({ key: 'n:q', contact_id: 'E', by: 'U1', at: NOW, rule: 'exact name', inserted: true, prev: null, tags: [], move: null, sales })
+    const row = (sales) => ({ id: 'AR', metadata: { minutes: 30, stayed_to_end: false, confirms: [ent(sales)] } })
+    const placedStill = ZMm.planUndo(row(true), 'n:q', { card: null, tags: [MARK], salesCard: 'New Lead' })
+    const movedOn = ZMm.planUndo(row(true), 'n:q', { card: null, tags: [MARK], salesCard: 'Discovery call Scheduled' })
+    const notOurs = ZMm.planUndo(row(false), 'n:q', { card: null, tags: [], salesCard: 'New Lead' })
+    const db = H.stubDb(SALES_DB, { rpc: () => ({ data: true, error: null }) })
+    const res = await Z.writeUndo(db, ORG, 'E', { outcome: 'undo', deleteId: null, restore: null, removeTags: [], cardTo: null, cardLeft: false, salesRemove: true, salesLeft: false })
+    const removes = db.calls.filter((c) => c.rpc === 'hub_pipeline_remove')
+    const pure = placedStill.salesRemove && placedStill.removeTags.includes(MARK) && !movedOn.salesRemove && movedOn.salesLeft && !movedOn.removeTags.includes(MARK)
+      && !notOurs.salesRemove && !notOurs.salesLeft
+    const wrote = removes.length === 1 && removes[0].args.p_pipeline === 'P-SALES' && res.salesRemoved === true
+    check('S_UNDO', pure && wrote, { placedStill: placedStill.salesRemove, movedOn: [movedOn.salesRemove, movedOn.salesLeft], notOurs: notOurs.salesRemove, removes: removes.map((c) => c.args.p_pipeline) })
+  }
+
+  // ── S_GUARD ── (an active route on Sales New Lead or the marker tag holds the Sales step; the rest of the write goes on)
+  {
+    const onStage = Z.salesGuard(['stage:S-NL', 'stage:OTHER'], NL), onTag = Z.salesGuard(['tag:qualified-cyy-dec-15'], NL), other = Z.salesGuard(['stage:S2', 'tag:giveaway-eligible'], NL)
+    const w = await sWrite([sPlan()], null, ['stage:S-NL'])
+    const wired = TEXT_SRC_ZI.includes('{ ...base, sales: !!salesStageId && !salesHeldBy.length }')
+    // the guard is THE route matcher (listeningRoutes, checked on its own by K_NO_ENROLL) on New Lead and the marker tag
+    const same = [['stage:S-NL', 'stage:OTHER'], ['tag:qualified-cyy-dec-15'], ['stage:S2', 'tag:giveaway-eligible']]
+      .every((k) => eq(Z.salesGuard(k, NL), K.listeningRoutes(k, [MARK], [NL])))
+    check('S_GUARD', eq(onStage, ['stage:S-NL']) && same && eq(other, []) && w.places.length === 0 && wired,
+      { onStage, onTag, other, same, places: w.places.length, wired })
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
