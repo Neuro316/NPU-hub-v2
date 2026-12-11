@@ -30,11 +30,11 @@ import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spen
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
 import { webinarEntry } from '@/lib/ads/webinar-entry'
-import { signupHooksOf, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
+import { signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
   outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE,
-  type OutcomeContact, type OutcomeAttribution, type OutcomeCells, type Counts,
+  type OutcomeContact, type OutcomeAttribution, type OutcomeEvent, type OutcomeCells, type Counts,
 } from '@/lib/ads/outcomes'
 import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
@@ -207,16 +207,20 @@ async function loadOutcomes(db: SupabaseClient, since: string, settings: HubAds,
       .eq('org_id', NP_ORG).in('event', ['lead', 'booked', 'enrolled']).gte('at', from).order('id').range(a, b))
     const ids = Array.from(new Set(inRange.rows.map((r) => r.contact_id).filter(Boolean)))
     const pl = await db.from('pipelines').select('id, name').eq('org_id', NP_ORG)
+    // hub_cyy.test_emails: the staff-test rule the scorecard uses (registrantsOf)
+    const cyy = await db.from('org_settings').select('setting_value').eq('org_id', NP_ORG).eq('setting_key', 'hub_cyy').maybeSingle()
+    if (cyy.error) throw new Error('hub_cyy')
+    const testEmails = readTestEmails((cyy.data as any)?.setting_value?.test_emails)
     if (pl.error) throw new Error('pipelines')
     const wnwPipes = ((pl.data ?? []) as { id: string; name: string | null }[]).filter((p) => WNW_PIPELINE.test(String(p.name ?? ''))).map((p) => p.id)
-    const contacts: OutcomeContact[] = [], attribution: OutcomeAttribution[] = [], events: ScoreEvent[] = []
+    const contacts: OutcomeContact[] = [], attribution: OutcomeAttribution[] = [], events: OutcomeEvent[] = []
     const wnw = new Set<string>()
     for (const ch of chunked(ids)) {
       const [c, at, ev, pos] = await Promise.all([
         readAll<OutcomeContact>((x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags, archived_at, merged_into_id').in('id', ch).order('id').range(x, y)),
         readAll<OutcomeAttribution>((x, y) => db.from('contact_attribution')
           .select('contact_id, first_touch_at, ad_id, ad_name, adset_name, campaign_name, utm_source, utm_content, utm_term').in('contact_id', ch).order('contact_id').range(x, y)),
-        readAll<ScoreEvent>((x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id')
+        readAll<OutcomeEvent>((x, y) => db.from('ad_events').select('contact_id, event, at, value, external_id, source, metadata')
           .eq('org_id', NP_ORG).in('event', ['lead', 'booked', 'enrolled']).in('contact_id', ch).order('id').range(x, y)),
         wnwPipes.length
           ? readAll<{ contact_id: string }>((x, y) => db.from('contact_pipeline_positions').select('contact_id').in('pipeline_id', wnwPipes).in('contact_id', ch).order('contact_id').range(x, y))
@@ -226,7 +230,7 @@ async function loadOutcomes(db: SupabaseClient, since: string, settings: HubAds,
       for (const p of pos.rows) wnw.add(p.contact_id)
     }
     const t = outcomeTables(contacts, attribution, events, wnw, settings,
-      { from, to: null, windowDays: settings.attribution_window_days })
+      { from, to: null, windowDays: settings.attribution_window_days }, { testEmails })
     const zero: Counts = { leads: 0, calls: 0, enrolments: 0 }
     const hooks: Record<string, OutcomeCells> = {}
     for (const h of spendOf.hooks) hooks[h.row] = outcomeCells(t.byHook[h.row as keyof typeof t.byHook] ?? zero, h.spend)

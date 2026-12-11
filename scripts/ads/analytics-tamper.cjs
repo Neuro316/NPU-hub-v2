@@ -115,6 +115,8 @@
 //                under its keyword, never in W1, and the hook Total leaves them out
 //   O_GSPEND     a Google row's cost per call and per enrolment read "spend not imported", never 0
 //   O_WNW        a person with a card in a WNW pipeline is left out of every count and counted in wnw_left_out
+//   O_LEADSREG   Hub leads are registrants (registrantsOf): a workbook-only person and a hub_cyy.test_emails person are
+//                not Hub leads; a person with two registrations is one Hub lead on the earlier one's hook (W1)
 //   B_HOOKMAP    each of "CYY Dec 9 H0/H1/H4/H5/H6/H7", and each with " (nonprod)", maps to its own email_dec9 key
 //   B_HOOKBOUND  "CYY Dec 9 H10" matches nothing; "CYY Dec 9 H1 (nonprod)", "cyy dec 9 h1" and a padded name match
 //                H1; "Sensorium, Dec 9 (nonprod test send)" still matches sensorium_dec9
@@ -182,6 +184,7 @@
 //   google      the Google test is skipped, so a Google visitor lands in a Meta hook row            {O_GOOGLE}
 //   gspend      a Google row's cost reads 0 instead of spend not imported                           {O_GSPEND}
 //   wnw         WNW persons are counted                                                             {O_WNW}
+//   hleadsreg   Hub leads count every registration source and ignore hub_cyy.test_emails           {O_LEADSREG}
 //   bhookmap    one of the five Dec 9 entries maps to the wrong key    {B_HOOKMAP}
 //   bhookbound  the name match goes back to a bare prefix             {B_HOOKBOUND}
 //   hooktest    the summary sorts by clicks and divides sign-ups by delivered  {B_HOOKTEST}
@@ -195,7 +198,7 @@ const fs = require('fs'), path = require('path')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
-const OUT = 'lib/ads/outcomes.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
+const OUT = 'lib/ads/outcomes.ts', REG = 'lib/ads/registrations.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
   rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
@@ -273,6 +276,8 @@ const TAMPERS = {
   google: [[OUT, '    if (isGoogle(first)) {\n', '    if (false) {\n']],
   gspend: [[OUT, "(spend === 'not imported' ? SPEND_NOT_IMPORTED :", "(spend === 'not imported' ? 0 :"]],
   wnw: [[OUT, '    if (g.some((c) => wnwContactIds.has(c.id))) { wnw++; continue }\n', '    if (g.some((c) => wnwContactIds.has(c.id))) { wnw++ }\n']],
+  hleadsreg: [[OUT, 'registrantsOf(regRows, g, { testEmails: reg.testEmails })',
+    "registrantsOf(regRows, g, { sources: ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'website_workbook'], testEmails: [] })"]],
   bhookmap: [[BC, "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h5' }", "{ name: 'CYY Dec 9 H5', hook: 'email_dec9_h4' }"]],
   bhookbound: [[BC, 'const hit = n === e || (n.startsWith(e) && /[^a-z0-9]/.test(n.charAt(e.length)))', 'const hit = n.startsWith(e)']],
   hooktest: [
@@ -294,14 +299,14 @@ const RED_OF = {
   livetoday: ['L_LIVETODAY'], stale: ['L_STALE'], ctrmark: ['L_CTRMARK'], exclude: ['X_EXCLUDE'], excdefault: ['X_EXCDEFAULT'],
   nolead: ['N_NOLEAD'], noleadwhere: ['N_NOLEADWHERE'],
   h7row: ['H_H7ROW'], workbook: ['W_WORKBOOK'],
-  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
+  hcalls: ['O_CALLS'], hcost: ['O_COST'], hl2c: ['O_L2C'], genrol: ['O_ENROL'], google: ['O_GOOGLE'], gspend: ['O_GSPEND'], wnw: ['O_WNW'], hleadsreg: ['O_LEADSREG'], bhookmap: ['B_HOOKMAP'], bhookbound: ['B_HOOKBOUND'], hooktest: ['B_HOOKTEST'],
 }
 
 const active = H.selectors(TAMPERS)
 for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
 const out = H.compile({}, [], 'hub-ads-analytics')
 const hits = Object.fromEntries(active.map((t) => [t, 0]))
-for (const rel of [ROI, OUT, SP, CAPI, CONTRACT, BC]) {
+for (const rel of [ROI, OUT, REG, SP, CAPI, CONTRACT, BC]) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
@@ -1169,7 +1174,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
 
     // Google: utm_source "Google " with utm_content W1 and keyword neurofeedback
     const tg = outcomeTables([C('g1', 'g1@example.com')], [A('g1', { utm_source: 'Google ', utm_content: 'W1', utm_term: 'neurofeedback' })],
-      [E('g1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(), NOLISTS, R)
+      [E('g1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page' })], new Set(), NOLISTS, R)
     run('O_GOOGLE', [
       ['keyword row', tg.google.map((g) => `${g.keyword}:${g.leads}`).join(','), 'neurofeedback:1'],
       ['not in W1', tg.byHook.W1.leads, 0],
@@ -1184,8 +1189,22 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     // WNW: two cards of one WNW person (one in the WNW pipeline) and one Neuro Progeny person, all W1 leads
     const tw = outcomeTables([C('w1', 'wnw@example.com'), C('w2', 'wnw@example.com'), C('n1', 'np@example.com')],
       [A('w1', { utm_content: 'W1' }), A('w2', { utm_content: 'W1' }), A('n1', { utm_content: 'W1' })],
-      [E('w2', 'lead', '2026-11-03T12:00:00.000Z'), E('n1', 'lead', '2026-11-03T12:00:00.000Z')], new Set(['w1']), NOLISTS, R)
+      [E('w2', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page', metadata: { hook: 'W1' } }), E('n1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page', metadata: { hook: 'W1' } })], new Set(['w1']), NOLISTS, R)
     run('O_WNW', [['W1 leads', tw.byHook.W1.leads, 1], ['left out as WNW', tw.wnw_left_out, 1]])
+
+    // Hub leads from the registration record: a workbook-only person, a staff test (hub_cyy.test_emails) and a person
+    // with two registrations (W1 earlier, H5 later) give one Hub lead, on the earlier registration's row
+    const tr = outcomeTables([C('r1', 'wb@example.com'), C('r2', 'qa@example.com'), C('r3', 'two@example.com')],
+      [A('r1'), A('r2'), A('r3')], [
+        E('r1', 'lead', '2026-11-03T12:00:00.000Z', { source: 'website_workbook', external_id: 'workbook:wb@example.com', metadata: { hook: 'W1' } }),
+        E('r2', 'lead', '2026-11-03T12:00:00.000Z', { source: 'live_page', external_id: 'live:2', metadata: { hook: 'W1' } }),
+        E('r3', 'lead', '2026-11-05T12:00:00.000Z', { source: 'zoom_direct', external_id: 'zoom:3', metadata: { hook: 'H5' } }),
+        E('r3', 'lead', '2026-11-04T12:00:00.000Z', { source: 'klaviyo_cyy', external_id: 'klaviyo:3', metadata: { hook: 'W1' } }),
+      ], new Set(), NOLISTS, R, { testEmails: ['qa@example.com'] })
+    run('O_LEADSREG', [
+      ['Hub leads in all', Object.values(tr.byHook).reduce((n, c) => n + c.leads, 0), 1],
+      ['on the earlier registration (W1)', tr.byHook.W1.leads, 1],
+    ])
   }
 
   H.report(rows, active, RED_OF, () => fs.rmSync(out, { recursive: true, force: true }))
