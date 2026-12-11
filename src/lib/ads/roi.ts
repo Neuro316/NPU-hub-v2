@@ -107,6 +107,8 @@ export interface HubAds {
   capi_enabled: boolean
   /** When not empty, sends go to Meta's Test Events and never consume the queue. */
   capi_test_event_code: string
+  /** Google Ads customer id (digits) to brand, so NP and WNW Google spend stay apart. Empty: the two env ids are used. */
+  google_customer_brands: Record<string, 'np' | 'wnw'>
   [k: string]: unknown
 }
 
@@ -124,6 +126,7 @@ export const HUB_ADS_DEFAULTS: HubAds = {
   campaign_name_exclude: ['Marketplace listing boosted'],
   capi_enabled: false,
   capi_test_event_code: '',
+  google_customer_brands: {},
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -168,6 +171,11 @@ export function parseHubAds(value: unknown): HubAds {
     // only a real true turns the Conversions API on
     capi_enabled: v.capi_enabled === true,
     capi_test_event_code: typeof v.capi_test_event_code === 'string' ? v.capi_test_event_code.trim() : d.capi_test_event_code,
+    // only digit ids mapped to np or wnw are kept; anything else is dropped
+    google_customer_brands: isObj(v.google_customer_brands)
+      ? Object.fromEntries(Object.entries(v.google_customer_brands)
+        .map(([k, b]) => [k.replace(/\D/g, ''), b] as const).filter(([k, b]) => !!k && (b === 'np' || b === 'wnw'))) as Record<string, 'np' | 'wnw'>
+      : {},
   }
 }
 

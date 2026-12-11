@@ -22,6 +22,12 @@
 // one per keyword (utm_term, "(no keyword)" when empty). Google rows never feed a Meta hook row or the hook Total, even
 // when their utm_content looks like a hook, and their spend reads 'spend not imported' until a Google spend import exists.
 //
+// A Google visitor's brand (hub-analytics inbox 013) comes from their first touch's utm_campaign, before any count:
+// "wnw-search-local" (WNW's final URL suffix; case and outer spaces ignored) or a WNW campaign id is WNW, left out like
+// a WNW pipeline person; an NP campaign id is NP; anything else counts as NP and is counted in google_unrecognised, so a
+// new campaign or a changed suffix shows. utm_campaign is read as a campaign id only when it is all digits, and spend
+// never joins a visitor by utm_campaign: the join stays by keyword, NP visitors to NP spend only.
+//
 // Waynesville Neuro Wellness: WNW contacts live in the Neuro Progeny org. A person is WNW when any of their cards sits in
 // a WNW pipeline (the Hub's own brand rule: a pipeline whose name matches "waynesville", as hub_256 decides brand). They
 // are left out of every count here and counted once in wnw_left_out.
@@ -49,7 +55,7 @@ export interface OutcomeContact {
 export interface OutcomeAttribution {
   contact_id: string; first_touch_at: string
   ad_id?: string | null; ad_name?: string | null; adset_name?: string | null; campaign_name?: string | null
-  utm_source?: string | null; utm_content?: string | null; utm_term?: string | null
+  utm_source?: string | null; utm_content?: string | null; utm_term?: string | null; utm_campaign?: string | null
 }
 export interface OutcomeRange {
   /** inclusive start, ISO instant */
@@ -66,12 +72,32 @@ export interface OutcomeTables {
   byAd: Record<string, Counts>
   google: ({ keyword: string } & Counts)[]
   wnw_left_out: number
+  /** NP-counted Google visitors whose utm_campaign is neither WNW's nor a known campaign id */
+  google_unrecognised: number
 }
 
 const zero = (): Counts => ({ leads: 0, calls: 0, enrolments: 0 })
 const inRange = (at: string, r: OutcomeRange) => {
   const t = Date.parse(at)
   return Number.isFinite(t) && t >= Date.parse(r.from) && (r.to === null || t < Date.parse(r.to))
+}
+
+/** WNW's Google final URL suffix sets utm_campaign to this (coordinator, Dec 10 2026). */
+export const WNW_UTM_CAMPAIGN = 'wnw-search-local'
+/** The Google campaign ids known on Dec 10 2026 (NP 24598383741, WNW 24598506432); ids on spend rows add to these. */
+export const GOOGLE_CAMPAIGN_IDS: { np: readonly string[]; wnw: readonly string[] } = { np: ['24598383741'], wnw: ['24598506432'] }
+export interface GoogleCampaignIds { np: ReadonlySet<string>; wnw: ReadonlySet<string> }
+export const defaultCampaignIds = (): GoogleCampaignIds => ({ np: new Set(GOOGLE_CAMPAIGN_IDS.np), wnw: new Set(GOOGLE_CAMPAIGN_IDS.wnw) })
+
+/** A Google visitor's brand from their first-touch utm_campaign. A campaign id is trusted only when it is all digits. */
+export function googleBrandOf(utmCampaign: unknown, ids: GoogleCampaignIds): 'np' | 'wnw' | 'unrecognised' {
+  const v = String(utmCampaign ?? '').trim()
+  if (v.toLowerCase() === WNW_UTM_CAMPAIGN) return 'wnw'
+  if (/^\d+$/.test(v)) {
+    if (ids.wnw.has(v)) return 'wnw'
+    if (ids.np.has(v)) return 'np'
+  }
+  return 'unrecognised'
 }
 
 /** True when the first touch is a Google Ads visit (utm_source google or adwords). */
@@ -98,11 +124,11 @@ export type OutcomeEvent = ScoreEvent & { source?: string | null }
 
 export function outcomeTables(contacts: readonly OutcomeContact[], attribution: readonly OutcomeAttribution[],
   events: readonly OutcomeEvent[], wnwContactIds: ReadonlySet<string>, lists: CampaignLists, range: OutcomeRange,
-  reg: { testEmails?: readonly string[] } = {}): OutcomeTables {
+  reg: { testEmails?: readonly string[] } = {}, googleIds: GoogleCampaignIds = defaultCampaignIds()): OutcomeTables {
   const byHook = Object.fromEntries([...HOOK_ROWS, 'organic'].map((h) => [h, zero()])) as Record<HookRow | 'organic', Counts>
   const byAd: Record<string, Counts> = {}
   const google = new Map<string, Counts>()
-  let wnw = 0
+  let wnw = 0, unrecognised = 0
   const attrOf = new Map<string, OutcomeAttribution[]>()
   for (const a of attribution) { const l = attrOf.get(a.contact_id) ?? []; l.push(a); attrOf.set(a.contact_id, l) }
   const evOf = new Map<string, OutcomeEvent[]>()
@@ -114,6 +140,12 @@ export function outcomeTables(contacts: readonly OutcomeContact[], attribution: 
     const evs = g.flatMap((c) => evOf.get(c.id) ?? [])
     const first = g.flatMap((c) => attrOf.get(c.id) ?? [])
       .sort((a, b) => Date.parse(a.first_touch_at) - Date.parse(b.first_touch_at))[0]
+    // a Google visitor's brand, before any count: WNW is left out like a WNW pipeline person
+    if (first && isGoogle(first)) {
+      const brand = googleBrandOf(first.utm_campaign, googleIds)
+      if (brand === 'wnw') { wnw++; continue }
+      if (brand === 'unrecognised') unrecognised++
+    }
     // a first touch from a campaign the lists leave out is left out, as its spend is
     if (first && first.campaign_name && !countsCampaign(first.campaign_name, lists)) continue
     const leadsAt = evs.filter((e) => e.event === 'lead').map((e) => e.at).sort((a, b) => Date.parse(a) - Date.parse(b))
@@ -151,6 +183,7 @@ export function outcomeTables(contacts: readonly OutcomeContact[], attribution: 
     byHook, byAd,
     google: Array.from(google, ([keyword, c]) => ({ keyword, ...c })).sort((a, b) => b.leads - a.leads || a.keyword.localeCompare(b.keyword)),
     wnw_left_out: wnw,
+    google_unrecognised: unrecognised,
   }
 }
 
@@ -184,4 +217,91 @@ export function hookTotal(t: OutcomeTables): Counts {
   const s = zero()
   for (const h of HOOK_ROWS) { s.leads += t.byHook[h].leads; s.calls += t.byHook[h].calls; s.enrolments += t.byHook[h].enrolments }
   return s
+}
+
+// ── Google Ads spend on the keyword rows (hub-analytics inbox 012 Part B) ─────────────────────────────────────────────
+// ad_spend_daily rows of platform 'google' (src/lib/ads/google-spend.ts), ad_id <customer>:<ad group>:<criterion> or
+// <customer>:campaign:<campaign>. The customer id says the brand (hub_ads.google_customer_brands, else the two env ids):
+// only NP spend joins the Neuro Progeny keyword rows; WNW spend is a total shown apart, never in these tables.
+// The join is on the keyword text, case and outer spaces ignored; spend with no Hub keyword row is a line of its own.
+
+export type Brand = 'np' | 'wnw'
+const ids = (v: unknown) => String(v ?? '').replace(/\D/g, '')
+
+/** The brand of each Google customer id: the stored map when it has entries, else NP and WNW from the env ids. */
+export function brandMap(stored: Record<string, Brand> | null | undefined, npId: string | null | undefined, wnwId: string | null | undefined): Record<string, Brand> {
+  if (stored && Object.keys(stored).length) return { ...stored }
+  const out: Record<string, Brand> = {}
+  if (ids(npId)) out[ids(npId)] = 'np'
+  if (ids(wnwId)) out[ids(wnwId)] = 'wnw'
+  return out
+}
+
+export interface GoogleSpendLine { ad_id: string; ad_name: string | null; campaign_id?: string | null; spend: number | string; impressions: number | string; clicks: number | string }
+
+/** The known campaign ids plus every campaign id on the range's Google spend rows, by the brand of their customer id. */
+export function campaignIdsOf(spend: readonly GoogleSpendLine[], brands: Record<string, Brand>): GoogleCampaignIds {
+  const np = new Set(GOOGLE_CAMPAIGN_IDS.np), wnw = new Set(GOOGLE_CAMPAIGN_IDS.wnw)
+  for (const r of spend) {
+    const id = String(r.campaign_id ?? '').trim()
+    if (!/^\d+$/.test(id)) continue
+    const b = brands[String(r.ad_id ?? '').split(':')[0]]
+    if (b === 'np') np.add(id)
+    else if (b === 'wnw') wnw.add(id)
+  }
+  return { np, wnw }
+}
+export interface GoogleRow extends Counts { keyword: string; spend: number; impressions: number; clicks: number }
+export interface GoogleJoin {
+  rows: GoogleRow[]
+  /** NP Google spend rows exist for the range */
+  imported: boolean
+  np_spend: number
+  wnw_spend: number
+  /** spend on a customer id with no brand */
+  other_spend: number
+}
+
+const keyOf = (v: unknown) => String(v ?? '').trim().toLowerCase()
+const cents = (x: number) => Math.round(x * 100) / 100
+const num0 = (v: unknown) => { const x = Number(v ?? 0); return Number.isFinite(x) ? x : 0 }
+
+export function joinGoogle(spend: readonly GoogleSpendLine[], brands: Record<string, Brand>, hub: readonly ({ keyword: string } & Counts)[]): GoogleJoin {
+  const rows = new Map<string, GoogleRow>()
+  for (const h of hub) rows.set(keyOf(h.keyword), { keyword: h.keyword, leads: h.leads, calls: h.calls, enrolments: h.enrolments, spend: 0, impressions: 0, clicks: 0 })
+  let np = 0, wnw = 0, other = 0, npRows = 0
+  for (const r of spend) {
+    const sp = num0(r.spend)
+    const b = brands[String(r.ad_id ?? '').split(':')[0]]
+    if (b === 'wnw') { wnw += sp; continue }
+    if (b !== 'np') { other += sp; continue }
+    np += sp; npRows++
+    const kw = String(r.ad_name ?? '').trim() || NO_KEYWORD
+    const k = keyOf(kw)
+    if (!rows.has(k)) rows.set(k, { keyword: kw, leads: 0, calls: 0, enrolments: 0, spend: 0, impressions: 0, clicks: 0 })
+    const row = rows.get(k)!
+    row.spend += sp; row.impressions += num0(r.impressions); row.clicks += num0(r.clicks)
+  }
+  return {
+    rows: Array.from(rows.values()).map((r) => ({ ...r, spend: cents(r.spend) }))
+      .sort((a, b) => b.leads - a.leads || b.spend - a.spend || a.keyword.localeCompare(b.keyword)),
+    imported: npRows > 0, np_spend: cents(np), wnw_spend: cents(wnw), other_spend: cents(other),
+  }
+}
+
+export interface GoogleCells extends OutcomeCells {
+  keyword: string; leads: number
+  spend: number | typeof SPEND_NOT_IMPORTED; impressions: number | typeof SPEND_NOT_IMPORTED; clicks: number | typeof SPEND_NOT_IMPORTED
+  ctr: number | null | typeof SPEND_NOT_IMPORTED; cost_per_lead: number | null | typeof SPEND_NOT_IMPORTED
+}
+
+/** One Google keyword row's cells: spend and costs once NP Google spend exists for the range, else spend not imported. */
+export function googleCells(r: GoogleRow, imported: boolean): GoogleCells {
+  const per = (n: number, d: number) => (d > 0 ? Math.round((n / d) * 10000) / 10000 : null)
+  const ni = SPEND_NOT_IMPORTED
+  return {
+    keyword: r.keyword, leads: r.leads, ...outcomeCells(r, imported ? r.spend : 'not imported'),
+    spend: imported ? r.spend : ni, impressions: imported ? r.impressions : ni, clicks: imported ? r.clicks : ni,
+    ctr: imported ? per(r.clicks, r.impressions) : ni, cost_per_lead: imported ? per(r.spend, r.leads) : ni,
+  }
 }
