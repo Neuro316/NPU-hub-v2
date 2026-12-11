@@ -16,6 +16,9 @@
 //   readers   the booking sync's completed stage, the lifecycle scan and the Choose Your Year derivation wait for the
 //             verdict (attendanceGate); with none by end plus buffer plus ATTENDANCE_FALLBACK_DAYS they fall back to the
 //             old rule (held once the end has passed). A person's 'arrived' or 'no_show' in the University always wins.
+//   touchpoint the post-call touchpoint (touchpoints/detect.ts, Shane's ruling on outbox 036): a Zoom call counts as held
+//             only on a held verdict, so missed, exception or no verdict never raises it; while hub_booking_attendance
+//             is unreadable (hub_264 not applied) today's rule stands, as in collect.ts (postCallHeld)
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { bookingComplete } from './placement'
 
@@ -162,14 +165,29 @@ export function planAttendanceWrite(existing: ExistingAttendance | null | undefi
 const chunks = <T,>(xs: T[], n = 200): T[][] => { const out: T[][] = []; for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n)); return out }
 
 /**
+ * The post-call touchpoint's rule: a Zoom call booking counts as held only when its verdict is held. Missed, exception or
+ * no verdict yet is not held. A booking that is not a Zoom call, or a run where hub_booking_attendance is unreadable
+ * (hub_264 not applied), keeps today's rule (held once the end has passed), as collect.ts does.
+ */
+export function postCallHeld(f: AttendanceFacts | null | undefined, readable: boolean): boolean {
+  if (!readable || !f?.zoomCall) return true
+  return f.outcome === 'held'
+}
+
+/**
  * For the readers: whether each booking is a Zoom call booking, and its verdict. A failed University read throws (the
  * caller's run fails, as for its own reads). An unreadable hub_booking_attendance (not applied yet) leaves every verdict
  * unknown, so Zoom call bookings wait: nothing is treated as held early.
  */
 export async function loadAttendanceFacts(db: SupabaseClient, bookingIds: string[]): Promise<Map<string, AttendanceFacts>> {
+  return (await loadAttendanceState(db, bookingIds)).facts
+}
+
+/** loadAttendanceFacts, plus whether hub_booking_attendance could be read at all (false until hub_264 is applied). */
+export async function loadAttendanceState(db: SupabaseClient, bookingIds: string[]): Promise<{ readable: boolean; facts: Map<string, AttendanceFacts> }> {
   const out = new Map<string, AttendanceFacts>()
   const ids = Array.from(new Set(bookingIds.filter(Boolean)))
-  if (!ids.length) return out
+  if (!ids.length) return { readable: true, facts: out }
   const books: Array<{ id: string; appointment_type_id: string; location_kind: string | null }> = []
   for (const ch of chunks(ids)) {
     const { data, error } = await db.from('nr_bookings').select('id, appointment_type_id, location_kind').in('id', ch)
@@ -184,11 +202,12 @@ export async function loadAttendanceFacts(db: SupabaseClient, bookingIds: string
     for (const t of (data ?? []) as CallTypeRow[]) if (isCallType(t)) callType.add(t.id)
   }
   const outcome = new Map<string, AttendanceOutcome>()
+  let readable = true
   for (const ch of chunks(ids)) {
     const { data, error } = await db.from(ATTENDANCE_TABLE).select('booking_id, outcome').in('booking_id', ch)
-    if (error) { console.warn(`[attendance] ${ATTENDANCE_TABLE} unreadable, Zoom calls wait: ${error.code ?? 'unknown'}`); outcome.clear(); break }
+    if (error) { console.warn(`[attendance] ${ATTENDANCE_TABLE} unreadable, Zoom calls wait: ${error.code ?? 'unknown'}`); outcome.clear(); readable = false; break }
     for (const r of (data ?? []) as any[]) outcome.set(String(r.booking_id), r.outcome)
   }
   for (const b of books) out.set(b.id, { zoomCall: b.location_kind === 'zoom' && callType.has(b.appointment_type_id), outcome: outcome.get(b.id) ?? null })
-  return out
+  return { readable, facts: out }
 }
