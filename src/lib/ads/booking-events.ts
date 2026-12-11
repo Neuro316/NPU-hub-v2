@@ -7,7 +7,8 @@
 // plan says.
 //
 // WHAT IT WRITES, AND NOTHING ELSE: contacts (a booker the Hub did not know; a missing tag), contact_attribution (a
-// first-touch row only when the contact has none; booking_answers only where still null), ad_events, and the card
+// first-touch row only when the contact has none; booking_answers only where still null; the latest touch from a booked
+// event through src/lib/ads/booking-attribution.ts), ad_events, and the card
 // through hub_pipeline_place. Never consent (a booking carries none), never a send, never an enrollment. First touch is
 // never changed.
 //
@@ -31,6 +32,10 @@ import { personKeys } from '@/lib/contacts/same-person'
 import { cyyPipeline, forwardMove, moveForward } from '@/lib/pipelines/live-show'
 import { loadPipelines } from '@/lib/pipelines/positions'
 import { buildIndex, matchRow, liveContacts, createContact, addMissingTags, listeningRoutes, type ContactSnap } from '@/lib/ads/klaviyo-import'
+import {
+  BOOKING_ATTRIBUTION_SOURCE, CLICK_ID_KEYS, LANDING_PAGE_KEY, LATEST_SELECT, firstTouchColumns, latestTouchColumns, planBookingTouch,
+  readBookingTouch, writeBookingTouch, type LatestTouch, type TouchPlan,
+} from '@/lib/ads/booking-attribution'
 import { REGISTRATION_EVENT, REGISTRATION_SOURCES } from '@/lib/ads/registrations'
 
 /** Tables this module writes, and RPCs it calls. Nothing else. */
@@ -71,6 +76,7 @@ export function validateBookingEvent(body: unknown): { ok: true; event: Universi
   if (!(b.cid === undefined || b.cid === null || (typeof b.cid === 'string' && UUID.test(b.cid)))) bad.push('cid')
   if (!optStr(b.phone)) bad.push('phone')
   for (const k of UTM_KEYS) if (!optStr(b[k])) bad.push(k)
+  for (const k of [...CLICK_ID_KEYS, LANDING_PAGE_KEY]) if (!optStr(b[k])) bad.push(k)
   if (!(b.booking_answers === undefined || b.booking_answers === null || (typeof b.booking_answers === 'object' && !Array.isArray(b.booking_answers)))) bad.push('booking_answers')
   const needsTime = b.kind === 'booked' || b.kind === 'rescheduled'
   if (needsTime ? !isIso(b.scheduled_for) : !(b.scheduled_for === undefined || b.scheduled_for === null || isIso(b.scheduled_for))) bad.push('scheduled_for')
@@ -82,6 +88,7 @@ export function validateBookingEvent(body: unknown): { ok: true; event: Universi
     event: {
       kind: b.kind as UniversityBookingEvent['kind'], cid: s(b.cid), email: String(b.email).trim(), phone: s(b.phone),
       utm_source: s(b.utm_source), utm_medium: s(b.utm_medium), utm_campaign: s(b.utm_campaign), utm_content: s(b.utm_content), utm_term: s(b.utm_term),
+      gclid: s(b.gclid), gbraid: s(b.gbraid), wbraid: s(b.wbraid), fbclid: s(b.fbclid), np_page: s(b.np_page),
       booking_answers: (b.booking_answers as Record<string, unknown> | null | undefined) ?? null,
       // stored in the one id scheme: booking:<id> for a booking kind, payment:<id> for enrolled
       scheduled_for: s(b.scheduled_for), external_id: storedExternalId(b.kind as UniversityBookingEvent['kind'], String(b.external_id)),
@@ -121,8 +128,8 @@ export function resolveBookingContact(f: ResolveFacts): { contactId: string | nu
 export interface BookingFacts {
   /** the resolved contact, or null: a new one is created */
   contact: Pick<ContactSnap, 'id' | 'tags'> | null
-  /** the contact's attribution row, or null when it has none */
-  attribution: { booking_answers: unknown } | null
+  /** the contact's attribution row (booking_answers and its latest-touch columns), or null when it has none */
+  attribution: ({ booking_answers: unknown } & Partial<LatestTouch>) | null
   /** stage name of the contact's card in Choose Your Year Dec 15, or null */
   card: string | null
   /** this booking's booked row on this contact, or null */
@@ -157,6 +164,8 @@ export interface BookingPlan {
   rowPatches?: Array<{ id: string; metadata: Record<string, unknown> }>
   /** inferred held rows to delete (a no-show mark arrived); a held row that is not inferred is never listed */
   deleteInferredHeld?: string[]
+  /** the latest touch on an existing attribution row (a booked event only; src/lib/ads/booking-attribution.ts), or null */
+  touch?: TouchPlan | null
   /** nothing to write: a repeat */
   duplicate: boolean
 }
@@ -174,10 +183,19 @@ export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: B
     org_id: orgId, first_name: 'Unknown', last_name: '', email: ev.email, phone: ev.phone ? toE164(ev.phone) ?? ev.phone : null,
     source: UNIVERSITY_CONTACT_SOURCE, acquisition_source: BOOKING_EVENT_SOURCE, tags: want,
   }
+  // the ad source (inbox 013, 014): the same pure rules as the booking sync. First touch only on a new row; the latest
+  // touch from a booked event only, booked time = the time the Hub received it, booking id without its prefix
+  const touch = readBookingTouch(ev)
+  const bareBooking = ev.external_id.startsWith(BOOKING_ID_PREFIX) ? ev.external_id.slice(BOOKING_ID_PREFIX.length) : ev.external_id
   const attribution = f.attribution ? null : {
     org_id: orgId, source: BOOKING_EVENT_SOURCE, platform: null, ...utm, q1: null, q2: null, qualifiers: {},
     booking_answers: answers, first_touch_at: nowIso, landed_via: null,
+    ...firstTouchColumns(touch), ...(ev.kind === 'booked' ? latestTouchColumns(touch, nowIso, bareBooking) : {}),
   }
+  const touchPlan = f.attribution && ev.kind === 'booked'
+    ? planBookingTouch({ typeId: null, discoveryTypes: new Set(), status: null, bookingId: bareBooking, bookedAt: nowIso, touch, existing: f.attribution })
+    : null
+  const touchWrite = touchPlan && touchPlan.write ? touchPlan : null
   const fillAnswers = f.attribution && f.attribution.booking_answers == null && answers ? answers : null
 
   const row = (event: 'booked' | 'held' | 'enrolled', metadata: Record<string, unknown>, value: number | null = null) =>
@@ -225,8 +243,8 @@ export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: B
   }
 
   const duplicate = !create && !attribution && !fillAnswers && !tagsToAdd.length && !inserts.length && !bookedPatch && !move
-    && !rowPatches.length && !deleteInferredHeld.length
-  return { create, attribution, fillAnswers, tagsToAdd, inserts, bookedPatch, move, moveSkipped, duplicate, rowPatches, deleteInferredHeld }
+    && !rowPatches.length && !deleteInferredHeld.length && !touchWrite
+  return { create, attribution, fillAnswers, tagsToAdd, inserts, bookedPatch, move, moveSkipped, duplicate, rowPatches, deleteInferredHeld, touch: touchWrite }
 }
 
 /** A held row's metadata without the inferred mark. */
@@ -259,7 +277,7 @@ export type BookingProblem = 'settings_missing' | 'settings_ambiguous' | 'pipeli
 export interface BookingResult {
   outcome: 'written' | 'duplicate'
   contact: ResolvedBy
-  wrote: { contact: number; attribution: number; answers: number; tags: number; events: number; patched: number; deleted: number; card: number }
+  wrote: { contact: number; attribution: number; answers: number; tags: number; events: number; patched: number; deleted: number; card: number; touch?: number }
   stage_move_skipped: string | null
   errors: Array<{ step: string; code: string }>
 }
@@ -332,7 +350,7 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
   let attribution: BookingFacts['attribution'] = null, card: string | null = null
   if (contact) {
     const [a, pos] = await Promise.all([
-      db.from('contact_attribution').select('booking_answers').eq('contact_id', contact.id).maybeSingle(),
+      db.from('contact_attribution').select(`booking_answers, ${LATEST_SELECT}`).eq('contact_id', contact.id).maybeSingle(),
       db.from('contact_pipeline_positions').select('stage_id').eq('contact_id', contact.id).eq('pipeline_id', cyy.pipeline.id).maybeSingle(),
     ])
     if (a.error) throw fail('contact_attribution', a.error)
@@ -381,6 +399,10 @@ export async function writeBookingPlan(db: SupabaseClient, orgId: string, plan: 
   if (plan.attribution) {
     const { error } = await db.from('contact_attribution').insert({ ...plan.attribution, contact_id: id })
     if (error && error.code !== '23505') err('attribution', error); else if (!error) res.wrote.attribution++
+  }
+  if (plan.touch) {
+    const t = await writeBookingTouch(db, plan.touch, { contact_id: id, org_id: orgId, source: BOOKING_EVENT_SOURCE, first_touch_at: new Date().toISOString() })
+    if (t.code) err('touch', { code: t.code }); else if (t.wrote) res.wrote.touch = (res.wrote.touch ?? 0) + 1
   }
   if (plan.fillAnswers) {
     const { error } = await db.from('contact_attribution').update({ booking_answers: plan.fillAnswers }).eq('contact_id', id).is('booking_answers', null)
@@ -702,9 +724,10 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
   const cyy = cyyPipeline(pipelines)
   if (!cyy) return empty('pipeline_missing')
 
-  // the registrants (a registration record each), with their first touch and their cards
+  // the registrants (a registration record each), with their first touch and their cards. A university_booking row is
+  // not a Choose Your Year first touch; membership is a registration record.
   const attr = await pagedRead<{ contact_id: string; first_touch_at: string }>((a, b) =>
-    db.from('contact_attribution').select('contact_id, first_touch_at').eq('org_id', orgId).order('contact_id').range(a, b), 'contact_attribution')
+    db.from('contact_attribution').select('contact_id, first_touch_at').eq('org_id', orgId).neq('source', BOOKING_ATTRIBUTION_SOURCE).order('contact_id').range(a, b), 'contact_attribution')
   const regs = await pagedRead<DeriveRegistration>((a, b) => db.from('ad_events').select('contact_id, at, source, event').eq('org_id', orgId)
     .eq('event', REGISTRATION_EVENT).in('source', [...REGISTRATION_SOURCES]).order('id').range(a, b), 'ad_events')
   const ft = registrantFirstTouches(attr, regs)
