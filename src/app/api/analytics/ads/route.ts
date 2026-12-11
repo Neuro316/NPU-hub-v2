@@ -29,7 +29,8 @@ import { nyParts } from '@/lib/notify/rules'
 import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spend'
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
-import { registrationTouches, signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
+import { webinarEntry } from '@/lib/ads/webinar-entry'
+import { signupHooksOf, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
   outcomeTables, outcomeCells, hookTotal, WNW_PIPELINE,
@@ -39,9 +40,9 @@ import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
 } from '@/lib/ads/broadcasts'
 import {
-  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert, webinarSpend, scorecard, scoreState, speedToFirstCall, WEBINARS, SCORE_EVENTS,
-  type SpendLike, type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
-  type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed, type WorkbookDownloads, type WorkbookContact,
+  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert, WEBINARS,
+  type SpendLike, type HubAds, type DatedSpend,
+  type ScoreAttribution, type ScoreEvent, type WorkbookDownloads, type WorkbookContact,
 } from '@/lib/ads/roi'
 
 export const dynamic = 'force-dynamic'
@@ -182,13 +183,6 @@ async function loadBroadcasts(db: SupabaseClient, ads: HubAds, signupsWaiting: P
 const CHUNK = 200
 const chunked = <T,>(xs: T[]) => Array.from({ length: Math.ceil(xs.length / CHUNK) }, (_, i) => xs.slice(i * CHUNK, (i + 1) * CHUNK))
 
-export type ScorecardEntry = {
-  key: string; label: string; show_rate_target: number; start_at: string | null
-} & (
-  | { state: 'unavailable'; reason: string }
-  | ({ state: ScoreState; webinar_spend: WebinarSpend; speed: Speed } & Scorecard)
-)
-
 class Unavailable extends Error {}
 
 type OutcomeBlock = { state: 'unavailable'; reason: string } | {
@@ -279,62 +273,6 @@ async function loadWorkbook(db: SupabaseClient, since: string): Promise<Workbook
 }
 
 /** One webinar's scorecard entry. Never throws: any failure is state 'unavailable' with a short reason. */
-async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds): Promise<ScorecardEntry> {
-  const head = { key: w.key, label: w.label, show_rate_target: w.showRateTarget }
-  let startAt: string | null = null
-  try {
-    const step = async <T,>(what: string, p: PromiseLike<{ data: T | null; error: any }>): Promise<T | null> => {
-      const { data, error } = await p
-      if (error) throw new Unavailable(`The ${what} could not be read.`)
-      return data
-    }
-    const cfg = await step('settings', db.from('org_settings').select('setting_value').eq('org_id', NP_ORG).eq('setting_key', w.settingsKey).maybeSingle())
-    const raw = (cfg as any)?.setting_value?.start_at
-    if (typeof raw !== 'string' || !Number.isFinite(Date.parse(raw))) throw new Unavailable(`${w.settingsKey} or its start_at is missing.`)
-    startAt = raw
-    const lastDate = nyParts(new Date(raw)).date
-
-    const pipe = await step('pipeline', db.from('pipelines').select('id').eq('org_id', NP_ORG).eq('legacy_key', w.pipelineKey).is('archived_at', null).maybeSingle())
-    const pipelineId = (pipe as any)?.id as string | undefined
-    if (!pipelineId) throw new Unavailable(`The pipeline ${w.pipelineKey} is missing.`)
-
-    const read = async <T,>(what: string, page: (a: number, b: number) => PromiseLike<{ data: T[] | null; error: any }>) => {
-      try { return (await readAll<T>(page)).rows } catch { throw new Unavailable(`The ${what} could not be read.`) }
-    }
-    const spendRows = await read<DatedSpend>('spend', (a, b) => db.from('ad_spend_daily')
-      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
-      .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate).order('id').range(a, b))
-    const spend = webinarSpend(spendRows, ads, lastDate)
-
-    const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
-      .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
-    const ids = Array.from(new Set(cards.map((c) => c.contact_id)))
-    const contacts: ScoreContact[] = [], attribution: ScoreAttribution[] = [], events: ScoreEvent[] = [], calls: CallRow[] = []
-    for (const ch of chunked(ids)) {
-      const [c, a, e, k] = await Promise.all([
-        read<ScoreContact>('contacts', (x, y) => db.from('contacts').select('id, email, phone, custom_fields, tags').in('id', ch).order('id').range(x, y)),
-        read<ScoreAttribution>('attribution', (x, y) => db.from('contact_attribution')
-          .select('contact_id, source, first_touch_at, ad_name, adset_name, utm_content, created_at, zoom_registrant_id, q2').in('contact_id', ch).order('contact_id').range(x, y)),
-        read<ScoreEvent & { source: string }>('events', (x, y) => db.from('ad_events').select('contact_id, event, source, at, value, external_id, metadata, created_at')
-          .in('contact_id', ch).in('event', ['lead', ...SCORE_EVENTS]).order('id').range(x, y)),
-        read<CallRow>('calls', (x, y) => db.from('call_logs').select('contact_id, started_at')
-          .eq('direction', 'outbound').in('contact_id', ch).order('id').range(x, y)),
-      ])
-      contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
-    }
-    // registrants are contacts with a registration record, credited to the source of the earliest one
-    const touches = registrationTouches(contacts, attribution, events as (ScoreEvent & { source: string })[],
-      { testEmails: readTestEmails((cfg as any)?.setting_value?.test_emails) })
-    const card = scorecard(contacts, touches, events, ads.attribution_window_days, spend, ads)
-    const now = new Date()
-    const speed = speedToFirstCall(contacts, touches, events, calls, now)
-    const state = scoreState(card.row.registrants, card.row.attendees, startAt, now)
-    return { ...head, start_at: startAt, state, webinar_spend: spend, speed, ...card }
-  } catch (e) {
-    return { ...head, start_at: startAt, state: 'unavailable', reason: e instanceof Unavailable ? e.message : 'The scorecard could not be built.' }
-  }
-}
-
 export const GET = withStaff(async (req: NextRequest, ctx) => {
   if (!ctx.isSuperadmin) return forbidden(ONLY)
   const rangeRaw = Number(req.nextUrl.searchParams.get('range') ?? 30)

@@ -436,6 +436,11 @@ function Targets({ today, onChanged }: { today: string; onChanged: () => void })
 export default function GrowthDashboardPage() {
   const today = useMemo(nyToday, [])
   const [tab, setTab] = useState<Tab | 'targets'>('scorecard')
+  // ?tab=<tab> opens that tab (the Hub home's key numbers link their source here)
+  useEffect(() => {
+    const t = new URLSearchParams(window.location.search).get('tab')
+    if (t === 'targets' || TABS.some(x => x.key === t)) setTab(t as Tab | 'targets')
+  }, [])
   const [preset, setPreset] = useState<Preset>('month')
   const [range, setRange] = useState<[string, string]>(() => presetRange('month', nyToday()))
   const [data, setData] = useState<Summary | null>(null)
