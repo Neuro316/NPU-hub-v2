@@ -85,6 +85,18 @@ Register the harness and its selectors in `scripts/verify.cjs`.
 
 ---
 
+## Context protocol (11 Dec 2026)
+
+Cameron's Context Protocol v1 applies to every Code session in this repo. The full text is `CONTEXT-PROTOCOL.md` at the top of the shared Drive folder Marketing Engine Coordination.
+
+- Each session keeps `STATE.md` (80 lines or fewer) and `STATE-LOG.md` in its own session folder, next to its inbox and outbox.
+- Work an inbox queue without reporting between steps; stop only at gates (a go, a merge or money path, a ruling, a failure you cannot fix).
+- Reports have two parts: a top block of 15 lines or fewer, then `--- detail ---` and the rest.
+- At each gate: `/export` to the session folder's `exports`, then `/clear` after a merge or `/compact` at any other gate.
+- Model: Sonnet by default; Opus for money paths, RLS, migrations and cross-repo contracts.
+
+---
+
 ## CRITICAL ARCHITECTURAL RULES
 
 ### Supabase Client Rule
