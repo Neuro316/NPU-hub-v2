@@ -16,6 +16,7 @@
 // An unknown source is refused.
 //
 // Logs ids and codes only: never a name, an address or a number.
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { toE164 } from '@/lib/phone'
@@ -176,6 +177,7 @@ export async function matchOrCreate(db: SupabaseClient, l: LeadOk): Promise<{ id
     p_org: org, p_email: l.email, p_phone: l.phone, p_first: l.first, p_last: l.last, p_source_key: l.def.sourceKey, p_utm: null,
   })
   if (error || !id) throw new Error(`create: ${error?.code ?? 'no id'}`)
+  await recordOptOutDefaultEmail(db, id as string, `lead_capture:${l.def.sourceKey}`)
   return { id: id as string, created: true }
 }
 

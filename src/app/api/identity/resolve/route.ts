@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import { createAdminSupabase } from '@/lib/supabase'
 import { loadPositions } from '@/lib/pipelines/positions'
 
@@ -88,6 +89,7 @@ export async function POST(req: NextRequest) {
         }).select('id').single()
 
         contactId = newContact?.id || null
+        if (contactId) await recordOptOutDefaultEmail(sb, contactId, 'mastermind_enrollment')
       }
     }
 

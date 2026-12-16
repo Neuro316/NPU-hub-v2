@@ -3,6 +3,7 @@
 // All CRM database queries go through here
 // ═══════════════════════════════════════════════════════════════
 
+import { recordOptOutDefault } from '@/lib/opt-out-default-client'
 import { createClient } from '@/lib/supabase-browser'
 import { contactSearchFilter } from '@/lib/contacts/search'
 import { contactForNumber, type NumberContact } from '@/lib/call-new-number'
@@ -82,6 +83,8 @@ export async function createContact(contact: Partial<CrmContact>) {
     .select()
     .single()
   if (error) throw error
+  // Shane's ruling, Dec 16 2026: email allowed unless they opted out (recorded on the server, never blocks the create)
+  void recordOptOutDefault([(data as CrmContact).id], 'manual_create')
   return data as CrmContact
 }
 

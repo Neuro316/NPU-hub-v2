@@ -2,6 +2,7 @@
 
 export const dynamic = 'force-dynamic'
 
+import { recordOptOutDefault } from '@/lib/opt-out-default-client'
 import { useEffect, useState, useMemo, useCallback, useRef, Suspense } from 'react'
 import { latestOnly } from '@/lib/contacts/search'
 import { useSearchParams } from 'next/navigation'
@@ -433,6 +434,7 @@ function ContactsPageContent() {
         console.error('Supabase insert error:', { message: error.message, details: error.details, hint: error.hint, code: error.code })
         throw error
       }
+      if (newContact?.id) void recordOptOutDefault([newContact.id], 'manual_create')
       // Pipeline placement is a position (hub_229), set once the contact exists. Only that pipeline is touched.
       let placementFailed = false
       if (form.add_stage_id && newContact?.id) {

@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withStaff, requireOrg } from '@/lib/api-guard';
 import {
-  isDNC, logActivity, updateLastContacted,
+  logActivity, updateLastContacted,
   getOrCreateConversation, resolveMergeTags
 } from '@/lib/crm-server';
 import { mergeStageFor } from '@/lib/pipelines/positions';
 import { getOrgSender, sendViaStageScript } from '@/lib/email-sender';
+import { composeEmailDecision } from '@/lib/email-consent';
 
 // POST /api/email/send: a staff member sends one email to one contact from the Hub (Compose Email).
 // Sent through the org's Gmail Apps Script (src/lib/email-sender.ts), from the sender saved in CRM Settings > Email.
@@ -29,14 +30,10 @@ export const POST = withStaff(async (request: NextRequest, ctx) => {
   const org_id = requireOrg(ctx, contact.org_id);
   if (org_id instanceof Response) return org_id;
 
-  if (await isDNC(admin, org_id, contact)) {
-    return NextResponse.json({ error: 'This contact is on the do not contact list. The email was not sent.' }, { status: 403 });
-  }
-  if (!contact.email) {
-    return NextResponse.json({ error: 'This contact has no email address. The email was not sent.' }, { status: 403 });
-  }
-  if (!contact.email_consent) {
-    return NextResponse.json({ error: 'This contact has not given email consent. The email was not sent.' }, { status: 403 });
+  // Consent comes from the ledger (src/lib/email-consent.ts), not contacts.email_consent (inbox 025).
+  const decision = await composeEmailDecision(admin, org_id, contact_id, contact.email);
+  if (!decision.allowed) {
+    return NextResponse.json({ error: decision.message, reason: decision.reason }, { status: decision.reason === 'ledger_unreadable' ? 503 : 403 });
   }
 
   const sender = await getOrgSender(admin, org_id);

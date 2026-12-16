@@ -10,6 +10,7 @@
 // If tag triggers participant creation, the DB trigger handles it.
 // ═══════════════════════════════════════════════════════════════
 
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import { createClient } from '@supabase/supabase-js'
 import { loadPipelines, loadPositions, placeContact, notePlacementFailure } from '@/lib/pipelines/positions'
 
@@ -165,6 +166,7 @@ async function applyTagToContact(
     if (insertErr) throw insertErr
     contact = newContact
     contactCreated = true
+    await recordOptOutDefaultEmail(supabase, newContact.id, 'stripe')
 
     // Audit
     await supabase.from('integration_audit_log').insert({
