@@ -77,12 +77,12 @@ export interface NoReplyResult { status: number; body: Record<string, unknown> }
  * route itself quietly closes a draft still HELD in the Hub (never in Gmail), as Handled does.
  */
 export async function recordNoReplyNeeded(db: SupabaseClient, msg: { id: string; from_address: string | null }, box: { org_id: string },
-  reason: NoReplyReason, userId: string, now: Date): Promise<NoReplyResult> {
+  reason: NoReplyReason, userId: string, now: Date, copyIds: string[] = []): Promise<NoReplyResult> {
   const at = now.toISOString()
   const { data, error } = await db.from('hub_mail_messages')
     .update({ status: 'done', outcome: 'no_reply_needed', outcome_reason: reason, outcome_by: userId, outcome_at: at, outcome_note: null,
       replied_from: null, replied_gmail_message_id: null })
-    .eq('id', msg.id).select('id')
+    .in('id', Array.from(new Set([msg.id, ...copyIds]))).select('id')
   if (outcomeMissing(error)) return { status: 503, body: { error: 'No reply needed needs hub_257, which is not applied yet.' } }
   if (error || !((data ?? []) as any[]).length) return { status: 500, body: { error: 'No reply needed could not be saved.' } }
   const { data: d } = await db.from('hub_drafts').select('contact_id').eq('source_table', 'hub_mail_messages').eq('source_id', msg.id).limit(1)

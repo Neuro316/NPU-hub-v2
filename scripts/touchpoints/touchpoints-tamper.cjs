@@ -118,7 +118,7 @@ const D = 'lib/touchpoints/detect.ts', RUN = 'lib/touchpoints/run.ts', RU = 'lib
 const TAMPERS = {
   offignored: [[RU, "    modes[t] = v === 'off' ? 'off' : 'review'", "    modes[t] = 'review'"]],
   nowindow: [[RU, '  return !!w && waitedMs >= w[0] && waitedMs <= w[1]', '  return true']],
-  anyemail: [['lib/drafts/review-state.ts', ".in('id', drafted).neq('status', 'done')", ".in('id', drafted)"]],
+  anyemail: [['lib/drafts/review-state.ts', '    if (emailDone(copies)) continue\n', '']],
   nolink: [[RUN, "      const id = r.detail?.message_id ? String(r.detail.message_id) : null", "      const id = r.detail?.inbox_message_id ? String(r.detail.inbox_message_id) : null"]],
   allcounted: [[TA, '  return { lines, drafted: groups.filter((g) => g.some((i) => i.drafted)).length }', '  return { lines, drafted: groups.length }']],
   perkind: [[TA, '  for (const i of items) by.set(i.contactId, [...(by.get(i.contactId) ?? []), i])', '  for (const i of items) by.set(i.situationId, [i])']],
