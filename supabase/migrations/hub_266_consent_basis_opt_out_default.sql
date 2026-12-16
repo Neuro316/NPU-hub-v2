@@ -1,7 +1,8 @@
 -- hub_266_consent_basis_opt_out_default.sql
 --
--- STATUS: PROPOSED 2026-12-16 (hub-campaigns inbox 025). NOT APPLIED anywhere. Runs only on a go from Shane or Cameron:
--- nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back.
+-- STATUS: APPLIED 2026-12-16 by the Hub chat on Shane's go (about 10:25 AM CST): nonprod (cpasntagxhxitavivwlb), then
+-- production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and a read-back: consent_events_basis_check includes
+-- opt_out_default, one ledger row named hub_266_consent_basis_opt_out_default, 0 opt_out_default rows at the time.
 -- Hub band (200+): hub_264 (booking attendance, PR 147) and hub_265 (mail Message-ID) are taken; this is hub_266. pf_ names are the platform's and are not a collision (ruling 2026-10-04).
 --
 -- WHY: Shane's ruling, Dec 16 2026 9:47 AM CST: "anyone that comes into the hub moving forward or is from klayvio has consent to

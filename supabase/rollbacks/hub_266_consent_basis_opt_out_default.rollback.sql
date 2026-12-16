@@ -1,6 +1,6 @@
 -- hub_266_consent_basis_opt_out_default.rollback.sql
 --
--- ROLLBACK for supabase/migrations/hub_266_consent_basis_opt_out_default.sql. PROPOSED 2026-12-16. NOT APPLIED. Runs only on a go.
+-- ROLLBACK for supabase/migrations/hub_266_consent_basis_opt_out_default.sql. The migration is APPLIED (nonprod and production, Dec 16 2026); this rollback has NOT been run anywhere. Runs only on a go.
 --
 -- DELETES every consent_events row with basis 'opt_out_default' (the default email grants), because the narrower CHECK cannot
 -- hold them. consent_events is append-only, so the trigger is disabled for the delete and enabled again in the same
