@@ -10,7 +10,7 @@
 //   - the contact is do-not-contact (hub_contact_has_real_dnc, the hub_226 merge-flag rule).
 // A later explicit grant or revoke is a newer ledger row and wins in consent_state. Never throws, never fails the caller.
 //
-// Needs hub_264 (consent_events.basis accepts 'opt_out_default'). Until it is applied record_consent refuses the row,
+// Needs hub_266 (consent_events.basis accepts 'opt_out_default'). Until it is applied record_consent refuses the row,
 // the error is logged, and nothing else changes.
 import type { SupabaseClient } from '@supabase/supabase-js'
 

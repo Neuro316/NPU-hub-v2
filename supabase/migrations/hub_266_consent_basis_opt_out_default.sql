@@ -1,8 +1,8 @@
--- hub_264_consent_basis_opt_out_default.sql
+-- hub_266_consent_basis_opt_out_default.sql
 --
 -- STATUS: PROPOSED 2026-12-16 (hub-campaigns inbox 025). NOT APPLIED anywhere. Runs only on a go from Shane or Cameron:
 -- nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back.
--- Hub band (200+): hub_263 is the last Hub file. pf_ names are the platform's and are not a collision (ruling 2026-10-04).
+-- Hub band (200+): hub_264 (booking attendance, PR 147) and hub_265 (mail Message-ID) are taken; this is hub_266. pf_ names are the platform's and are not a collision (ruling 2026-10-04).
 --
 -- WHY: Shane's ruling, Dec 16 2026 9:47 AM CST: "anyone that comes into the hub moving forward or is from klayvio has consent to
 -- send emails to unless they specifically chose not to be contacted." Every intake path now records one email marketing grant
@@ -19,9 +19,9 @@
 --
 -- READ-BACK:
 --   select pg_get_constraintdef(oid) from pg_constraint where conname = 'consent_events_basis_check';   -- contains 'opt_out_default'
---   select count(*) from supabase_migrations.schema_migrations where name = 'hub_264_consent_basis_opt_out_default';  -- 1
+--   select count(*) from supabase_migrations.schema_migrations where name = 'hub_266_consent_basis_opt_out_default';  -- 1
 --
--- ROLLBACK: supabase/rollbacks/hub_264_consent_basis_opt_out_default.rollback.sql
+-- ROLLBACK: supabase/rollbacks/hub_266_consent_basis_opt_out_default.rollback.sql
 
 begin;
 
@@ -31,7 +31,7 @@ begin
   select pg_get_constraintdef(c.oid) into d from pg_constraint c
    where c.conname = 'consent_events_basis_check' and c.conrelid = 'public.consent_events'::regclass;
   if d is null or d not like '%existing_relationship%' or d like '%opt_out_default%' then
-    raise exception 'hub_264: consent_events_basis_check is not the hub_225 definition: %', coalesce(d, 'missing');
+    raise exception 'hub_266: consent_events_basis_check is not the hub_225 definition: %', coalesce(d, 'missing');
   end if;
 end $$;
 

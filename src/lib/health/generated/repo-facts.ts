@@ -82,7 +82,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_261_followup_drafts',
     'hub_262_funnel_send_mode',
     'hub_263_booking_attribution',
-    'hub_264_consent_basis_opt_out_default',
+    'hub_266_consent_basis_opt_out_default',
     'shipit_projects'
   ],
   guards: [
@@ -185,6 +185,6 @@ export const REPO_FACTS: RepoFacts = {
     '261',
     '262',
     '263',
-    '264'
+    '266'
   ]
 }
