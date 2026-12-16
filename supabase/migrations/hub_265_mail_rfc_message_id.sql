@@ -1,7 +1,9 @@
 -- hub_265_mail_rfc_message_id.sql
 --
--- STATUS: PROPOSED 2026-12-16. NOT APPLIED. Needs Shane's or Cameron's go; the Hub chat applies it
--- (nonprod cpasntagxhxitavivwlb first, then production htfrfaxlcuyawtlztxxm, then NOTIFY pgrst and a read-back).
+-- STATUS: APPLIED 2026-12-16 (about 1:15 PM CST) by the Hub chat on Shane's go: nonprod (cpasntagxhxitavivwlb), then
+-- production (htfrfaxlcuyawtlztxxm), then NOTIFY pgrst. Read back on both: rfc_message_id text, nullable; index
+-- hub_mail_messages_rfc_id present; one ledger row named hub_265_mail_rfc_message_id; 0 rows filled; no anon or
+-- authenticated grants.
 -- Hub band. hub_264 is a file on an unmerged branch, so this is 265.
 --
 -- PURPOSE: hub-ops inbox 015, one review item per email. hub_mail_messages has one row per mailbox copy and Gmail's ids
