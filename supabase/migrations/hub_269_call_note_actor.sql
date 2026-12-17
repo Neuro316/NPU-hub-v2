@@ -1,4 +1,4 @@
--- hub_268: who made every call and note.
+-- hub_269: who made every call and note.
 -- Apply nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm). Additive: no row is changed,
 -- nothing is backfilled. APPLY BEFORE THE CODE IS MERGED: the code writes these columns.
 --
@@ -59,4 +59,4 @@ notify pgrst, 'reload schema';
 --  where tgname in ('hub_stamp_actor','trg_hub_call_actor_timeline') order by 1, 2;
 -- select (select count(*) from public.call_logs where actor_user_id is not null) as calls,
 --        (select count(*) from public.contact_notes where actor_user_id is not null) as notes;
--- select version, name from supabase_migrations.schema_migrations where name = 'hub_268_call_note_actor';
+-- select version, name from supabase_migrations.schema_migrations where name = 'hub_269_call_note_actor';

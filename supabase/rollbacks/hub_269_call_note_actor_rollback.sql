@@ -1,4 +1,4 @@
--- Rollback of hub_268. REVERT AND DEPLOY THE CODE FIRST: it writes these columns, and calls and notes would fail.
+-- Rollback of hub_269. REVERT AND DEPLOY THE CODE FIRST: it writes these columns, and calls and notes would fail.
 -- This drops who-did-it values recorded since the apply.
 begin;
 drop trigger if exists trg_hub_call_actor_timeline on public.call_logs;

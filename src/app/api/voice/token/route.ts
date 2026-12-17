@@ -81,7 +81,7 @@ export async function POST(request: NextRequest) {
       // live table, and PostgREST rejects the whole insert on an unknown
       // column, so this insert has always failed and the catch below swallowed
       // it. That is why call_logs held 42 rows and every one was inbound. Who
-      // placed it is actor_user_id (hub_268), from the session, never the body.
+      // placed it is actor_user_id (hub_269), from the session, never the body.
       // Do not re-add called_by.
       const { data: callLog, error: callLogErr } = await supabase.from('call_logs').insert({
         conversation_id: conversation.id, contact_id, direction: 'outbound',
