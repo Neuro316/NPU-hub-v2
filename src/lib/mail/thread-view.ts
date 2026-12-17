@@ -6,8 +6,9 @@
 // see their bodies here: the answer says so and Gmail is not called.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { ownerEquivalent } from '@/lib/mail/access'
-import { loadVisible, accessTokenFor, refreshTokenFor, type MailConnectionRow } from '@/lib/mail/google'
+import { listVisible, loadVisible, accessTokenFor, refreshTokenFor, type MailConnectionRow } from '@/lib/mail/google'
 import { getThreadFull, parseFrom } from '@/lib/mail/gmail'
+import { loadCopies } from '@/lib/mail/email-group'
 import type { StaffContext } from '@/lib/api-guard'
 import { sanitizeEmailHtml } from '@/lib/mail/email-html'
 
@@ -34,10 +35,16 @@ export const NOT_OWNER = 'Only the mailbox owner, and people the owner listed un
 export async function threadForViewer(ctx: Pick<StaffContext, 'db' | 'userId' | 'isSuperadmin' | 'orgIds'> & { orgRoles?: Record<string, string> },
   messageId: string, read: ThreadReader): Promise<ThreadView> {
   const { data: m } = await ctx.db.from('hub_mail_messages').select('id, connection_id, gmail_message_id, gmail_thread_id').eq('id', messageId).maybeSingle()
-  const msg = m as any
+  let msg = m as any
   if (!msg) return { ok: false, status: 404, error: 'Not found.' }
-  const box = await loadVisible({ orgRoles: {}, ...ctx } as StaffContext, msg.connection_id) as MailConnectionRow | null
+  let box = await loadVisible({ orgRoles: {}, ...ctx } as StaffContext, msg.connection_id) as MailConnectionRow | null
   if (!box) return { ok: false, status: 404, error: 'Not found.' }
+  // the same email in a mailbox this viewer may read in full (their own copy) serves as well
+  if (!ownerEquivalent(ctx, box)) {
+    const mine = ((await listVisible({ orgRoles: {}, ...ctx } as StaffContext)) ?? []).filter((b) => ownerEquivalent(ctx, b))
+    const copy = mine.length ? (await loadCopies(ctx.db, [messageId], [box.id, ...mine.map((b) => b.id)])).get(messageId)?.find((c) => mine.some((b) => b.id === c.connection_id)) : undefined
+    if (copy) msg = copy, box = mine.find((b) => b.id === copy.connection_id)!
+  }
   if (!ownerEquivalent(ctx, box)) return { ok: false, status: 403, error: NOT_OWNER }
   let thread: Awaited<ReturnType<ThreadReader>>
   try {

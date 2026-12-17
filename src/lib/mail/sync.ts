@@ -17,7 +17,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { accessTokenFor, refreshTokenFor, MailError, isPermanent, isTransient, lastErrorText } from '@/lib/mail/google'
 import { currentHistoryId, getMessageForTriage, inboxAddedSince, sentAddedSince, getSentMetadata } from '@/lib/mail/gmail'
-import { classifyEmail } from '@/lib/mail/triage'
+import { classifyEmail, type Triage } from '@/lib/mail/triage'
+import { columnMissing, fallbackKey, groupCopies, type CopyRow } from '@/lib/mail/email-group'
 import { correctionLines, loadCorrections } from '@/lib/mail/priority'
 import { hardStop } from '@/lib/drafts/rules'
 
@@ -63,23 +64,57 @@ async function tokenWithRetry(db: SupabaseClient, id: string, waitMs: number): P
   }
 }
 
+/** The triage of the same email already stored for another mailbox, or null. A failed read just means triaging again. */
+async function triagedCopy(db: SupabaseClient, self: CopyRow): Promise<Triage | null> {
+  const at = Date.parse(self.received_at ?? '')
+  if (!fallbackKey(self)) return null
+  const s = Math.floor(at / 1000) * 1000
+  const cols = 'id, connection_id, from_address, subject, received_at, category, priority, summary, suggested_action, triaged_at'
+  const found: any[] = []
+  if (self.rfc_message_id) {
+    const { data } = await db.from('hub_mail_messages').select(`${cols}, rfc_message_id`).eq('rfc_message_id', self.rfc_message_id).limit(10)
+    found.push(...((data ?? []) as any[]))
+  }
+  const { data } = await db.from('hub_mail_messages').select(cols).eq('from_address', self.from_address).gte('received_at', new Date(s).toISOString()).lte('received_at', new Date(s + 999).toISOString()).limit(50)
+  for (const r of (data ?? []) as any[]) if (!found.some((f) => f.id === r.id)) found.push(r)
+  const copies = groupCopies([self, ...found.filter((f) => f.id !== self.id)]).find((g) => g.some((c) => c.id === self.id)) ?? []
+  const done = copies.find((c: any) => c.id !== self.id && c.triaged_at && c.category && c.priority && c.summary && c.suggested_action) as any
+  return done ? { category: done.category, priority: done.priority, summary: done.summary, suggested_action: done.suggested_action } : null
+}
+
 /** One message. The model reads the SAME mailbox's past corrections (priority.ts) and its answer is stored as is, as
  *  priority/category and, once, as agent_priority/agent_category. Only a row not yet triaged is ever written, so old
  *  mail is never re-triaged and a person's choice is never overwritten. */
-export async function triageOne(db: SupabaseClient, accessToken: string, row: { id: string; connection_id: string; gmail_message_id: string; triage_attempts: number }): Promise<boolean> {
+export async function triageOne(db: SupabaseClient, accessToken: string, row: { id: string; connection_id: string; gmail_message_id: string; triage_attempts: number },
+  shared: Map<string, Promise<Triage>> = new Map()): Promise<boolean> {
   let meta: Record<string, unknown> = {}
   try {
     const msg = await getMessageForTriage(accessToken, row.gmail_message_id)
     meta = { from_address: msg.fromAddress, from_name: msg.fromName, subject: msg.subject, received_at: msg.receivedAt }
-    const corrections = await loadCorrections(db, row.connection_id, msg.fromAddress).catch(() => [])
-    const g = await classifyEmail(msg, correctionLines(corrections))
+    // one triage per email (inbox 015): another mailbox's copy, triaged earlier or in this run, is used as it is
+    const self = { id: row.id, connection_id: row.connection_id, from_address: msg.fromAddress, subject: msg.subject, received_at: msg.receivedAt, rfc_message_id: msg.rfcMessageId ?? null }
+    const key = self.rfc_message_id ?? fallbackKey(self)
+    const running = key ? shared.get(key) : undefined
+    let work = running ?? (await triagedCopy(db, self))
+    if (!work) {
+      // re-read after the await: the other mailbox may have started meanwhile
+      work = (key ? shared.get(key) : undefined) ?? (async () => {
+        const corrections = await loadCorrections(db, row.connection_id, msg.fromAddress).catch(() => [])
+        return classifyEmail(msg, correctionLines(corrections))
+      })()
+      if (key) shared.set(key, Promise.resolve(work))
+    }
+    const g = await work
     // a crisis email is always urgent (inbox learning ruling 12): a deterministic triage rule, so it is triage's value
     const priority = hardStop(msg.subject, msg.body) === 'crisis' ? 'urgent' : g.priority
     const t = { category: g.category, priority, summary: g.summary, suggested_action: g.suggested_action }
-    const { error } = await db.from('hub_mail_messages').update({
+    const patch = {
       ...meta, ...t, agent_priority: priority, agent_category: g.category, priority_source: 'agent', priority_reason: null,
       triaged_at: new Date().toISOString(), triage_attempts: row.triage_attempts + 1, triage_error: null,
-    }).eq('id', row.id).is('triaged_at', null)
+    }
+    const write = (p: Record<string, unknown>) => db.from('hub_mail_messages').update(p).eq('id', row.id).is('triaged_at', null)
+    let { error } = await write({ ...patch, rfc_message_id: self.rfc_message_id })
+    if (columnMissing(error)) ({ error } = await write(patch))   // before hub_265
     return !error
   } catch (e) {
     const c = code(e)
@@ -134,7 +169,7 @@ async function syncSent(db: SupabaseClient, accessToken: string, connId: string,
   }
 }
 
-async function syncMailbox(db: SupabaseClient, conn: Conn, deadline: number, sentDeadline: number, retryMs: number): Promise<MailboxResult> {
+async function syncMailbox(db: SupabaseClient, conn: Conn, deadline: number, sentDeadline: number, retryMs: number, shared: Map<string, Promise<Triage>>): Promise<MailboxResult> {
   const out: MailboxResult = { connection_id: conn.id, first_run: false, imported: 0, triaged: 0, triage_failed: 0, waiting: 0, error: null, sent: 0, sent_error: null }
   let accessToken: string
   try {
@@ -184,7 +219,7 @@ async function syncMailbox(db: SupabaseClient, conn: Conn, deadline: number, sen
     .order('created_at').limit(TRIAGE_PER_MAILBOX)
   const rows = queue ?? []
   for (let i = 0; i < rows.length && Date.now() < deadline; i += TRIAGE_CONCURRENCY) {
-    const done = await Promise.all(rows.slice(i, i + TRIAGE_CONCURRENCY).map(r => triageOne(db, accessToken, r)))
+    const done = await Promise.all(rows.slice(i, i + TRIAGE_CONCURRENCY).map(r => triageOne(db, accessToken, r, shared)))
     for (const ok of done) ok ? out.triaged++ : out.triage_failed++
   }
   const { count } = await db.from('hub_mail_messages').select('id', { count: 'exact', head: true })
@@ -204,7 +239,8 @@ const SENT_EXTRA_MS = 12_000
 export async function runMailSync(db: SupabaseClient, deadline: number, retryMs: number = TOKEN_RETRY_MS): Promise<MailboxResult[]> {
   const { data, error } = await db.from('hub_mail_connections').select('id, gmail_history_id').eq('status', 'active')
   if (error) throw new Error(`hub_mail_connections read failed: ${error.code ?? 'unknown'}`)
-  const settled = await Promise.allSettled(((data ?? []) as Conn[]).map(c => syncMailbox(db, c, deadline, deadline + SENT_EXTRA_MS, retryMs)))
+  const shared = new Map<string, Promise<Triage>>()
+  const settled = await Promise.allSettled(((data ?? []) as Conn[]).map(c => syncMailbox(db, c, deadline, deadline + SENT_EXTRA_MS, retryMs, shared)))
   return settled.map((s, i) => s.status === 'fulfilled' ? s.value : {
     connection_id: (data as Conn[])[i].id, first_run: false, imported: 0, triaged: 0, triage_failed: 0, waiting: 0, error: 'unknown', sent: 0, sent_error: null,
   })

@@ -27,6 +27,9 @@ import { compose, loadVoice } from './compose'
 import { buildReplyMime, createDraft, deleteDraft, getDraft, updateDraft } from './gmail-drafts'
 import { MESSAGE_COLUMNS, composeExtras, signerFor, type Mailbox } from './support'
 import { STOP_TEXT, draftUrl, draftsOn, personLine, rejectLesson, replySubject, shapeOf, type ComposeOut, type StopClass } from './rules'
+import { loadCopies } from '@/lib/mail/email-group'
+import { closeHeldDrafts } from './inbox'
+import { sendCopy } from './send-copy'
 import { formatList, parseMailboxList, replyAllRecipients, replyNames } from './recipients'
 
 export interface DraftView {
@@ -111,11 +114,11 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
   const row = r as any
   if (!row || !orgIds.includes(row.org_id)) return { status: 404, body: { error: 'Not found.' } }
   const boxes = await visibleBoxes(db, viewer, [row.org_id])
-  const box = boxes.get(row.connection_id)
+  let box = boxes.get(row.connection_id)
   if (!box) return { status: 404, body: { error: 'Not found.' } }
   const iso = now.toISOString()
   const reviewed = { reviewed_at: iso, reviewed_by: viewer.userId, updated_at: iso }
-  const link = (msgId: string | null) => draftUrl(box.email_address, msgId, row.gmail_thread_id)
+  const link = (msgId: string | null) => draftUrl(box!.email_address, msgId, row.gmail_thread_id)
 
   // ── Learning tab: pin and retire a lesson ──
   if (action === 'pin' || action === 'unpin' || action === 'retire' || action === 'restore') {
@@ -129,6 +132,30 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
 
   const allowed = action === 'reject' ? [...OPEN, 'pending', 'needs_person'] : [...OPEN, 'pending']
   if (!allowed.includes(row.status)) return { status: 409, body: { error: `This draft is already ${row.status}.` } }
+
+  // one draft per email: acting on it closes any other held draft of the same email (older duplicates)
+  const onMail = row.source_table === 'hub_mail_messages' && !!row.source_id
+  const copies = onMail ? (await loadCopies(db, [row.source_id], Array.from(boxes.keys()))).get(row.source_id) ?? [] : []
+  const closeOthers = () => closeHeldDrafts(db, copies.map((c) => c.id).filter((c) => c !== row.source_id), viewer.userId, now)
+
+  // a held draft moves to the mailbox it will be sent from (send-copy.ts) before it is used
+  if (row.status === 'pending' && (action === 'approve' || action === 'edit' || action === 'redraft') && copies.length > 1) {
+    const { data: s } = await db.from('hub_drafts').select('draft_shape').eq('id', id).maybeSingle()
+    const send = await sendCopy(db, { ...row, draft_shape: (s as any)?.draft_shape }, copies, Array.from(boxes.values()), viewer.userId, row.org_id)
+    if (send.move) {
+      const to = { connection_id: send.move.connection_id, source_id: send.move.id, gmail_thread_id: send.move.gmail_thread_id }
+      const { data: upd, error } = await db.from('hub_drafts').update({ ...to, body: send.body, updated_at: iso }).eq('id', id).eq('status', 'pending').select('id')
+      if (!error && ((upd ?? []) as any[]).length) {
+        Object.assign(row, to, { body: send.body })
+        box = boxes.get(row.connection_id)!
+      }
+    }
+  }
+  const sendBox = async () => {
+    const { data: s } = await db.from('hub_drafts').select('draft_shape').eq('id', id).maybeSingle()
+    const v = (s as any)?.draft_shape?.send_box
+    return v ? { send_box: v } : {}
+  }
 
   // ── a draft held in the Hub: Approve is the only path to Gmail ──
   if (row.status === 'pending' && action === 'approve') {
@@ -155,6 +182,7 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
       await deleteDraft(gmail, made.draftId).catch(() => undefined)   // the Hub row did not move: no stray Gmail draft
       return { status: error ? 500 : 409, body: { error: 'The draft changed while you were approving it. Nothing was saved to Gmail; reload and try again.' } }
     }
+    await closeOthers()
     return { status: 200, body: { status: 'approved', url: link(made.messageId) } }
   }
 
@@ -173,7 +201,7 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
       if (l.length > 50) return { status: 400, body: { error: 'Cc takes at most 50 addresses.' } }
       ccHeader = l.length ? formatList(l) : null
     }
-    const { data: upd, error } = await db.from('hub_drafts').update({ body: text, to_header: toHeader, cc_header: ccHeader, draft_shape: { ...shapeOf(text), edited: true }, updated_at: iso })
+    const { data: upd, error } = await db.from('hub_drafts').update({ body: text, to_header: toHeader, cc_header: ccHeader, draft_shape: { ...shapeOf(text), edited: true, ...(await sendBox()) }, updated_at: iso })
       .eq('id', id).eq('status', 'pending').select('id')
     if (error || !((upd ?? []) as any[]).length) return { status: error ? 500 : 409, body: { error: 'Your changes could not be saved.' } }
     return { status: 200, body: { status: 'pending' } }
@@ -182,6 +210,7 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
   if (action === 'approve') {
     const { error } = await db.from('hub_drafts').update({ status: 'approved', ...reviewed }).eq('id', id)
     if (error) return { status: 500, body: { error: 'The draft could not be updated.' } }
+    await closeOthers()
     return { status: 200, body: { status: 'approved', url: link(row.gmail_draft_message_id ?? null) } }
   }
 
@@ -195,6 +224,7 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
     if (row.status !== 'pending' && row.gmail_draft_id) await deleteDraft((await mailbox(row.connection_id)).gmail, row.gmail_draft_id)
     const { error } = await db.from('hub_drafts').update({ status: 'rejected', ...(lesson ? { lesson } : {}), ...reviewed }).eq('id', id)
     if (error) return { status: 500, body: { error: 'The draft could not be updated.' } }
+    await closeOthers()
     return { status: 200, body: { status: 'rejected', url: null, lesson } }
   }
 
@@ -234,7 +264,7 @@ export async function act(db: SupabaseClient, viewer: Viewer, orgIds: string[], 
   if (!out.ok) return { status: 422, body: { error: 'The redraft did not produce a usable reply. The current draft is unchanged.' } }
   if (held) {
     // replaces the stored text only; Gmail is not written
-    const { data: upd, error } = await db.from('hub_drafts').update({ body: out.draft.body, draft_shape: shapeOf(out.draft.body, firstName, signer), updated_at: iso })
+    const { data: upd, error } = await db.from('hub_drafts').update({ body: out.draft.body, draft_shape: { ...shapeOf(out.draft.body, firstName, signer), ...(await sendBox()) }, updated_at: iso })
       .eq('id', id).eq('status', 'pending').select('id')
     if (error || !((upd ?? []) as any[]).length) return { status: error ? 500 : 409, body: { error: 'The new draft could not be saved.' } }
     return { status: 200, body: { status: 'pending' } }

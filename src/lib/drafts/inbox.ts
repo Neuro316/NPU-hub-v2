@@ -20,7 +20,9 @@ import { priorityWhy } from '@/lib/mail/priority'
 import { OUTCOME_COLUMNS, noReplyCounts, outcomePill } from '@/lib/mail/outcome'
 import { getDraft } from './gmail-drafts'
 import { draftsMode, type Mailbox } from './support'
-import { needsReviewOf } from './review-state'
+import { reviewEmails } from './review-state'
+import { draftRank, emailDone, loadCopies, pickCopy } from '@/lib/mail/email-group'
+import { sendCopy } from './send-copy'
 import { STOP_TEXT, badgeOf, draftUrl, whyLine, type Badge, type StopClass } from './rules'
 
 export interface InboxViewer { db: SupabaseClient; userId: string; isSuperadmin: boolean; orgIds: string[]; orgRoles?: Record<string, string> }
@@ -30,14 +32,14 @@ const ctxOf = (v: InboxViewer) => ({ orgRoles: {}, ...v })
 const escLike = (s: string) => s.replace(/[\\%_]/g, (x) => '\\' + x)
 const missing = (e: { code?: string } | null | undefined) => !!e && ['42P01', '42703', 'PGRST204', 'PGRST205'].includes(String(e.code))
 
-/** The messages needing review in the viewer's mailboxes, and how many. */
+/** The emails needing review in the viewer's mailboxes: how many emails, and every copy's message id. */
 export async function reviewQueue(v: InboxViewer, connectionIds?: string[]): Promise<{ count: number; messageIds: string[] }> {
   const boxes = (await listVisible(ctxOf(v))) ?? []
   const ids = boxes.map((b) => b.id).filter((id) => !connectionIds || connectionIds.includes(id))
   if (!ids.length) return { count: 0, messageIds: [] }
   // the one Needs review rule (review-state.ts), shared with the #np-follow-ups post
-  const messageIds = Array.from((await needsReviewOf(v.db, { connectionIds: ids })).keys())
-  return { count: messageIds.length, messageIds }
+  const emails = await reviewEmails(v.db, { connectionIds: ids })
+  return { count: emails.length, messageIds: emails.flatMap((e) => e.copyIds) }
 }
 
 /** Handled (ruling 15): every held ('pending') draft of these messages becomes 'rejected', quietly: no lesson, and no
@@ -75,6 +77,8 @@ export async function prioritySetters(db: SupabaseClient, viewerId: string, mess
 
 export interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
+    /** every mailbox the viewer may see that it reached */
+    mailboxes?: string[]
     priority: string | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
     agent_priority: string | null; agent_category: string | null; status: string
     /** q49 (hub_257): what became of it, and its pill; null before hub_257 or with no outcome */
@@ -117,14 +121,27 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
   const box = await loadVisible(ctxOf(v), msg.connection_id) as MailConnectionRow | null
   if (!box) return null
 
-  const setters = await prioritySetters(db, v.userId, [msg.id])
-  const set = setters.get(msg.id) ?? null
+  // every copy of this email the viewer may see: one status, one outcome, one draft
+  const visible = (await listVisible(ctxOf(v))) ?? []
+  const copies = (await loadCopies(db, [msg.id], visible.map((b) => b.id))).get(msg.id) ?? [msg]
+  const copyIds = copies.map((c) => c.id as string)
+  const closedCopy = copyIds.length > 1 ? copies.find((c) => c.id !== msg.id && c.status === 'done') : undefined
+  if (closedCopy && !msg.outcome) {
+    const { data: o } = await db.from('hub_mail_messages').select(`id${OUTCOME_COLUMNS}`).in('id', copyIds).eq('status', 'done')
+    const found = ((o ?? []) as any[]).find((r) => r.outcome)
+    if (found) msg.outcome = found.outcome, msg.outcome_reason = found.outcome_reason, msg.outcome_at = found.outcome_at, msg.outcome_note = found.outcome_note, msg.replied_from = found.replied_from
+  }
+  const status = emailDone([msg, ...copies.filter((c) => c.id !== msg.id)]) ? 'done' : msg.status ?? 'new'
+
+  const setters = await prioritySetters(db, v.userId, copyIds)
+  const set = copyIds.map((id) => setters.get(id)).find(Boolean) ?? null
   const email: Pane['email'] = {
     id: msg.id, subject: msg.subject ?? null, from_name: msg.from_name ?? null, from_address: msg.from_address ?? null, mailbox: box.email_address,
+    mailboxes: Array.from(new Set(copies.map((c) => visible.find((b) => b.id === c.connection_id)?.email_address ?? box.email_address))).sort(),
     received_at: msg.received_at ?? msg.created_at, category: msg.category ?? null, priority: msg.priority ?? null, summary: msg.summary ?? null,
     suggested_action: msg.suggested_action ?? null, why_priority: priorityWhy(msg.priority ?? null, msg.category ?? null, set ? { reason: set.reason, byViewer: set.by === 'you' } : null),
     priority_set_by: set?.by ?? null,
-    agent_priority: msg.agent_priority ?? null, agent_category: msg.agent_category ?? null, status: msg.status ?? 'new',
+    agent_priority: msg.agent_priority ?? null, agent_category: msg.agent_category ?? null, status,
     outcome: msg.outcome ?? null, outcome_pill: outcomePill(msg), outcome_at: msg.outcome_at ?? null, outcome_note: msg.outcome_note ?? null,
     replied_from: msg.replied_from ?? null,
     gmail_url: `https://mail.google.com/mail/?authuser=${encodeURIComponent(box.email_address)}#all/${msg.gmail_thread_id}`,
@@ -134,10 +151,13 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
   const addr = String(msg.from_address ?? '').trim().toLowerCase()
   const looked: Pane['looked_at'] = { contact: null, pipelines: [], university: null, calendar: null, recent_threads: 0 }
   const DRAFT_COLS = 'id, contact_id, status, reason, gmail_draft_id, gmail_draft_message_id, gmail_thread_id, draft_shape, lesson, reviewed_at'
-  let { data: d, error: dErr } = await db.from('hub_drafts').select(`${DRAFT_COLS}, subject, body, to_header, cc_header`)
-    .eq('source_table', 'hub_mail_messages').eq('source_id', msg.id).maybeSingle()
-  if (missing(dErr)) ({ data: d } = await db.from('hub_drafts').select(DRAFT_COLS).eq('source_table', 'hub_mail_messages').eq('source_id', msg.id).maybeSingle())
-  const draftRow = d as any
+  let { data: d, error: dErr }: { data: any; error: any } = await db.from('hub_drafts').select(`${DRAFT_COLS}, source_id, connection_id, subject, body, to_header, cc_header`)
+    .eq('source_table', 'hub_mail_messages').in('source_id', copyIds)
+  if (missing(dErr)) ({ data: d } = await db.from('hub_drafts').select(`${DRAFT_COLS}, source_id, connection_id`).eq('source_table', 'hub_mail_messages').in('source_id', copyIds))
+  // the email's one draft: the furthest along; among equals, the one in the viewer's own mailbox
+  const rows = ((d ?? []) as any[]).filter((r) => copyIds.includes(r.source_id))
+  const own = (r: any) => (visible.find((b) => b.id === r.connection_id)?.owner_user_id === v.userId ? 1 : 0)
+  const draftRow = rows.sort((a, b) => draftRank(b.status) - draftRank(a.status) || own(b) - own(a))[0] ?? null
   let contactId: string | null = draftRow?.contact_id ?? null
   if (!contactId && addr.includes('@')) {
     const { data: c } = await db.from('contacts').select('id').eq('org_id', box.org_id).ilike('email', escLike(addr)).is('merged_into_id', null).limit(1)
@@ -185,10 +205,12 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
     let live: NonNullable<Pane['draft']>['live'] = null, liveError: string | null = null
     if (held) {
       // held in the Hub: shown from hub_drafts, Gmail is not called
-      live = { from: box.email_address, to: draftRow.to_header ?? '', cc: draftRow.cc_header ?? '', subject: draftRow.subject ?? '', text: draftRow.body ?? '' }
+      // the mailbox Approve will save it in, with that owner's sign-off (send-copy.ts)
+      const send = await sendCopy(db, draftRow, copies, visible, v.userId, box.org_id)
+      live = { from: send.box?.email_address ?? box.email_address, to: draftRow.to_header ?? '', cc: draftRow.cc_header ?? '', subject: draftRow.subject ?? '', text: send.body ?? draftRow.body ?? '' }
     } else if (open && draftRow.gmail_draft_id) {
       try {
-        const g = await getDraft((await mailbox(msg.connection_id)).gmail, draftRow.gmail_draft_id)
+        const g = await getDraft((await mailbox(draftRow.connection_id ?? msg.connection_id)).gmail, draftRow.gmail_draft_id)
         if (g) live = { from: g.from, to: g.to, cc: g.cc, subject: g.subject, text: g.text }
         else liveError = 'This draft is no longer in Gmail. It was sent or deleted there.'
       } catch {
@@ -198,7 +220,7 @@ export async function reviewPane(v: InboxViewer, messageId: string, mailbox: (co
     draft = {
       id: draftRow.id, status: draftRow.status, badge: badgeOf(draftRow.status),
       reason: draftRow.status === 'needs_person' ? STOP_TEXT[draftRow.reason as StopClass] ?? 'flagged' : null,
-      url: open ? draftUrl(box.email_address, draftRow.gmail_draft_message_id ?? null, draftRow.gmail_thread_id) : null,
+      url: open ? draftUrl(visible.find((b) => b.id === draftRow.connection_id)?.email_address ?? box.email_address, draftRow.gmail_draft_message_id ?? null, draftRow.gmail_thread_id) : null,
       live, live_error: liveError, held, why: whyLine(draftRow.draft_shape),
       lesson: draftRow.lesson ?? null, lesson_pending: !draftRow.lesson && ['approved', 'edited'].includes(draftRow.status),
     }
