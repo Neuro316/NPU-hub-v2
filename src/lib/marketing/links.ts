@@ -88,37 +88,6 @@ export function pickCheckoutEvent(events: CheckoutEvent[], activeSlugs: string[]
   return slug && checkoutUrl(slug) && activeSlugs.includes(slug) ? slug : null
 }
 
-export interface FunnelCheckout { path: string | null; occurred_at: string }
-
-/** Pure: the paywall slug in a University checkout path, '/checkout/<slug>' (a query string, a fragment and a trailing
- *  slash dropped; a full URL's path is read the same way). null when it is not that shape or checkoutUrl refuses it. */
-export function slugFromCheckoutPath(path: string | null | undefined): string | null {
-  if (typeof path !== 'string') return null
-  const bare = path.trim().replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0].replace(/\/+$/, '')
-  const m = /^\/checkout\/([^/]+)$/.exec(bare)
-  if (!m) return null
-  let slug: string
-  try { slug = decodeURIComponent(m[1]).toLowerCase() } catch { return null }
-  return checkoutUrl(slug) ? slug : null
-}
-
-/**
- * Pure (hub-ops inbox 007): the paywall named by the person's most recent University funnel_events 'checkout_opened'
- * row, the same row that enrols them in Checkout recovery (lifecycle scan). Its paywall_id is empty in practice, so the
- * slug comes from its path, '/checkout/<slug>'. Same window as pickCheckoutEvent and a seat hold, and the slug has to be
- * an active paywall. null means "no usable row", and the caller falls back (activity_events, then the seat hold).
- */
-export function pickFunnelCheckout(rows: FunnelCheckout[], activeSlugs: string[], enrolledAt: string | null, now: Date): string | null {
-  const entry = enrolledAt ? Date.parse(enrolledAt) : NaN
-  const latest = rows.filter((r) => !Number.isNaN(Date.parse(r.occurred_at)))
-    .sort((a, b) => Date.parse(b.occurred_at) - Date.parse(a.occurred_at))[0]
-  if (!latest || Number.isNaN(entry)) return null
-  const at = Date.parse(latest.occurred_at)
-  if (at < entry - HOLD_WINDOW_HOURS * 3600_000 || at > now.getTime()) return null
-  const slug = slugFromCheckoutPath(latest.path)
-  return slug && activeSlugs.includes(slug) ? slug : null
-}
-
 /** Pure: does this subject or body use the token. */
 export function usesToken(token: string, ...parts: Array<string | null | undefined>): boolean {
   return parts.some((p) => typeof p === 'string' && p.includes(token))
