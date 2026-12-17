@@ -5,8 +5,11 @@
 // hub_contact_is_blocked_test_record. gate_check is not called: it also applies quiet hours, the frequency cap and the
 // engine flag, and writes send_log, which are campaign rules.
 //   refused: no address, test record, do not contact (flag or list), marketing_revoked, an active email suppression
-//   allowed: marketing_granted, and no_marketing_consent (never chose), per Shane's ruling of Dec 16 2026
+//   allowed: marketing_granted, and no_marketing_consent (never chose), per Shane's ruling of Dec 16 2026, for a US contact
+//   a contact outside the US (src/lib/marketing/contact-country.ts) must have opted in: refused when they never chose, and
+//   refused when their only grant is an opt_out_default one (Shane, Dec 17 2026, inbox 031; CASL and GDPR)
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { classifyCountry, usesOptOutRule, COUNTRY_COLUMNS, type CountryInput } from './marketing/contact-country'
 
 export interface ComposeDecision { allowed: boolean; reason: string; message: string }
 
@@ -31,6 +34,19 @@ export async function composeEmailDecision(db: SupabaseClient, orgId: string, co
   const reason = String((state.data as any)?.reason ?? '')
   if (reason === 'marketing_revoked') return refuse('marketing_revoked', 'This contact opted out of email. The email was not sent.')
   // consent_state answers marketing_granted, marketing_revoked or no_marketing_consent for this kind; the first two are handled, the third is allowed
+  // for a US contact. Outside the US only an express opt-in counts (inbox 031).
+  const { data: loc, error: locErr } = await db.from('contacts').select(COUNTRY_COLUMNS).eq('id', contactId).maybeSingle()
+  if (locErr) return refuse('ledger_unreadable', 'The consent record could not be read. The email was not sent. Try again.')
+  if (!usesOptOutRule(classifyCountry({ ...(loc as CountryInput | null), email: addr }))) {
+    let optedIn = reason === 'marketing_granted'
+    if (optedIn) {
+      const eventId = (state.data as any)?.event_id
+      const { data: ev, error: evErr } = await db.from('consent_events').select('basis').eq('id', eventId).maybeSingle()
+      if (evErr) return refuse('ledger_unreadable', 'The consent record could not be read. The email was not sent. Try again.')
+      optedIn = String((ev as any)?.basis ?? '') !== 'opt_out_default'
+    }
+    if (!optedIn) return refuse('non_us_no_opt_in', 'This contact is outside the US and has not opted in to email. The email was not sent.')
+  }
 
   const [{ data: onList, error: lErr }, { data: sup, error: uErr }] = await Promise.all([
     db.from('do_not_contact_list').select('id').eq('org_id', orgId).ilike('email', addr).limit(1),
