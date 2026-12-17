@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/comms/actor-tamper.cjs   (hub_269: who made every call, note and pipeline move)
+// scripts/comms/actor-tamper.cjs   (hub_270: who made every call, note and pipeline move)
 //
 // Runs the real routes against an in-memory database, signed in as one test team member. The database stub refuses a
 // call_logs status outside the live call_logs_status_check. Checks, from intent:
@@ -147,7 +147,7 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
   const got = [{ actor_user_id: ME }, { actor_source: 'cell_forward' }, { actor_source: 'system:shared_phone' }, {}].map((r) => actorLabel(r, names))
   check('A_LABEL', JSON.stringify(got) === JSON.stringify(['Test Member', 'Forwarded cell', 'System', null]), got)
 
-  let sql = fs.readFileSync(path.join(H.ROOT, 'supabase/migrations/hub_269_call_note_actor.sql'), 'utf8').replace(/\r\n/g, '\n')
+  let sql = fs.readFileSync(path.join(H.ROOT, 'supabase/migrations/hub_270_call_note_actor.sql'), 'utf8').replace(/\r\n/g, '\n')
   if (active.includes('forge')) sql = sql.replace('new.actor_user_id := auth.uid();', 'new.actor_user_id := coalesce(new.actor_user_id, auth.uid());')
   const guards = ['call_logs', 'contact_notes'].every((t) => sql.includes(`create trigger hub_stamp_actor before insert or update on public.${t}\n`))
   check('A_GUARD', guards && sql.includes('new.actor_user_id := auth.uid();') && sql.includes('new.actor_user_id := old.actor_user_id;'), { guards })

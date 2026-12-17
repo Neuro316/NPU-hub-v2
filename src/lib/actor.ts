@@ -1,7 +1,7 @@
-// Who did it (hub_269). call_logs and contact_notes carry actor_user_id (the auth user, the same id that
+// Who did it (hub_270). call_logs and contact_notes carry actor_user_id (the auth user, the same id that
 // contact_pipeline_positions.moved_by, contact_timeline.actor_id and crm_activity_log.actor_id already hold) and
 // actor_source. A person: actor_user_id is set. No person: actor_source says what wrote it. Both null: unknown
-// (rows from before hub_269). team_member_id / author_id (team_members) are still filled when the person has a row.
+// (rows from before hub_270). team_member_id / author_id (team_members) are still filled when the person has a row.
 export const ACTOR = {
   browser: 'browser',
   hubUi: 'hub_ui',
