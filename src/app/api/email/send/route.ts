@@ -49,7 +49,8 @@ export const POST = withStaff(async (request: NextRequest, ctx) => {
   const resolvedSubject = resolveMergeTags(subject, mergeContact, org?.name);
   const resolvedBody = resolveMergeTags(body_html, mergeContact, org?.name);
 
-  // One send record per send (src/lib/email-send-log.ts): claimed before the send, finished after, a failure included.
+  // One send record per send (src/lib/email-send-log.ts): claimed before the send as 'queued' (the table default; the production status
+  // check refuses 'sending'), finished sent or failed after, a failure included.
   const info = { contact_id, to: contact.email as string, subject: resolvedSubject };
   const claimedId = await claimComposeSend(admin, info);
 
