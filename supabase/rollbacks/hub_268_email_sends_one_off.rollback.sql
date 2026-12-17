@@ -1,6 +1,6 @@
 -- hub_268_email_sends_one_off.rollback.sql
 --
--- ROLLBACK for supabase/migrations/hub_268_email_sends_one_off.sql. PROPOSED 2026-12-17. NOT APPLIED. Runs only on a go.
+-- ROLLBACK for supabase/migrations/hub_268_email_sends_one_off.sql. The migration is APPLIED (2026-12-17, nonprod 20261217204353, production 20261217204402); this rollback is NOT applied and runs only on a go.
 --
 -- DELETES every email_sends row that has no campaign (the Compose Email send records), because campaign_id goes back to
 -- NOT NULL and cannot hold them. Campaign rows are untouched. Export first if the records matter:

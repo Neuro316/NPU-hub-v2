@@ -1,7 +1,9 @@
 -- hub_268_email_sends_one_off.sql
 --
--- STATUS: PROPOSED 2026-12-17 (hub-campaigns inbox 028). NOT APPLIED anywhere. Runs only on a go from Shane or Cameron:
--- nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back.
+-- STATUS: APPLIED 2026-12-17 (hub-campaigns inbox 029), on Shane's go: nonprod (cpasntagxhxitavivwlb) version 20261217204353,
+-- then production (htfrfaxlcuyawtlztxxm) version 20261217204402, each followed by NOTIFY pgrst and a read-back (campaign_id
+-- nullable; send_kind not null default 'campaign'; subject and to_email nullable; email_sends_send_kind_check and
+-- email_sends_kind_campaign_check present; only policy email_sends_via_campaign; 0 rows). Originally proposed in inbox 028.
 -- Hub band (200+): hub_267 is PR 151's (docs only); hub_268 was free on every branch when this was written.
 --
 -- WHY: Compose Email sends but leaves no record. email_sends.campaign_id is NOT NULL with no default, and the route inserts a
