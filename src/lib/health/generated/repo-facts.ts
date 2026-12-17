@@ -83,6 +83,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_262_funnel_send_mode',
     'hub_263_booking_attribution',
     'hub_265_mail_rfc_message_id',
+    'hub_266_consent_basis_opt_out_default',
     'shipit_projects'
   ],
   guards: [
@@ -185,6 +186,7 @@ export const REPO_FACTS: RepoFacts = {
     '261',
     '262',
     '263',
-    '265'
+    '265',
+    '266'
   ]
 }

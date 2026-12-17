@@ -24,6 +24,7 @@ export const ORG_MEMBER_READABLE_KEYS = new Set([
   'pipeline_config',
   'crm_compliance',
   'crm_notifications',
+  'email_sender',
   'crm_enrollment_config',
   'cross_org_contact_sharing',
   'meeting_ai_instructions',

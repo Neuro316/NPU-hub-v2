@@ -265,10 +265,11 @@ export default function SettingsPage() {
   useEffect(() => {
     if (!currentOrg) return
     const supabase = createClient()
-    supabase.from('org_email_configs').select('*').eq('org_id', currentOrg.id).maybeSingle()
-      .then(({ data }) => {
-        if (data) setEmail({ sending_email: data.sending_email || '', sending_name: data.sending_name || '', daily_limit: data.daily_send_limit || 500, provider: data.provider || 'gmail_workspace', warmup: data.warmup_enabled ?? true })
-      })
+    // One sender per org: org_settings email_sender, read through the server (inbox 024).
+    readOrgSettings(currentOrg.id, ['email_sender']).then(({ settings }) => {
+      const data = settings.email_sender
+      if (data) setEmail({ sending_email: data.sending_email || '', sending_name: data.sending_name || '', daily_limit: data.daily_limit || 500, provider: data.provider || 'gmail_workspace', warmup: data.warmup ?? true })
+    })
     // Load Twilio + other settings from org_settings
     // Through the server (2026-11-08): credential fields come back blank, credentials_set says which are stored.
     readOrgSettings(currentOrg.id, ['crm_twilio', 'crm_ai', 'crm_compliance', 'crm_notifications', 'hidden_modules', 'sidebar_order'])
@@ -302,12 +303,12 @@ export default function SettingsPage() {
     try {
       const supabase = createClient()
       if (active === 'email') {
-        await supabase.from('org_email_configs').upsert({
-          org_id: currentOrg.id, provider: email.provider,
-          sending_email: email.sending_email, sending_name: email.sending_name,
-          daily_send_limit: email.daily_limit, warmup_enabled: email.warmup,
-          batch_size: 50, batch_delay_seconds: 10, is_verified: false,
-        }, { onConflict: 'org_id' })
+        // Checked write: a failed save throws and the catch below shows it (it used to look saved).
+        if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email.sending_email.trim())) throw new Error('Enter a valid sending email address.')
+        await putSetting('email_sender', {
+          sending_email: email.sending_email.trim(), sending_name: email.sending_name.trim(),
+          daily_limit: email.daily_limit, provider: email.provider, warmup: email.warmup,
+        })
       }
       if (active === 'twilio') {
         // READ-MERGE-WRITE, the same rule as CRM Settings > Twilio. crm_twilio

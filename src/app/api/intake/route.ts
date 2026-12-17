@@ -20,6 +20,7 @@
 // same event is accepted once and replays answer `duplicate: true`. The per-address rate
 // limit and the honeypot do not apply, since every server call shares one address. A
 // wrong or present-but-unset secret is refused 401; it never falls back to public mode.
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import { NextRequest, NextResponse } from 'next/server'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createAdminSupabase } from '@/lib/supabase'
@@ -157,6 +158,8 @@ export async function POST(req: NextRequest) {
     })
     if (error) console.error(`[intake] submission=${sub.id} consent ${c.id} failed: ${error.code ?? 'unknown'}`)
   }
+  // Shane's ruling, Dec 16 2026: email allowed unless they opted out (an express grant above, or a revoke, already counts).
+  await recordOptOutDefaultEmail(db, contactId, `form:${form.slug}`)
   const { data: routed, error: rErr } = await db.rpc('route_and_enroll', {
     p_org: form.org_id, p_contact: contactId, p_source_key: form.source_key, p_event_id: eventId ? `platform:${eventId}` : `form_submission:${sub.id}`,
   })

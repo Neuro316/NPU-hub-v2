@@ -10,6 +10,7 @@
 // The submission row keeps what the person typed (first name, last name, email, phone; hub_230), service role only,
 // so a submission whose contact step failed can be retried and a test shows what was entered. A test row's details
 // are blanked 30 days after it was submitted (hub_purge_test_submission_identity, run by /api/cron/lead-identity-purge).
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { toE164 } from '@/lib/phone'
@@ -226,6 +227,7 @@ export async function processSubmission(db: SupabaseClient, device: DeviceRow, i
   await placeInPipeline(db, device, contactId as string)
   const settled = await settleSubmittedPhone(db, contactId as string, input.phone, `the lead device ${device.slug}`)
   const consents = await recordConsents(db, device, contactId as string, input, id, settled)
+  if (!test) await recordOptOutDefaultEmail(db, contactId as string, `lead_device:${device.slug}`)
 
   const { error: rErr } = await db.rpc('route_and_enroll', {
     p_org: device.org_id, p_contact: contactId, p_source_key: sourceKey(device.slug, outcomeDef?.key), p_event_id: `lead_device:${id}`,

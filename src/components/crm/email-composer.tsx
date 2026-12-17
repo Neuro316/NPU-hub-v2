@@ -9,6 +9,7 @@ import { createClient } from '@/lib/supabase-browser'
 import { useWorkspace } from '@/lib/workspace-context'
 import type { CrmContact } from '@/types/crm'
 import { fetchContactPositions } from '@/lib/pipelines/client'
+import { readOrgSettingValue } from '@/lib/org-settings-client'
 
 interface PipelineResource {
   id: string
@@ -69,8 +70,9 @@ export default function EmailComposer({
     if (!currentOrg) return
 
     // Email config
-    supabase.from('org_email_config').select('*').eq('org_id', currentOrg.id).maybeSingle()
-      .then(({ data }) => {
+    // Through the server: org_settings is not readable by the browser (hub_232). One sender per org (email_sender).
+    readOrgSettingValue<any>(currentOrg.id, 'email_sender')
+      .then(data => {
         if (data) {
           setFromEmail(data.sending_email || '')
           setFromName(data.sending_name || '')

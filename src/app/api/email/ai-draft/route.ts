@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServerSupabase } from '@/lib/supabase'
+import { getOrgSender } from '@/lib/email-sender'
 import { requireOrgMember, STAFF_TEAM_ROLES } from '@/lib/api-guard'
 import { readOrgSetting } from '@/lib/org-vault'
 import { loadPositions } from '@/lib/pipelines/positions'
@@ -29,10 +30,6 @@ export async function POST(request: NextRequest) {
   const { data: org } = await supabase
     .from('organizations').select('name').eq('id', org_id).single()
 
-  // Get email config for sender info
-  const { data: emailConfig } = await supabase
-    .from('org_email_config').select('*').eq('org_id', org_id).maybeSingle()
-
   // Get recent activity for context
   const { data: recentActivity } = await supabase
     .from('crm_activity_log')
@@ -49,6 +46,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'AI not configured. Add API key in CRM Settings > AI.' }, { status: 400 })
   }
 
+  // Sender info (org_settings email_sender), read with the member's service-role client
+  const emailConfig = member instanceof Response ? null : await getOrgSender(member.db, member.orgId)
   const senderName = emailConfig?.sending_name || 'Team'
   const orgName = org?.name || 'our organization'
 
