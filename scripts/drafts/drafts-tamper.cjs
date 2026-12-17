@@ -149,7 +149,7 @@ const TAMPERS = {
   inlinerule: [[PV, '  const owner = ownerEquivalent(viewer, box)', '  const owner = box.owner_user_id === viewer.userId || (Array.isArray(box.also_visible_to) && box.also_visible_to.includes(viewer.userId))']],
   wrongthread: [[V, '      made = await createDraft(gmail, mime, row.gmail_thread_id)', "      made = await createDraft(gmail, mime, '')"]],
   sends: [[G, "const { status, data } = await gmail('POST', '/drafts', { message: { raw, threadId } })", "const { status, data } = await gmail('POST', '/drafts/send', { message: { raw, threadId } })"]],
-  storetext: [[S, '    draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) }', '    draft_shape: { ...shapeOf(r.draft.body, contact?.first_name ?? null, signer), preview: r.draft.body.slice(0, 80) } }']],
+  storetext: [[S, '    draft_shape: { ...shapeOf(r.draft.body, contact?.first_name ?? null, signer),', '    draft_shape: { preview: r.draft.body.slice(0, 80), ...shapeOf(r.draft.body, contact?.first_name ?? null, signer),']],
   nothanks: [[C, "if (kind === 'support' && thanksOnly(ctx.body)) return { ok: false, skip: 'thanks_only' }", "if (false as boolean) return { ok: false, skip: 'thanks_only' }"]],
   topicstop: [[C, 'import { DEFAULT_SIGNER, MAX_TIMES, fence, ', 'import { hardStop } from \'./rules\'\nimport { DEFAULT_SIGNER, MAX_TIMES, fence, '],
     [C, '  const email = [\n', "  if (kind === 'support' && hardStop(ctx.subject, ctx.body)) return { ok: false, skip: 'invalid' }\n  const email = [\n"]],
@@ -265,7 +265,7 @@ function memDb(T, writes) {
     from(table) {
       const ops = []
       const b = {}
-      for (const m of ['select', 'eq', 'neq', 'is', 'not', 'in', 'gt', 'gte', 'ilike', 'or', 'order', 'limit', 'insert', 'update']) b[m] = (...a) => { ops.push([m, a]); return b }
+      for (const m of ['select', 'eq', 'neq', 'is', 'not', 'in', 'gt', 'gte', 'lte', 'ilike', 'or', 'order', 'limit', 'insert', 'update']) b[m] = (...a) => { ops.push([m, a]); return b }
       const filt = (rows) => {
         for (const [m, a] of ops) {
           if (m === 'eq') rows = rows.filter((r) => r[a[0]] === a[1])
@@ -274,6 +274,7 @@ function memDb(T, writes) {
           if (m === 'not' && a[1] === 'is') rows = rows.filter((r) => (r[a[0]] ?? null) !== a[2])
           if (m === 'in') rows = rows.filter((r) => a[1].includes(r[a[0]]))
           if (m === 'gt') rows = rows.filter((r) => r[a[0]] != null && cmp(r[a[0]], a[1]) > 0)
+          if (m === 'lte') rows = rows.filter((r) => r[a[0]] != null && cmp(r[a[0]], a[1]) <= 0)
           if (m === 'gte') rows = rows.filter((r) => r[a[0]] != null && cmp(r[a[0]], a[1]) >= 0)
           if (m === 'ilike') rows = rows.filter((r) => String(r[a[0]] ?? '').toLowerCase() === String(a[1]).replace(/\\(.)/g, '$1').toLowerCase())
         }
@@ -399,9 +400,13 @@ const raw = (b) => Buffer.from(String(b?.message?.raw ?? ''), 'base64url').toStr
     const strip = (w) => { const v = JSON.parse(w.row); const one = (r) => (w.table === 'hub_drafts' ? Object.fromEntries(Object.entries(r).filter(([k]) => !TEXT_COLS.includes(k))) : r); return JSON.stringify(Array.isArray(v) ? v.map(one) : one(v)) }
     const all = [...writes, ...lWrites]
     const everything = all.map((w) => w.row).join('\n'), outside = all.map(strip).join('\n')
+    // the one read that names the subject: matching the mailbox copies of one email (email-group.ts, inbox 015). It is
+    // compared and never stored; the leak checks here still cover every row written
+    const MATCH_COLS = 'id, connection_id, gmail_message_id, gmail_thread_id, from_address, subject, received_at, created_at, status, category, priority, triaged_at'
+    const MATCH_READS = [MATCH_COLS, `${MATCH_COLS}, rfc_message_id`]
     const sels = db.calls.filter((c) => c.table === 'hub_mail_messages').map((c) => String(c.ops.find((o) => o[0] === 'select')?.[1][0] ?? '*'))
     check('D_NOTEXT', !/SECRETBODY|SENTTEXT/.test(everything) && !/SECRETSUBJECT|DRAFTTEXT|Tuesday call|Zoom link/.test(outside) && /DRAFTTEXT/.test(everything)
-      && sels.length > 0 && sels.every((s) => s !== '*' && !/\b(subject|body|summary|snippet)\b/.test(s)),
+      && sels.length > 0 && sels.every((s) => s !== '*' && (MATCH_READS.includes(s) || !/\b(subject|body|summary|snippet)\b/.test(s))),
       { leaked: (outside.match(/SECRETBODY|SECRETSUBJECT|DRAFTTEXT|SENTTEXT/g) ?? []).slice(0, 3), sels })
   }
 

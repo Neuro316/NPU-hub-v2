@@ -22,6 +22,7 @@
 //                014): first touch only when the contact has no row, the latest touch only from a newer booking
 // Platform tables are read only. Logs and run details carry ids, counts and codes, never
 // names, addresses or answers.
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { findContactByPhoneNormalized } from '@/lib/crm-server'
 import { isUsableEmail } from '@/lib/contacts/match'
@@ -377,6 +378,7 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
         if (error || !data) throw new Error(`create ${error?.code ?? 'unknown'}`)
         contact = data
         counts.created_contacts++
+        await recordOptOutDefaultEmail(db, data.id, 'university_booking')
       }
 
       const filled = await fillBlanks(db, contact.id, type.intake_questions, b.intake_answers)

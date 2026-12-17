@@ -26,6 +26,7 @@
 // differs from the enrollment email, a manual intervention flag is set.
 // ═══════════════════════════════════════════════════════════════════════════
 
+import { recordOptOutDefaultEmail } from '@/lib/marketing/opt-out-default'
 import { createClient, SupabaseClient } from '@supabase/supabase-js'
 import { findPipeline, firstStage, loadPipelines, placeContact } from '@/lib/pipelines/positions'
 
@@ -244,6 +245,7 @@ export async function runOnboardingPipeline(
         steps.push({ step: 'contact', action: 'create_failed', error: insertErr.message })
       } else {
         contactId = newContact.id
+        await recordOptOutDefaultEmail(db, newContact.id, 'onboarding')
         steps.push({ step: 'contact', action: 'created', id: newContact.id })
       }
     }

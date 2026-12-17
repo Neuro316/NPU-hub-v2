@@ -248,8 +248,9 @@
 //   A_NO_EMAIL    (inbox 021) a non-staff participant with no email, present 5 minutes or more in total, makes the call held
 //   A_SYNC_WAIT   (inbox 021, ruling 3) the booking sync's completed stage waits: bookingComplete is false while waiting and
 //                 after a missed verdict, unchanged without a gate; sync.ts passes the gate
-//   A_LIFECYCLE   (inbox 021, ruling 3) a missed verdict emits booking_no_show (sequence, call-back task, urgent alert);
-//                 otherwise the event follows bookingComplete with the gate; scan.ts uses it
+//   A_LIFECYCLE   (Shane, Dec 17) a missed verdict emits no lifecycle event; a person's no_show still emits booking_no_show
+//   A_MISSED_*    (Shane, Dec 17) one Slack post to #np-follow-ups, a line per missed call, once, from 8 AM ET, not over
+//                 a person's mark, retried when Slack refuses; the only table written is hub_booking_attendance
 //   A_CYY         (inbox 021, ruling 3) the Choose Your Year derivation infers no held while waiting, a missed verdict is a
 //                 no-show, a held verdict is real; planDerivation passes the gate
 //   A_KPI         (inbox 021, ruling 2) collect.ts counts a confirmed call by its verdict: held a show, missed a no-show,
@@ -390,7 +391,12 @@
 //   staff-booking-counted      the runner does not skip a booking whose client is staff       {A_STAFF_BOOKING}
 //   email-only-match           a participant without an email is ignored                      {A_NO_EMAIL}
 //   completed-before-verdict   bookingComplete ignores the gate                               {A_SYNC_WAIT}
-//   missed-not-no-show         a missed verdict emits no booking_no_show                      {A_LIFECYCLE}
+//   missed-starts-no-show      a missed verdict emits booking_no_show again                 {A_LIFECYCLE}
+//   missed-post-drops-lines    only the first missed call is in the post                   {A_MISSED_ONE}
+//   missed-posts-again         a posted missed call is posted again                          {A_MISSED_RERUN}
+//   missed-posts-before-8      a missed call is posted before 8 AM ET                        {A_MISSED_8AM}
+//   missed-posts-over-mark     a booking a person has marked is still posted                 {A_MISSED_PERSON}
+//   missed-post-lost           a refused post keeps the mark and is never retried            {A_MISSED_RETRY}
 //   cyy-held-before-verdict    the derivation infers held while waiting                       {A_CYY}
 //   show-rate-ignores-zoom     a held verdict is not counted as a show                        {A_KPI}
 //   no-meeting-id-marked       a booking with no meeting id is marked missed                  {A_NO_MEETING}
@@ -398,7 +404,7 @@
 //   check-no-auth              the check tool skips the CRON_SECRET check                     {A_CHECK_AUTH}
 //   check-shows-email          the check tool lists each person's email                       {A_CHECK_NO_PII}
 //   check-own-rule             the check tool decides with its own rule, not decideAttendance {A_CHECK_SAME_RULE}
-// TAMPER=1 reddens the sum (103).
+// TAMPER=1 reddens the sum (108).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
@@ -409,12 +415,13 @@ const WB = 'lib/ads/workbook.ts', LCF = 'lib/marketing/lead-capture.ts'
 const RG = 'lib/ads/registrations.ts', KW = 'lib/ads/klaviyo-webhook.ts', RF = 'lib/ads/registrant-feed.ts', ZM = 'lib/ads/zoom.ts'
 const BA = 'lib/ads/booking-attribution.ts', BS = 'lib/bookings/sync.ts'
 const AT_F = 'lib/bookings/attendance.ts', CA_F = 'lib/ads/call-attendance.ts'
+const MP_F = 'lib/bookings/missed-post.ts'
 const CHK_F = 'lib/ads/call-attendance-check.ts', CHK_R = 'app/api/cron/booking-sync/attendance-check/route.ts'
 // the staff note's route, component and host card are read as text (tampers apply to them too)
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
 const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
-  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts', CHK_F, CHK_R, 'lib/cron-auth.ts']
+  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', 'lib/marketing/opt-out-default.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts', CHK_F, CHK_R, 'lib/cron-auth.ts', MP_F, 'lib/touchpoints/rules.ts']
 // text files read (not compiled), from the repo root; tampers name them the same way
 const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
 const EV_ROUTE = 'src/app/api/intake/events/route.ts', AD_CARD = 'src/components/crm/ad-source.tsx', BOARD = 'src/app/(dashboard)/crm/pipelines/page.tsx'
@@ -513,7 +520,12 @@ const TAMPERS = {
   'staff-booking-counted': [[CA_F, '    if (client && staff.has(client)) { counts.skipped_staff++; continue }\n', '']],
   'email-only-match': [[AT_F, 'const present = nonStaff.filter((p) => p.minutes >= PRESENT_MINUTES)', 'const present = nonStaff.filter((p) => !!p.email && p.minutes >= PRESENT_MINUTES)']],
   'completed-before-verdict': [['lib/bookings/placement.ts', "  if (gate === 'waiting' || gate === 'missed') return false\n", '']],
-  'missed-not-no-show': [[AT_F, "  if (b.status === 'no_show' || gate === 'missed') return 'no_show'", "  if (b.status === 'no_show') return 'no_show'"]],
+  'missed-starts-no-show': [[AT_F, "  if (b.status === 'no_show') return 'no_show'", "  if (b.status === 'no_show' || gate === 'missed') return 'no_show'"]],
+  'missed-post-drops-lines': [[MP_F, "  }).join('\\n')", "  }).slice(0, 1).join('\\n')"]],
+  'missed-posts-again': [[MP_F, ".is('missed_posted_at', null)", '']],
+  'missed-posts-before-8': [[MP_F, '  if (nyDayHour(nowMs).hour < DIGEST_HOUR_ET) { counts.waiting_8am = rows.length; return counts }\n', '']],
+  'missed-posts-over-mark': [[MP_F, "!b || b.status !== 'confirmed' || !c", '!b || !c']],
+  'missed-post-lost': [[MP_F, ".update({ missed_posted_at: null }).in('booking_id', claimed)", ".update({}).in('booking_id', claimed)"]],
   'cyy-held-before-verdict': [[BE, "else if (confirmed && gate !== 'waiting' && st.now >= heldAfter(b)) held = 'inferred'", "else if (confirmed && st.now >= heldAfter(b)) held = 'inferred'"]],
   'show-rate-ignores-zoom': [[AT_F, "  if (status === 'confirmed' && outcome === 'held') return 'arrived'\n", '']],
   'check-writes': [[CHK_F, '  return out\n}\n', "  await db.from('job_runs').insert({ job: 'attendance-check', rows: out.length })\n  return out\n}\n"]],
@@ -567,7 +579,8 @@ const RED_OF = {
   'undo-removes-other-sales-card': ['S_UNDO'], 'route-guard-bypassed-for-sales': ['S_GUARD'], 'notetaker-counted-as-person': ['S_NOTETAKER'],
   'manual-status-overwritten': ['A_MANUAL'], 'held-without-client': ['A_STAFF_ONLY'], 'missed-before-buffer': ['A_BUFFER'],
   'zoom-error-marks-missed': ['A_ZOOM_ERROR'], 'rerun-writes-twice': ['A_RERUN'], 'staff-booking-counted': ['A_STAFF_BOOKING'],
-  'email-only-match': ['A_NO_EMAIL'], 'completed-before-verdict': ['A_SYNC_WAIT'], 'missed-not-no-show': ['A_LIFECYCLE'],
+  'email-only-match': ['A_NO_EMAIL'], 'completed-before-verdict': ['A_SYNC_WAIT'], 'missed-starts-no-show': ['A_LIFECYCLE'],
+  'missed-post-drops-lines': ['A_MISSED_ONE'], 'missed-posts-again': ['A_MISSED_RERUN'], 'missed-posts-before-8': ['A_MISSED_8AM'], 'missed-posts-over-mark': ['A_MISSED_PERSON'], 'missed-post-lost': ['A_MISSED_RETRY'],
   'cyy-held-before-verdict': ['A_CYY'], 'show-rate-ignores-zoom': ['A_KPI'], 'no-meeting-id-marked': ['A_NO_MEETING'],
   'check-writes': ['A_CHECK_NO_WRITE'], 'check-no-auth': ['A_CHECK_AUTH'], 'check-shows-email': ['A_CHECK_NO_PII'], 'check-own-rule': ['A_CHECK_SAME_RULE'],
   'webhook-staff-imported': ['K_WEBHOOK_STAFF'], 'profile-id-none-collides': ['K_PROFILE_NONE'],
@@ -2694,14 +2707,66 @@ const PAY = (o) => ({ id: 'PY1', participant_id: 'U1', amount_cents: 329700, amo
       const wired = raw('src/lib/bookings/sync.ts').includes('bookingComplete(b, now, attendanceGate(b, attendance.get(b.id), now.getTime()))')
       check('A_SYNC_WAIT', eq(got, [false, false, true, true]) && wired, { got, wired })
     }
-    // ── A_LIFECYCLE ── (the held branch is THE completion rule, checked on its own by A_SYNC_WAIT)
+    // ── A_LIFECYCLE ── (Shane, Dec 17: a Zoom-missed call emits nothing; only a person's no_show is a no-show event)
     {
       const now = new Date(END + 120 * MINU)
       const missed = AT.discoveryEvent(bk, 'missed', now)
       const same = ['waiting', 'held', null].every((g) => AT.discoveryEvent(bk, g, now) === (PLm.bookingComplete(bk, now, g) ? 'held' : null))
       const marks = [AT.discoveryEvent({ ...bk, status: 'no_show' }, null, now), AT.discoveryEvent({ ...bk, status: 'cancelled' }, null, now)]
       const wired = raw('src/lib/lifecycle/scan.ts').includes('const ev = discoveryEvent(b, attendanceGate(b, attendance.get(String(b.booking_id)), ctx.now), new Date(ctx.now))')
-      check('A_LIFECYCLE', missed === 'no_show' && same && eq(marks, ['no_show', 'cancelled']) && wired, { missed, same, marks, wired })
+      check('A_LIFECYCLE', missed === null && same && eq(marks, ['no_show', 'cancelled']) && wired, { missed, same, marks, wired })
+    }
+    // ── A_MISSED_* ── (the Slack line of a missed call, on a stub that keeps missed_posted_at)
+    {
+      const MP = load(MP_F)
+      const TEN = Date.parse('2026-12-18T15:00:00.000Z'), EARLY = Date.parse('2026-12-18T12:59:00.000Z') // 10:00 and 7:59 ET
+      const world = (statuses) => {
+        const att = statuses.map((_, i) => ({ booking_id: `M${i}`, org_id: ORG, outcome: 'missed', missed_posted_at: null }))
+        const data = {
+          nr_bookings: statuses.map((st, i) => ({ id: `M${i}`, status: st, starts_at: '2026-12-17T16:00:00.000Z' })),
+          hub_booking_syncs: statuses.map((_, i) => ({ booking_id: `M${i}`, contact_id: `C${i}` })),
+          contacts: statuses.map((_, i) => ({ id: `C${i}`, first_name: `Person${i}`, last_name: 'Test', merged_into_id: null })),
+        }
+        const db = H.stubDb(data, { table: (table, ops) => {
+          if (table !== 'hub_booking_attendance') return undefined
+          const upd = ops.find((o) => o[0] === 'update')
+          let hit = att
+          for (const [m, a] of ops) {
+            if (m === 'eq') hit = hit.filter((r) => r[a[0]] === a[1])
+            if (m === 'is') hit = hit.filter((r) => r[a[0]] === a[1])
+            if (m === 'in') hit = hit.filter((r) => a[1].includes(r[a[0]]))
+          }
+          if (upd) for (const r of hit) Object.assign(r, upd[1][0])
+          return { data: hit.map((r) => ({ ...r })), error: null }
+        } })
+        const posts = []
+        const post = (answer) => async (orgId, channel, text) => { posts.push({ channel, text }); return answer }
+        return { db, att, posts, ok: post({ ok: true, code: null }), no: post({ ok: false, code: 'slack_down' }) }
+      }
+      const one = world(['confirmed', 'confirmed'])
+      await MP.runMissedPost(one.db, one.ok, TEN)
+      const writes = Array.from(new Set(one.db.calls.filter((x) => x.ops && x.ops.some((o) => ['insert', 'update', 'upsert', 'delete'].includes(o[0]))).map((x) => x.table)))
+      const lines = (one.posts[0]?.text ?? '').split('\n')
+      const wired = raw('src/app/api/cron/booking-sync/route.ts').includes('runMissedPost(db, postToChannel)')
+      check('A_MISSED_ONE', one.posts.length === 1 && one.posts[0].channel === 'C0CM32JD6BS' && lines.length === 2
+        && lines[0].startsWith('Person0 Test did not show for their discovery call, Thu, Dec 17') && lines[0].includes('/crm/contacts?id=C0|')
+        && eq(writes, ['hub_booking_attendance']) && wired, { posts: one.posts, writes, wired })
+      const again = world(['confirmed'])
+      await MP.runMissedPost(again.db, again.ok, TEN); await MP.runMissedPost(again.db, again.ok, TEN + 5 * MINU)
+      check('A_MISSED_RERUN', again.posts.length === 1, { posts: again.posts.length })
+      const early = world(['confirmed'])
+      await MP.runMissedPost(early.db, early.ok, EARLY)
+      const before = early.posts.length
+      await MP.runMissedPost(early.db, early.ok, TEN)
+      check('A_MISSED_8AM', before === 0 && early.posts.length === 1, { before, after: early.posts.length })
+      const marked = world(['no_show', 'arrived', 'cancelled'])
+      await MP.runMissedPost(marked.db, marked.ok, TEN)
+      check('A_MISSED_PERSON', marked.posts.length === 0, { posts: marked.posts })
+      const retry = world(['confirmed'])
+      await MP.runMissedPost(retry.db, retry.no, TEN)
+      const released = retry.att[0].missed_posted_at
+      await MP.runMissedPost(retry.db, retry.ok, TEN + 5 * MINU)
+      check('A_MISSED_RETRY', released === null && retry.posts.length === 2 && !!retry.att[0].missed_posted_at, { released, posts: retry.posts.length })
     }
     // ── A_CYY ──
     {

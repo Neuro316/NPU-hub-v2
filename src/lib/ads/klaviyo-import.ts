@@ -24,6 +24,7 @@
 // public.tasks only; a task insert raises no entry event.
 //
 // Logs carry counts, line numbers and error codes only: never a name, an email, a phone or an answer.
+import { recordOptOutDefaultEmail, recordSourceEmailOptOut } from '@/lib/marketing/opt-out-default'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { personKeys, last10 } from '@/lib/contacts/same-person'
 import { isUsableEmail } from '@/lib/contacts/match'
@@ -608,9 +609,14 @@ export async function existingClientEmails(db: SupabaseClient): Promise<Set<stri
 }
 
 /** THE contact insert both imports use (service role). The tags ride in the INSERT, which raises no entry event. */
-export async function createContact(db: SupabaseClient, row: Record<string, unknown>): Promise<{ id: string | null; code: string | null }> {
+export async function createContact(
+  db: SupabaseClient, row: Record<string, unknown>, opts: { optedOut?: boolean } = {},
+): Promise<{ id: string | null; code: string | null }> {
   const { data, error } = await db.from('contacts').insert(row).select('id').single()
   if (error || !data) return { id: null, code: error?.code ?? 'unknown' }
+  // Shane's ruling, Dec 16 2026: a contact who comes into the Hub is emailable unless the source says they opted out
+  // (src/lib/marketing/opt-out-default.ts). Never throws, never fails the create.
+  await recordOptOutDefaultEmail(db, (data as any).id as string, `intake:${String(row.source ?? 'ads')}`, opts)
   return { id: (data as any).id as string, code: null }
 }
 
@@ -769,8 +775,12 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
     const err = (step: string, e: { code?: string } | null) => res.errors.push({ line: p.line, step, code: e?.code ?? 'unknown' })
     let contactId = p.contactId
     if (p.create) {
-      const made = await createContact(db, p.create)
+      // Klaviyo says this profile unsubscribed or is suppressed: no default grant, and the ledger gets the revoke so
+      // Compose Email refuses them too. Anything but 'subscribed' is treated as not subscribed.
+      const kState = byLine.get(p.line)?.row.email_state ?? 'subscribed'
+      const made = await createContact(db, p.create, { optedOut: kState !== 'subscribed' })
       if (!made.id) { err('contact', { code: made.code ?? undefined }); continue }
+      if (kState === 'unsubscribed' || kState === 'suppressed') await recordSourceEmailOptOut(db, made.id, CONSENT_SOURCE, { email_state: kState, line: p.line })
       contactId = made.id
       res.contactsCreated++
       res.createdIds.push(made.id)

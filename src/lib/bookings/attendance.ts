@@ -13,6 +13,7 @@
 //             participant reached PRESENT_MINUTES
 //   EXCEPTION no meeting id, any other Zoom error, or two or more qualifying participants with different emails and none
 //             the client's: nothing is marked; the row is listed on /ads/calls and retried until the fallback
+//   missed    a missed verdict posts one line in #np-follow-ups (missed-post.ts) and emits no lifecycle event
 //   readers   the booking sync's completed stage, the lifecycle scan and the Choose Your Year derivation wait for the
 //             verdict (attendanceGate); with none by end plus buffer plus ATTENDANCE_FALLBACK_DAYS they fall back to the
 //             old rule (held once the end has passed). A person's 'arrived' or 'no_show' in the University always wins.
@@ -75,8 +76,11 @@ export function attendanceGate(b: Timed & { status: string }, f: AttendanceFacts
 
 /** Pure: the lifecycle event a discovery booking emits now (scanDiscoveryBookings). */
 export function discoveryEvent(b: Timed & { status: string }, gate: AttendanceGate, now: Date): 'no_show' | 'cancelled' | 'held' | null {
-  if (b.status === 'no_show' || gate === 'missed') return 'no_show'
+  // only a person's University no_show is an event: a Zoom-missed call writes none and posts to #np-follow-ups
+  // instead (missed-post.ts; Shane, Dec 17 2026)
+  if (b.status === 'no_show') return 'no_show'
   if (b.status === 'cancelled') return 'cancelled'
+  if (gate === 'missed') return null
   if (bookingComplete(b, now, gate)) return 'held'
   return null
 }

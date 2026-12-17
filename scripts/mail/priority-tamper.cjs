@@ -46,13 +46,13 @@ const TAMPERS = {
   nochange: [[R, '  if (!changed) return NextResponse.json(', '  if (false as boolean) return NextResponse.json(']],
   crossconn: [[P, ".select(COLS).eq('connection_id', connectionId)", '.select(COLS)']],
   agentwrite: [[R, ".update({ priority: toPriority, category: toCategory, priority_source: 'user',", ".update({ priority: toPriority, agent_priority: toPriority, category: toCategory, priority_source: 'user',"]],
-  handledfx: [[R, "  const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)",
+  handledfx: [[R, "  const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).in('id', ids)",
     "  await ctx.db.from('hub_priority_feedback').insert({ message_id: msg.id, connection_id: msg.connection_id, user_priority: 'normal', user_category: 'lead' })\n" +
     "  await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/x/modify', { method: 'POST' }).catch(() => null)\n" +
-    "  const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).eq('id', msg.id)"]],
+    "  const { error } = await ctx.db.from('hub_mail_messages').update({ status: body.status }).in('id', ids)"]],
   panereject: [[HC, "  return markStatus(pane.email.id, 'done', fetcher)",
     "  if (pane.draft) await fetcher(`/api/mail/drafts/${pane.draft.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reject' }) })\n  return markStatus(pane.email.id, 'done', fetcher)"]],
-  threadall: [[R, '.filter((r) => Date.parse(r.received_at ?? r.created_at) <= at)', '.filter(() => true)']],
+  threadall: [[R, 'if (!done.has(r.id) && Date.parse(r.received_at ?? r.created_at) <= at)', 'if (!done.has(r.id))']],
 }
 const RED_OF = {
   badvalue: ['P_REJECT_INVALID'], nochange: ['P_NOCHANGE_NO_ROW'], crossconn: ['P_SAME_CONNECTION_ONLY'],
@@ -118,13 +118,14 @@ function memDb(T) {
     from(table) {
       const ops = []
       const b = {}
-      for (const m of ['select', 'eq', 'neq', 'is', 'not', 'in', 'gt', 'gte', 'lt', 'ilike', 'or', 'order', 'limit', 'insert', 'update']) b[m] = (...a) => { ops.push([m, a]); return b }
+      for (const m of ['select', 'eq', 'neq', 'is', 'not', 'in', 'gt', 'gte', 'lt', 'lte', 'ilike', 'or', 'order', 'limit', 'insert', 'update']) b[m] = (...a) => { ops.push([m, a]); return b }
       const filt = (rows) => {
         for (const [m, a] of ops) {
           if (m === 'eq') rows = rows.filter((r) => r[a[0]] === a[1])
           if (m === 'neq') rows = rows.filter((r) => r[a[0]] !== a[1])
           if (m === 'is') rows = rows.filter((r) => (r[a[0]] ?? null) === a[1])
           if (m === 'in') rows = rows.filter((r) => a[1].includes(r[a[0]]))
+          if (m === 'lte') rows = rows.filter((r) => r[a[0]] != null && cmp(r[a[0]], a[1]) <= 0)
           if (m === 'lt') rows = rows.filter((r) => r[a[0]] != null && cmp(r[a[0]], a[1]) < 0)
         }
         return rows

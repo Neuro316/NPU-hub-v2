@@ -13,6 +13,8 @@ import { cronAuthorized } from '@/lib/cron-auth'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { runBookingSync } from '@/lib/bookings/sync'
 import { runCallAttendance } from '@/lib/ads/call-attendance'
+import { runMissedPost } from '@/lib/bookings/missed-post'
+import { postToChannel } from '@/lib/touchpoints/slack-channel'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -44,6 +46,15 @@ export async function GET(req: NextRequest) {
     } catch (e: any) {
       console.error(`[cron/booking-sync] call attendance failed: ${e?.name ?? 'Error'}`)
       attendance = { error: 'failed' }
+    }
+    // a Zoom-missed discovery call posts one line in #np-follow-ups (from 8 AM ET), recorded as its own job
+    try {
+      await withJobRun(db, 'call-missed-post', async () => {
+        const counts = await runMissedPost(db, postToChannel)
+        return { rows: counts.posted, detail: { ...counts } }
+      })
+    } catch (e: any) {
+      console.error(`[cron/booking-sync] missed post failed: ${e?.name ?? 'Error'}`)
     }
     return NextResponse.json({ ...r.detail, attendance })
   } catch (e: any) {

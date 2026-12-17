@@ -39,8 +39,9 @@ const load = H.install(out)
 const { POST } = load('app/api/marketing/agent/route.ts')
 
 const norm = (s) => s.replace(/\r\n/g, '\n')
-// The Lead Device Kit added the external intake to this route on purpose, so it is compared with that commit.
-const INTAKE_BASE = process.env.INTAKE_BASE || 'f018c92'
+// The Lead Device Kit added the external intake to this route on purpose, then hub-campaigns inbox 025 added the opt-out-basis
+// email grant after the form's consents (scripts/marketing/compose-consent-tamper.cjs proves the grant), so it is compared with that commit.
+const INTAKE_BASE = process.env.INTAKE_BASE || '6665442'
 // The multi-pipeline build (hub_229) moved these files' pipeline reads and writes to contact_pipeline_positions
 // on purpose, so each is compared with that commit instead of its earlier pin.
 const MULTI_PIPELINE_BASE = process.env.MULTI_PIPELINE_BASE || '10e9a8b'

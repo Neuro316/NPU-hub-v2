@@ -1,5 +1,6 @@
 'use client'
 
+import { recordOptOutDefault } from '@/lib/opt-out-default-client'
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useWorkspace } from '@/lib/workspace-context'
 import { createClient } from '@/lib/supabase-browser'
@@ -604,6 +605,7 @@ export default function ImportPage() {
 
     const batchId = batch?.id
     const importedContactIds: { rowId: string; contactId: string; name: string }[] = []
+    const newContactIds: string[] = []
 
     for (let i = 0; i < selected.length; i++) {
       const row = selected[i]
@@ -721,6 +723,7 @@ export default function ImportPage() {
           const { data: newContact, error } = await sb.from('contacts').insert(contact).select('id').single()
           if (error) { row._status = 'error'; row._error = error.message; errors++; continue }
           contactId = newContact!.id
+          newContactIds.push(newContact!.id)
           row._status = 'imported'; imported++
         }
 
@@ -734,6 +737,9 @@ export default function ImportPage() {
         row._status = 'error'; row._error = err.message; errors++
       }
     }
+
+    // Shane's ruling, Dec 16 2026: a new contact is emailable unless they opted out (server records the ledger row)
+    await recordOptOutDefault(newContactIds, 'csv_import')
 
     // â”€â”€ Auto-discover connections from AI research notes â”€â”€
     for (const entry of importedContactIds) {
