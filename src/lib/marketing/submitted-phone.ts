@@ -10,6 +10,7 @@
 //     it records, so a number with an active suppression never takes a consent from here.
 //
 // Nothing here logs a number or a name: only ids and error codes.
+import { ACTOR } from '@/lib/actor'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { toE164 } from '@/lib/phone'
 
@@ -63,7 +64,7 @@ async function noteSharedNumber(db: SupabaseClient, contactId: string, phone: st
   const others = ((rows ?? []) as any[]).filter((r) => lastTen(r.phone) === digits).slice(0, MAX_SHARED)
   if (!others.length) return
   const notes = sharedNumberNotes(me as PhoneHolder, others, phone, source)
-    .map((n) => ({ ...n, org_id: (me as any).org_id, author_id: null, type: 'system', pinned: false }))
+    .map((n) => ({ ...n, org_id: (me as any).org_id, author_id: null, actor_source: ACTOR.sharedPhone, type: 'system', pinned: false }))
   const { error: nErr } = await db.from('contact_notes').insert(notes)
   if (nErr) console.error(`[submitted-phone] contact=${contactId} shared note failed: ${nErr.code ?? 'unknown'}`)
 }

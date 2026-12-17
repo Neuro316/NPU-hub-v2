@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createServerSupabase, createAdminSupabase } from '@/lib/supabase';
 import { getOrCreateConversation, bumpConversation, logActivity } from '@/lib/crm-server';
 import { toE164 } from '@/lib/phone';
+import { ACTOR } from '@/lib/actor';
+import { teamMemberId } from '@/lib/marketing/team-member';
 
 // "Who answered" — posted by the browser that accepts an inbound call.
 //
@@ -9,12 +11,8 @@ import { toE164 } from '@/lib/phone';
 // without presence tracking, but it means the TOKEN can't tell us who picked up.
 // So the accepting browser reports itself here.
 //
-// NOTE ON STORAGE: call_logs has no `called_by` column — its only user column is
-// `team_member_id`, which FKs to team_members(id), NOT to auth.users. (The
-// outbound voice/token route inserts `called_by` and that field is silently
-// discarded — a separate pre-existing bug.) So we set team_member_id when this
-// user has a team_members row, and ALWAYS record the answer in crm_activity_log
-// with actor_id, which needs no schema change.
+// WHO ANSWERED is call_logs.actor_user_id (hub_268), from the session. team_member_id
+// (FK team_members) is also set when this user has a row.
 
 export async function POST(request: NextRequest) {
   try {
@@ -55,19 +53,26 @@ export async function POST(request: NextRequest) {
       if (!membership) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
-    const { data: teamMember } = await admin
-      .from('team_members').select('id')
-      .eq('user_id', user.id)
-      .eq('org_id', callLog.org_id)
-      .maybeSingle();
-
-    await admin
+    // First answer wins. Separate from the status write, so neither can lose the other.
+    const { error: actorErr } = await admin
       .from('call_logs')
       .update({
-        status: 'answered',
-        ...(teamMember?.id ? { team_member_id: teamMember.id } : {}),
+        actor_user_id: user.id,
+        actor_source: ACTOR.browser,
+        team_member_id: await teamMemberId(admin, callLog.org_id, user.id),
       })
-      .eq('id', callLog.id);
+      .eq('id', callLog.id)
+      .is('actor_user_id', null);
+    if (actorErr) console.error('[voice/answered] actor not recorded:', actorErr.code ?? 'unknown');
+
+    // 'in_progress', not 'answered': call_logs_status_check refuses 'answered', which failed this whole update.
+    // Only a ringing row, so a late post never reopens a call ring-complete already closed.
+    const { error: statusErr } = await admin
+      .from('call_logs')
+      .update({ status: 'in_progress' })
+      .eq('id', callLog.id)
+      .eq('status', 'ringing');
+    if (statusErr) console.warn('[voice/answered] status not updated:', statusErr.code ?? 'unknown');
 
     if (callLog.contact_id) {
       try {

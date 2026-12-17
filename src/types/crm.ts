@@ -414,7 +414,11 @@ export interface ContactNote {
   id: string
   org_id?: string
   contact_id: string
-  author_id: string
+  author_id: string | null
+  actor_user_id?: string | null
+  actor_source?: string | null
+  /** Who made it, for display (fetchNotes). null = unknown. */
+  actor_name?: string | null
   body: string
   type?: string
   is_pinned: boolean

@@ -50,7 +50,7 @@ export async function POST(request: NextRequest) {
     const supabase = createAdminSupabase();
     const { data: row } = await supabase
       .from('call_logs')
-      .select('id, org_id, contact_id, direction, status, duration_seconds')
+      .select('id, org_id, contact_id, direction, status, duration_seconds, actor_user_id')
       .eq('external_call_sid', ev.parentCallSid)
       .maybeSingle();
     if (!row || row.direction !== 'outbound') {
@@ -88,6 +88,7 @@ export async function POST(request: NextRequest) {
           event_data: { direction: 'outbound', duration: seconds, status: change.updates.status },
           ref_table: 'call_logs',
           ref_id: row.id,
+          actor_id: row.actor_user_id ?? undefined,
         });
       } catch (e) { console.warn('call-status: activity skipped:', e); }
     }

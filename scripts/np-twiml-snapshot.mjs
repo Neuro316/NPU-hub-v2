@@ -95,7 +95,7 @@ check('WNW line: simultaneous ring TwiML',
   + `<Dial timeout="15" action="${APP}/api/twilio/ring-complete" method="POST" callerId="${WNW}">`
   + `<Client><Identity>org-${ORG}</Identity>`
   + `<Parameter name="caller" value="+15555550123"/><Parameter name="line" value="${WNW}"/></Client>`
-  + '<Number>+18285550199</Number>'
+  + '<Number statusCallback="https://hub.neuroprogeny.com/api/twilio/forward-answered" statusCallbackEvent="answered" statusCallbackMethod="POST">+18285550199</Number>'
   + '</Dial></Response>')
 
 // 5. Voicemail: URL beats text beats default; the default is unchanged.

@@ -16,6 +16,8 @@ import { createOrgTwilioClient } from '@/lib/twilio-org'
 import { voiceSignatureUrl } from '@/lib/twilio-voice-signature'
 import { decide, callbackUrls, resolveLineOverride, type Decision, type EligibleLine } from '@/lib/click-to-call/logic'
 import { gatherFacts, logAttempt, mergeAttempt, loadEligibleLines, loadLineRow, accountNumbers } from '@/lib/click-to-call/server'
+import { ACTOR } from '@/lib/actor'
+import { teamMemberId } from '@/lib/marketing/team-member'
 
 export const dynamic = 'force-dynamic'
 
@@ -124,6 +126,8 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   const { data: callRow, error: cErr } = await ctx.db.from('call_logs').insert({
     org_id: orgId, contact_id: contactId, conversation_id: id, direction: 'outbound', status: 'ringing',
     from_number: line.e164, to_number: d.contactPhone, started_at: now.toISOString(),
+    actor_user_id: ctx.userId, actor_source: ACTOR.clickToCall,
+    team_member_id: await teamMemberId(ctx.db, orgId, ctx.userId),
   }).select('id').single()
   if (cErr || !callRow) {
     console.error('[click-to-call] call_logs insert failed:', cErr?.message)
