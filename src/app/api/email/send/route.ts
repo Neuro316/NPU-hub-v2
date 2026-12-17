@@ -7,6 +7,7 @@ import {
 import { mergeStageFor } from '@/lib/pipelines/positions';
 import { getOrgSender, sendViaStageScript } from '@/lib/email-sender';
 import { composeEmailDecision } from '@/lib/email-consent';
+import { claimComposeSend, finishComposeSend } from '@/lib/email-send-log';
 
 // POST /api/email/send: a staff member sends one email to one contact from the Hub (Compose Email).
 // Sent through the org's Gmail Apps Script (src/lib/email-sender.ts), from the sender saved in CRM Settings > Email.
@@ -48,30 +49,15 @@ export const POST = withStaff(async (request: NextRequest, ctx) => {
   const resolvedSubject = resolveMergeTags(subject, mergeContact, org?.name);
   const resolvedBody = resolveMergeTags(body_html, mergeContact, org?.name);
 
-  // Claim the log row first (columns that exist on email_sends), finalize after the send.
-  const { data: emailSend, error: claimErr } = await admin
-    .from('email_sends')
-    .insert({ contact_id, status: 'sending' })
-    .select('id')
-    .single();
-  if (claimErr) console.error(`[email/send] email_sends insert failed: ${claimErr.code ?? 'unknown'}`);
+  // One send record per send (src/lib/email-send-log.ts): claimed before the send, finished after, a failure included.
+  const info = { contact_id, to: contact.email as string, subject: resolvedSubject };
+  const claimedId = await claimComposeSend(admin, info);
 
   const result = await sendViaStageScript(admin, org_id, {
     to: contact.email, subject: resolvedSubject, body_html: resolvedBody, sender,
   });
 
-  if (emailSend?.id) {
-    const { error: upErr } = await admin
-      .from('email_sends')
-      .update({
-        status: result.success ? 'sent' : 'failed',
-        external_message_id: result.provider_message_id || null,
-        error_message: result.success ? null : (result.error || 'send failed'),
-        sent_at: result.success ? new Date().toISOString() : null,
-      })
-      .eq('id', emailSend.id);
-    if (upErr) console.error(`[email/send] email_sends update failed: ${upErr.code ?? 'unknown'}`);
-  }
+  const sendId = await finishComposeSend(admin, claimedId, info, result);
 
   if (result.success) {
     // Timeline: conversation + contact activity.
@@ -90,12 +76,12 @@ export const POST = withStaff(async (request: NextRequest, ctx) => {
       status: result.success ? 'sent' : 'failed',
     },
     ref_table: 'email_sends',
-    ref_id: emailSend?.id,
+    ref_id: sendId ?? undefined,
     actor_id: ctx.userId,
   });
 
   if (!result.success) {
-    return NextResponse.json({ success: false, error: `The email was not sent: ${result.error || 'send failed'}`, send_id: emailSend?.id }, { status: 502 });
+    return NextResponse.json({ success: false, error: `The email was not sent: ${result.error || 'send failed'}`, send_id: sendId }, { status: 502 });
   }
-  return NextResponse.json({ success: true, send_id: emailSend?.id });
+  return NextResponse.json({ success: true, send_id: sendId });
 });
