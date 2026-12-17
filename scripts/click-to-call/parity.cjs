@@ -197,6 +197,10 @@ const RESOLVE_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx']
 // both are compared with that commit. No call path moved.
 const FOLLOWUPS_BASE = process.env.FOLLOWUPS_BASE || '8839c4a'
 const FOLLOWUPS_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx', 'src/app/api/sms/send/route.ts'])
+// Who made every call (hub_268, hub-ops inbox 016) changed these four on purpose: the actor on the outbound row, the
+// forwarded cell's answered callback, the actor on the outbound activity entry, and the inbound row's source.
+const CALL_ACTOR_BASE = process.env.CALL_ACTOR_BASE || 'ac66e03'
+const CALL_ACTOR_FILES = new Set(['src/app/api/voice/token/route.ts', 'src/lib/inbound-voice.ts', 'src/app/api/twilio/call-status/route.ts', 'src/app/api/twilio/inbound-call/route.ts'])
 const base = (f, ref = BASE) => {
   if (MULTI_PIPELINE_FILES.has(f)) ref = MULTI_PIPELINE_BASE
   if (ORG_VAULT_FILES.has(f)) ref = ORG_VAULT_BASE
@@ -210,6 +214,7 @@ const base = (f, ref = BASE) => {
   if (META_WEBHOOK_FILES.has(f)) ref = META_WEBHOOK_BASE
   if (RESOLVE_FILES.has(f)) ref = RESOLVE_BASE
   if (FOLLOWUPS_FILES.has(f)) ref = FOLLOWUPS_BASE
+  if (CALL_ACTOR_FILES.has(f)) ref = CALL_ACTOR_BASE
   try { return norm(execFileSync('git', ['show', `${ref}:${f}`], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
   catch (e) { console.error(`git show ${ref}:${f} failed (is the history fetched?)`); process.exit(2) }
 }
