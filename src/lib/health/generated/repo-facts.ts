@@ -85,6 +85,7 @@ export const REPO_FACTS: RepoFacts = {
     'hub_265_mail_rfc_message_id',
     'hub_266_consent_basis_opt_out_default',
     'hub_267_sync_contact_consent_from_events',
+    'hub_268_email_sends_one_off',
     'shipit_projects'
   ],
   guards: [
@@ -189,6 +190,7 @@ export const REPO_FACTS: RepoFacts = {
     '263',
     '265',
     '266',
-    '267'
+    '267',
+    '268'
   ]
 }
