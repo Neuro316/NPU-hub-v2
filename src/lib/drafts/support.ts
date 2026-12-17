@@ -22,11 +22,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { ModelClient } from '@/lib/agent/model'
 import type { MessageForTriage } from '@/lib/mail/gmail'
-import { loadVisible } from '@/lib/mail/google'
+import { listVisible, loadVisible } from '@/lib/mail/google'
 import type { StaffContext } from '@/lib/api-guard'
 import { compose, loadVoice, type Voice } from './compose'
 import type { GmailCall } from './gmail-drafts'
 import { replyAllRecipients, replyNames } from './recipients'
+import { addressedTo, emailDone, loadCopies, type CopyRow } from '@/lib/mail/email-group'
 import { DEFAULT_SIGNER, autoCategories, draftsOn, replySubject, senderSkip, shapeOf, type SkipReason } from './rules'
 
 export const LOOKBACK_HOURS = 72
@@ -129,7 +130,7 @@ export interface OneOut { status: 'pending' | 'skipped'; reason: string | null }
  *  call. The draft is held in the Hub (status 'pending'): Gmail is read (the email) but never written here. Throws a
  *  short code on a Gmail read or model failure. pre.existing: the id of this message's needs_person row (Draft a reply on
  *  an email flagged by the old topic rules): it is updated in place, not inserted. */
-export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: Mailbox; msg: MessageForTriage; existing?: string | null } | null = null): Promise<OneOut> {
+export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: Mailbox; msg: MessageForTriage; existing?: string | null; sendBox?: string | null } | null = null): Promise<OneOut> {
   const { db } = d
   const box = env.boxes.get(m.connection_id)!
   const base = { org_id: env.orgId, connection_id: m.connection_id, gmail_thread_id: m.gmail_thread_id, kind: 'support', source_table: 'hub_mail_messages', source_id: m.id }
@@ -155,7 +156,7 @@ export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: 
   // held in the Hub until Approve (ruling 15): no Gmail draft yet
   const held = { status: 'pending', gmail_draft_id: null, gmail_draft_message_id: null, reason: null,
     subject: replySubject(msg.subject).slice(0, 998), body: r.draft.body, to_header: rcpt.toHeader, cc_header: rcpt.ccHeader || null,
-    draft_shape: shapeOf(r.draft.body, contact?.first_name ?? null, signer) }
+    draft_shape: { ...shapeOf(r.draft.body, contact?.first_name ?? null, signer), ...(pre?.sendBox ? { send_box: pre.sendBox } : {}) } }
   let ok: boolean
   if (existing) {
     // only while it is still needs_person: a concurrent action wins
@@ -168,6 +169,28 @@ export async function draftMessage(d: SupportDeps, m: any, env: Env, pre: { mb: 
   }
   if (!ok) return { status: 'skipped', reason: 'already_drafted' }
   return { status: 'pending', reason: null }
+}
+
+/** Why no copy of this email gets a draft: answered from any mailbox that got it, or the sender rule. */
+async function screenEmail(db: SupabaseClient, copies: any[], env: Env): Promise<SkipReason | null> {
+  for (const c of copies) {
+    const why = await screen(db, c, env)
+    if (why) return why
+  }
+  return null
+}
+
+/**
+ * The email's one draft goes on the copy in the mailbox it was addressed to (To before Cc). send_box is kept on the
+ * draft: that mailbox, or 'any' when two of ours were addressed (the reviewer's own mailbox is used then).
+ */
+async function draftEmail(d: SupportDeps, m: any, copies: any[], env: Env, existing: string | null = null): Promise<OneOut> {
+  let mb = await d.mailbox(m.connection_id)
+  const msg = await mb.read(m.gmail_message_id)   // body in memory only; the same email in every copy
+  const sendBox = addressedTo(msg.to, msg.cc, Array.from(env.boxes.values()))
+  const target = (existing ? null : copies.find((c) => c.connection_id === sendBox)) ?? m
+  if (target.connection_id !== m.connection_id) mb = await d.mailbox(target.connection_id)
+  return draftMessage(d, target, env, { mb, msg, existing, sendBox })
 }
 
 export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
@@ -188,19 +211,26 @@ export async function runSupportDrafts(d: SupportDeps): Promise<SupportOut> {
   if (mErr) throw fail('hub_mail_messages', mErr)
   const list = (msgs ?? []) as any[]
   if (!list.length) return out
-  const { data: done, error: dErr } = await db.from('hub_drafts').select('source_id').eq('source_table', 'hub_mail_messages').in('source_id', list.map((m) => m.id))
+  const copiesOf = await loadCopies(db, list.map((m) => m.id), boxIds)
+  const emailOf = (m: any): CopyRow[] => copiesOf.get(m.id) ?? [m]
+  const allIds = Array.from(new Set(list.flatMap((m) => emailOf(m).map((c) => c.id))))
+  const { data: done, error: dErr } = await db.from('hub_drafts').select('source_id').eq('source_table', 'hub_mail_messages').in('source_id', allIds)
   if (dErr) throw fail('hub_drafts read', dErr)
   const seen = new Set(((done ?? []) as any[]).map((r) => r.source_id as string))
 
   let worked = 0
   for (const m of list) {
     if (worked >= MAX_PER_RUN) break
-    if (seen.has(m.id)) { skip('already_drafted'); continue }
-    const why = await screen(db, m, env)
+    const copies = emailOf(m)
+    // one draft per EMAIL, however many mailboxes it reached
+    if (copies.some((c) => seen.has(c.id))) { skip('already_drafted'); continue }
+    if (copies.length > 1 && emailDone(copies)) { skip('already_replied'); continue }
+    const why = await screenEmail(db, copies, env)
     if (why) { skip(why); continue }
     worked++
+    for (const c of copies) seen.add(c.id)
     try {
-      const r = await draftMessage(d, m, env)
+      const r = await draftEmail(d, m, copies, env)
       if (r.status === 'pending') out.drafted++
       else skip(r.reason ?? 'skipped')
     } catch (e: any) {
@@ -235,18 +265,21 @@ export async function draftOnDemand(ctx: Pick<StaffContext, 'db' | 'userId' | 'i
   if (!m || !box) return { status: 404, body: { error: 'Not found.' } }
   if ((await draftsMode(db, box.org_id)) !== 'on') return { status: 409, body: { error: 'Drafting is off for this organization, so no draft was written.' } }
   // one draft per message, ever; a needs_person row left by the old topic rules may be drafted, in place
-  const { data: had } = await db.from('hub_drafts').select('id, status').eq('source_table', 'hub_mail_messages').eq('source_id', messageId).limit(1)
-  const prior = ((had as any[] | null) ?? [])[0] ?? null
-  if (prior && prior.status !== 'needs_person') return { status: 409, body: { error: SKIP_TEXT.already_drafted } }
   const env = await orgEnv(db, box.org_id)
+  const visible = ((await listVisible(ctx as StaffContext)) ?? []).map((b) => b.id).filter((id) => env.boxes.has(id))
+  const copies: any[] = (await loadCopies(db, [messageId], visible)).get(messageId) ?? [m]
+  const { data: had } = await db.from('hub_drafts').select('id, status, source_id').eq('source_table', 'hub_mail_messages').in('source_id', copies.map((c) => c.id))
+  const rows = ((had as any[] | null) ?? []).filter((r) => copies.some((c) => c.id === r.source_id))
+  const prior = rows.find((r) => r.status !== 'needs_person') ?? rows[0] ?? null
+  if (prior && prior.status !== 'needs_person') return { status: 409, body: { error: SKIP_TEXT.already_drafted } }
   if (!env.boxes.has((m as any).connection_id)) return { status: 409, body: { error: 'This mailbox is not connected right now. Reconnect it in Settings, Mailboxes.' } }
   // a person asked for this one: only our own address, no sender and an existing reply refuse it (a machine-looking
   // sender does not, ruling 13; that skip is for the automatic drafting)
-  const why = await screen(db, m, env)
+  const why = await screenEmail(db, copies.map((c) => (c.id === messageId ? m : c)), env)
   if (why && why !== 'automated_sender') return { status: 422, body: { error: SKIP_TEXT[why] ?? 'No draft was written.' } }
-  const mb = await deps.mailbox((m as any).connection_id)
-  const msg = await mb.read((m as any).gmail_message_id)   // body in memory only
-  const r = await draftMessage({ db, orgId: box.org_id, now: deps.now, model: deps.model, mailbox: deps.mailbox }, m, env, { mb, msg, existing: prior?.id ?? null })
+  // a needs_person row is updated in place, on the copy that holds it
+  const on = prior ? copies.find((c) => c.id === prior.source_id) ?? m : m
+  const r = await draftEmail({ db, orgId: box.org_id, now: deps.now, model: deps.model, mailbox: deps.mailbox }, on, copies, env, prior?.id ?? null)
   if (r.status === 'pending') return { status: 200, body: { status: 'pending' } }
   return { status: 200, body: { status: null, message: SKIP_TEXT[r.reason ?? ''] ?? 'No draft was written.' } }
 }

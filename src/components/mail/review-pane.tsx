@@ -20,7 +20,7 @@ import { EMAIL_FOLDED_BY_DEFAULT } from '@/lib/mail/email-html'
 
 interface Pane {
   email: { id: string; subject: string | null; from_name: string | null; from_address: string | null; mailbox: string; received_at: string; category: string | null
-    priority: Priority | null; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
+    priority: Priority | null; mailboxes?: string[]; summary: string | null; suggested_action: string | null; why_priority: string; priority_set_by: 'you' | 'teammate' | null; gmail_url: string
     agent_priority: string | null; agent_category: string | null; status: 'new' | 'seen' | 'done'
     outcome?: string | null; outcome_pill?: string | null; outcome_at?: string | null; outcome_note?: string | null; replied_from?: string | null }
   looked_at: { contact: { id: string; name: string } | null; pipelines: Array<{ pipeline: string; stage: string }>; university: string | null; calendar: string | null; recent_threads: number }
@@ -175,7 +175,7 @@ export function ReviewPane({ messageId, onClose, onChanged, onStatus }: {
               {pane.email.from_name || pane.email.from_address || 'Unknown sender'}
               {pane.email.from_name && pane.email.from_address && <span className="text-gray-400"> · {pane.email.from_address}</span>}
             </p>
-            <p className="text-[10px] text-gray-400 mt-0.5">To {pane.email.mailbox} · {new Date(pane.email.received_at).toLocaleString()}</p>
+            <p className="text-[10px] text-gray-400 mt-0.5">To {pane.email.mailboxes?.length ? pane.email.mailboxes.join(', ') : pane.email.mailbox} · {new Date(pane.email.received_at).toLocaleString()}</p>
             <div className="flex items-center gap-1.5 mt-2 flex-wrap">
               {pane.email.category && <span className="px-1.5 py-0.5 rounded border border-gray-100 bg-gray-50 text-[10px] text-gray-600">{label(pane.email.category)}</span>}
               <PriorityPill messageId={pane.email.id} priority={pane.email.priority} category={pane.email.category} agentPriority={pane.email.agent_priority}

@@ -28,6 +28,8 @@ interface Mailbox { id: string; email_address: string; visibility: 'private' | '
 interface Message {
   id: string
   mailbox: string
+  /** every mailbox the email reached */
+  mailboxes?: string[]
   from_name: string | null
   from_address: string | null
   subject: string | null
@@ -54,6 +56,8 @@ interface Message {
 const REVIEW = ['pending', 'drafted', 'needs_person']
 
 const label = (s: string) => s.replace(/_/g, ' ')
+/** One mailbox: its address. Several: "cameron.allen@, shane@". */
+const mailboxLabel = (one: string, all?: string[]) => (all && all.length > 1 ? all.map(a => `${a.split('@')[0]}@`).join(', ') : one)
 
 export default function MailInboxPage() {
   const [allowed, setAllowed] = useState<boolean | null>(null)
@@ -255,7 +259,7 @@ export default function MailInboxPage() {
                   {m.category && <span className="px-1.5 py-0.5 rounded border border-gray-100 bg-gray-50 text-[10px] text-gray-600">{label(m.category)}</span>}
                   {m.triage === 'done' && <PriorityPill messageId={m.id} priority={m.priority} category={m.category} agentPriority={m.agent_priority}
                     agentCategory={m.agent_category} setBy={m.priority_set_by} onSaved={u => changed(m.id, u)} />}
-                  <span className="text-[10px] text-gray-400">{m.mailbox}</span>
+                  <span className="text-[10px] text-gray-400" title={m.mailboxes?.join(', ')}>{mailboxLabel(m.mailbox, m.mailboxes)}</span>
                 </div>
               </div>
               <div className="flex items-center gap-1 flex-shrink-0 flex-wrap justify-end" onClick={e => e.stopPropagation()}>

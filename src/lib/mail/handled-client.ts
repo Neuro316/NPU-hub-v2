@@ -2,7 +2,7 @@
 // Handled and Reopen, as the Inbox row and the review pane call them (inbox learning rulings 10 and 11). Browser safe:
 // no server imports. Both go through PATCH /api/mail/messages {id, status} and nothing else: Handled is not a rejection,
 // so it never calls the drafts route, records no lesson and changes nothing in Gmail. The response carries the ids it
-// closed (the message and the earlier open emails of its thread in the same mailbox) and the new Needs review count.
+// closed (every mailbox copy of the email and the earlier open emails of its thread) and the new Needs review count.
 
 export interface StatusResult { ok: true; status: 'new' | 'seen' | 'done'; closed: string[]; needs_review: number | null }
 export interface StatusError { ok: false; error: string }
