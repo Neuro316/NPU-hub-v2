@@ -67,7 +67,7 @@ for (const t of active) if (!TAMPERS[t]) { console.error(`unknown selector ${t}`
 
 const out = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-compose-consent-'))
 const mods = {}
-for (const rel of ['lib/email-consent.ts', 'lib/marketing/opt-out-default.ts', 'lib/email-send-log.ts']) {
+for (const rel of ['lib/marketing/contact-country.ts', 'lib/email-consent.ts', 'lib/marketing/opt-out-default.ts', 'lib/email-send-log.ts']) {
   let src = fs.readFileSync(path.join(H.SRC, rel), 'utf8').replace(/\r\n/g, '\n')
   for (const t of active) for (const [file, from, to] of TAMPERS[t]) {
     if (file !== rel) continue
