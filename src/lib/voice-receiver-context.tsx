@@ -341,6 +341,16 @@ export function VoiceReceiverProvider({ children }: { children: React.ReactNode 
         call.on('accept', () => {
           dispatch({ type: 'accepted', id: entry.id, at: Date.now() })
           keepRemoteAudioPlaying(call)
+          // Report who picked up. The org-shared identity can't tell the server this, so the answering browser
+          // does, and only once the SDK confirms this tab got the call: a tap that lost the race reports nothing.
+          // Fire-and-forget: bookkeeping must never interfere with a live call.
+          if (entry.callSid) {
+            fetch('/api/voice/answered', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ call_sid: entry.callSid }),
+            }).catch(() => { /* non-fatal */ })
+          }
         })
         call.on('error', (err: any) => {
           console.error('[voice-receiver] call error:', err)
@@ -394,16 +404,6 @@ export function VoiceReceiverProvider({ children }: { children: React.ReactNode 
     // Optimistic; the 'accept' event confirms it.
     dispatch({ type: 'accepted', id, at: Date.now() })
 
-    // Report who picked up. The org-shared identity can't tell the server this,
-    // so the answering browser does. Fire-and-forget: bookkeeping must never
-    // interfere with a live call.
-    if (entry.callSid) {
-      fetch('/api/voice/answered', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ call_sid: entry.callSid }),
-      }).catch(() => { /* non-fatal */ })
-    }
   }, [dispatch])
 
   // Declining does NOT hang up on the caller: rejecting this leg ends only the
