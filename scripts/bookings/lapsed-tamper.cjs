@@ -12,6 +12,7 @@
 //   L_STAFF      a staff address is skipped
 //   L_HOLD       the booking sync does not place an unconfirmed hold, and does once confirmed or after the hold
 //   L_OFF        with no setting nothing is read beyond the setting and nothing is written
+//   L_WNW        a WNW discovery booking goes to the WNW pipeline's stage, an NP one to Sales
 //   L_DRY        the dry run lists the person and writes nothing
 //
 //   selector            planted defect                                   red set
@@ -24,6 +25,7 @@
 //   staff-placed        the staff skip is removed                        {L_STAFF}
 //   hold-placed         the hold is not waited for                       {L_HOLD}
 //   on-by-default       a setting with no start_at counts as on          {L_OFF}
+//   all-to-sales        every type goes to the type's Sales entry        {L_WNW}
 //   dry-writes          the dry run writes                               {L_DRY}
 const H = require('../agent/lib/harness.cjs')
 
@@ -38,12 +40,13 @@ const TAMPERS = {
   'staff-placed': [[F, 'if (staff.has(email)) { counts.skipped_staff++; continue }', '']],
   'hold-placed': [[F, 'return Number.isFinite(made) && nowMs - made < HOLD_MINUTES * 60_000', 'return false']],
   'on-by-default': [[F, "if (typeof r.start_at !== 'string' || Number.isNaN(Date.parse(r.start_at))) return null", "if (typeof r.start_at !== 'string') r.start_at = '2026-01-01T00:00:00Z'"]],
+  'all-to-sales': [[F, "pipeline_id: config.types.get(b.appointment_type_id)!.pipeline,", "pipeline_id: 'default',"]],
   'dry-writes': [[F, '      if (dry) {\n        let current', '      if (dry && !target.ok) {\n        let current']],
 }
 const RED_OF = {
   'wrong-source': ['L_PLACED'], 'confirmed-counted': ['L_CONFIRMED'], 'other-ignored': ['L_OTHER'], 'moves-back': ['L_FORWARD'],
   'rerun-writes': ['L_RERUN'], 'test-placed': ['L_TEST'], 'staff-placed': ['L_STAFF'], 'hold-placed': ['L_HOLD'],
-  'on-by-default': ['L_OFF'], 'dry-writes': ['L_DRY'],
+  'on-by-default': ['L_OFF'], 'all-to-sales': ['L_WNW'], 'dry-writes': ['L_DRY'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -59,7 +62,7 @@ const out = H.compile(TAMPERS, active, 'hub-lapsed')
 const load = H.install(out)
 const L = load(F), S = load('lib/bookings/sync.ts')
 
-const ORG = 'o1', TYPE = 'e93799e2-4340-494c-881a-94b8792d0ee5', NEW = 'Booking started, not confirmed'
+const ORG = 'o1', TYPE = 'e93799e2-4340-494c-881a-94b8792d0ee5', WTYPE = 'eeeb4aac-4991-4785-a505-0c40a930c366', NEW = 'Booking started, not confirmed'
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
 
@@ -69,12 +72,13 @@ function world(o = {}) {
     org_settings: o.setting === null ? [] : [{ org_id: ORG, setting_key: 'hub_lapsed_bookings', setting_value: o.setting ?? { start_at: '2026-12-01T00:00:00Z', types: { [TYPE]: { pipeline: 'default', stage: NEW } } } }],
     nr_bookings: o.bookings ?? [{ id: 'B1', org_id: ORG, appointment_type_id: TYPE, lead_id: 'L1', status: 'released', starts_at: '2026-12-22T20:50:00Z', created_at: '2026-12-10T15:00:00Z', updated_at: new Date().toISOString(), intake_answers: { goal: 'sleep' } }],
     nr_booking_leads: o.leads ?? [{ id: 'L1', org_id: ORG, name: 'Pat Sample', email: 'pat@x.test', phone: null, topic: 'focus', verified_at: null, created_at: '2026-12-10T15:00:00Z' }],
-    nr_appointment_types: [{ id: TYPE, org_id: ORG, name: 'Discovery Call', intake_questions: [{ key: 'goal', label: 'Your goal' }] }],
+    nr_appointment_types: [{ id: TYPE, org_id: ORG, name: 'Discovery Call', intake_questions: [{ key: 'goal', label: 'Your goal' }] }, { id: WTYPE, org_id: ORG, name: 'WNW Discovery Call', intake_questions: [] }],
     nr_booking_pipeline_routes: [{ id: 'R1', appointment_type_id: TYPE, org_id: ORG, pipeline_id: 'default', stage_name: 'Discovery call Scheduled', move_earlier_stages_only: true, create_contact_if_missing: true }],
     team_profiles: [{ org_id: ORG, email: 'team@np.test', status: 'active' }],
     campaign_test_contacts: [{ email: 'tester@x.test', phone: null }], hub_metric_exclusions: [], profiles: [], contacts: o.contacts ?? [],
-    pipelines: [{ id: 'P', org_id: ORG, legacy_key: 'default', name: 'Sales Pipeline', position: 0, archived_at: null }],
-    pipeline_stages: [NEW, 'New Lead', 'Discovery call Scheduled'].map((name, i) => ({ id: `S${i}`, org_id: ORG, pipeline_id: 'P', legacy_key: `s${i}`, name, position: i, archived_at: null })),
+    pipelines: [{ id: 'P', org_id: ORG, legacy_key: 'default', name: 'Sales Pipeline', position: 0, archived_at: null }, { id: 'PW', org_id: ORG, legacy_key: 'pipeline-1790143608575', name: 'WNW', position: 1, archived_at: null }],
+    pipeline_stages: [...[NEW, 'New Lead', 'Discovery call Scheduled'].map((name, i) => ({ id: `S${i}`, org_id: ORG, pipeline_id: 'P', legacy_key: `s${i}`, name, position: i, archived_at: null })),
+      ...[NEW, 'Scheduled discovery call'].map((name, i) => ({ id: `W${i}`, org_id: ORG, pipeline_id: 'PW', legacy_key: `w${i}`, name, position: i, archived_at: null }))],
     contact_pipeline_positions: o.positions ?? [], contact_timeline: [], contact_notes: [], hub_pipeline_deals: [], hub_booking_syncs: [], contact_attribution: [],
   }
   const writes = [], rpcs = []
@@ -130,7 +134,9 @@ function world(o = {}) {
   }
   return db
 }
+const eq2 = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const run = async (db) => L.runLapsedBookings(db, Date.now() + 30_000)
+const stageIn = (db, pipeline) => db.t.pipeline_stages.find((s) => s.id === db.t.contact_pipeline_positions.find((p) => p.pipeline_id === pipeline)?.stage_id)?.name ?? null
 const stageOf = (db) => db.t.pipeline_stages.find((s) => s.id === db.t.contact_pipeline_positions[0]?.stage_id)?.name ?? null
 
 ;(async () => {
@@ -188,6 +194,15 @@ const stageOf = (db) => db.t.pipeline_stages.find((s) => s.id === db.t.contact_p
     const off = world({ setting: null }), half = world({ setting: { types: { [TYPE]: { pipeline: 'default', stage: NEW } } } })
     await run(off); await run(half)
     check('L_OFF', off.writes.length === 0 && half.writes.length === 0, { off: off.writes.length, half: half.writes.length })
+  }
+  {
+    const setting = { start_at: '2026-12-01T00:00:00Z', types: { [TYPE]: { pipeline: 'default', stage: NEW }, [WTYPE]: { pipeline: 'pipeline-1790143608575', stage: NEW } } }
+    const lead = (id, email) => ({ id, org_id: ORG, name: id, email, phone: null, verified_at: null, created_at: '2026-12-10T15:00:00Z' })
+    const bk = (id, lead_id, type) => ({ id, org_id: ORG, appointment_type_id: type, lead_id, status: 'released', starts_at: '2026-12-22T20:50:00Z', created_at: '2026-12-10T15:00:00Z' })
+    const db = world({ setting, leads: [lead('L1', 'np@x.test'), lead('L2', 'wnw@x.test')], bookings: [bk('B1', 'L1', TYPE), bk('B2', 'L2', WTYPE)] })
+    await run(db)
+    const whoIn = (pipeline) => db.t.contact_pipeline_positions.filter((p) => p.pipeline_id === pipeline).map((p) => db.t.contacts.find((c) => c.id === p.contact_id)?.email)
+    check('L_WNW', eq2(whoIn('P'), ['np@x.test']) && eq2(whoIn('PW'), ['wnw@x.test']) && stageIn(db, 'PW') === NEW, { sales: whoIn('P'), wnw: whoIn('PW') })
   }
   {
     const db = world({ setting: null }); const r = await L.dryLapsedBookings(db, '2026-12-01')

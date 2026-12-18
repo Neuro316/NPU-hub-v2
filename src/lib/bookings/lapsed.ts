@@ -1,7 +1,7 @@
 // src/lib/bookings/lapsed.ts
 // A discovery call time picked but never confirmed by email (hub-ingest, coordinator Dec 17 2026; Shane said yes at
-// 3:44 PM CST). The University releases the booking and the person goes into the Sales Pipeline at a new first stage,
-// "Booking started, not confirmed", with a tag and a note for the caller. No call task (Shane, Dec 10).
+// 3:44 PM CST). The University releases the booking and the person goes into the type's pipeline (Sales for a Discovery
+// Call, the WNW pipeline for a WNW Discovery Call, Shane Dec 17) at a new first stage, "Booking started, not confirmed", with a tag and a note for the caller. No call task (Shane, Dec 10).
 //
 //   switch    org_settings 'hub_lapsed_bookings' = { "types": { "<appointment type id>": { "pipeline", "stage" } },
 //             "start_at": "<ISO>" }. With no setting nothing runs and the booking sync behaves as before.
@@ -27,7 +27,11 @@ export const LAPSED_SOURCE = 'automation:lapsed_booking'
 /** The University's hold is one hour; after this an unverified, unreleased booking is not a guest hold. */
 export const HOLD_MINUTES = 120
 /** Production ids, the types a dry run reads before any setting exists. */
-export const DISCOVERY_TYPES = ['e93799e2-4340-494c-881a-94b8792d0ee5', 'eeeb4aac-4991-4785-a505-0c40a930c366']
+export const DISCOVERY_PIPELINES: Record<string, string> = {
+  'e93799e2-4340-494c-881a-94b8792d0ee5': 'default', // Discovery Call: the Sales Pipeline
+  'eeeb4aac-4991-4785-a505-0c40a930c366': 'pipeline-1790143608575', // WNW Discovery Call: the WNW pipeline (Dec 7 routing; Shane, Dec 17)
+}
+export const DISCOVERY_TYPES = Object.keys(DISCOVERY_PIPELINES)
 const HAD_A_CALL = ['confirmed', 'arrived', 'no_show']
 const MAX_READ = 200
 
@@ -209,7 +213,7 @@ export async function dryLapsedBookings(db: SupabaseClient, since: string): Prom
   const counts = zero(); const people: LapsedRow[] = []
   const orgs = await read(db.from('nr_appointment_types').select('id, org_id').in('id', DISCOVERY_TYPES), 'types')
   for (const orgId of Array.from(new Set(orgs.map((t) => String(t.org_id))))) {
-    const types = new Map(orgs.filter((t) => t.org_id === orgId).map((t) => [String(t.id), { pipeline: 'default', stage: LAPSED_TAG }]))
+    const types = new Map(orgs.filter((t) => t.org_id === orgId).map((t) => [String(t.id), { pipeline: DISCOVERY_PIPELINES[String(t.id)] ?? 'default', stage: LAPSED_TAG }]))
     await runOrg(db, orgId, { types, startAt: new Date(since).toISOString() }, true, Date.now() + 45_000, counts, people)
   }
   return { counts, people }
