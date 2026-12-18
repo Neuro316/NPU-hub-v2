@@ -82,10 +82,12 @@ export const REPO_FACTS: RepoFacts = {
     'hub_261_followup_drafts',
     'hub_262_funnel_send_mode',
     'hub_263_booking_attribution',
+    'hub_264_booking_attendance',
     'hub_265_mail_rfc_message_id',
     'hub_266_consent_basis_opt_out_default',
     'hub_267_sync_contact_consent_from_events',
     'hub_268_email_sends_one_off',
+    'hub_269_booking_attendance_missed_post',
     'hub_270_call_note_actor',
     'shipit_projects'
   ],
@@ -189,9 +191,11 @@ export const REPO_FACTS: RepoFacts = {
     '261',
     '262',
     '263',
+    '264',
     '265',
     '266',
     '267',
-    '268'
+    '268',
+    '269'
   ]
 }

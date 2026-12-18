@@ -5,7 +5,8 @@
 // minutes attended and whether they stayed to the end. The open call tasks in queue order: Q2 readiness (Ready now first), then Q1 = Trusting my own decisions, then the
 // newest first touch. Each outcome button writes through the server (src/lib/ads/call-tasks.ts): the first attempt
 // records the contacted event, whose time never changes. Below the queue, the events whose stage move an active
-// campaign route kept back. Call outcomes need no typed word; an unknown project never writes.
+// campaign route kept back. Call outcomes need no typed word; an unknown project never writes. Last, the discovery calls
+// Zoom could not mark held or missed (inbox 021): nothing is marked for them; a person looks at each.
 import { useCallback, useEffect, useState } from 'react'
 import { Loader2, AlertTriangle, Database, Phone, RefreshCw } from 'lucide-react'
 import { useWorkspace } from '@/lib/workspace-context'
@@ -26,6 +27,10 @@ function Banner({ env }: { env: Env | null }) {
   return <div className="flex items-center gap-2 text-sm font-semibold rounded-md border border-red-200 bg-red-50 text-red-700 p-3"><Database className="w-4 h-4" /> Connected to an unknown project: {env.ref || 'none'}. Nothing can be written.</div>
 }
 
+const REASON: Record<string, string> = {
+  no_meeting_id: 'The booking has no Zoom meeting', zoom_error: 'Zoom did not return the attendance report',
+  ambiguous_client: 'More than one person joined and none used the email on the booking', multiple_instances: 'The meeting ran more than once',
+}
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
 const BUTTON: Record<CallOutcome, string> = {
   connected_booked: 'bg-blue-700 text-white', connected_not_now: 'bg-gray-900 text-white', voicemail: 'bg-gray-100 text-gray-800 border',
@@ -67,6 +72,7 @@ export default function CallsPage() {
 
   const items: any[] = view?.items ?? []
   const skipped: any[] = view?.skipped ?? []
+  const attendance: any[] | null = view ? (view.attendance ?? null) : []
   const canWrite = env?.kind === 'nonprod' || env?.kind === 'production'
 
   return (
@@ -119,6 +125,18 @@ export default function CallsPage() {
         {skipped.map((s, i) => (
           <div key={i} className="px-4 py-2 text-sm text-gray-700">{s.name}: {s.event} on {when(s.at)}, route {s.route}. The event is recorded; move the card by hand once the route is off.</div>
         ))}
+      </div>
+
+      <div className="bg-white border rounded-lg divide-y">
+        <div className="px-4 py-2 text-xs font-semibold text-gray-500 uppercase tracking-wide">Discovery calls Zoom could not mark held or missed ({attendance?.length ?? 0})</div>
+        {view && attendance === null && <div className="px-4 py-4 text-sm text-gray-500">The attendance record is not set up in this database yet (migration hub_264).</div>}
+        {view && attendance && !attendance.length && <div className="px-4 py-4 text-sm text-gray-500">None.</div>}
+        {(attendance ?? []).map((a) => (
+          <div key={a.bookingId} className="px-4 py-2 text-sm text-gray-700">
+            {a.client}: {a.type} on {when(a.startsAt)}. {REASON[a.reason] ?? a.reason}{a.errorCode ? ` (${a.errorCode})` : ''}. Tried {a.attempts} time{a.attempts === 1 ? '' : 's'}, last {when(a.decidedAt)}.
+          </div>
+        ))}
+        {view && !!attendance?.length && <div className="px-4 py-2 text-xs text-gray-500">These are retried every hour for 7 days after the call. With no verdict by then, the call counts as held, as before.</div>}
       </div>
     </div>
   )

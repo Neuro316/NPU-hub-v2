@@ -12,6 +12,9 @@
 //   S_COURSE   an Enrolled client (stage not Completed) with no lesson or practice for 10 days raises coursework_quiet
 //   S_DISC     a discovery booking that ended 3 days ago with no touch since raises discovery_no_followup
 //              (each detection check: one situation row for that contact and kind)
+//   S_DISC_VERDICT (hub-ingest inbox 021, Shane's ruling on outbox 036) a Zoom discovery call that ended 3 days ago with no
+//              touch raises discovery_no_followup only on a held verdict in hub_booking_attendance: a missed or exception
+//              verdict raises nothing; while that table is unreadable (hub_264 not applied) the end time rule stands
 //   S_ONCE     a key raised before (already cleared) is never raised again, and a second run raises nothing new
 //   S_CLEAR    an open inbound_no_reply clears when we reply: cleared_at and the reason set, its card in Done with
 //              "Cleared on its own: we replied"
@@ -34,6 +37,7 @@
 //   cardback     a raised situation makes a board card again               {S_NOCARD}
 //   courseskip   quiet time is measured from now                           {S_COURSE}
 //   discskip     the discovery wait is 100 times longer                    {S_DISC}
+//   discmissed   the detector ignores the Zoom verdict (a missed call raises the post-call touchpoint)  {S_DISC_VERDICT}
 //   twice        a key raised before may be raised again                   {S_ONCE}
 //   noclearmove  a cleared situation's card stays where it is              {S_CLEAR}
 //   letin        test and staff contacts are eligible                      {S_EXCLUDE}
@@ -111,7 +115,7 @@
 //   nolink            the email is linked only through a draft the run placed  {S_THREAD_LINK}
 //   allcounted        every line counts as drafted                       {S_HEADER_COUNT}
 //   perkind           one line per situation                             {S_ONE_LINE}
-// TAMPER=1 reddens the sum (37).
+// TAMPER=1 reddens the sum (38).
 const H = require('../agent/lib/harness.cjs')
 
 const D = 'lib/touchpoints/detect.ts', RUN = 'lib/touchpoints/run.ts', RU = 'lib/touchpoints/rules.ts', TA = 'lib/touchpoints/text-alerts.ts'
@@ -133,6 +137,7 @@ const TAMPERS = {
   mailnoreply: [[TA, '  for (const [p, at] of Array.from((await mailboxReplies(db, orgId, leads, person, from, now)).entries())) lastReply.set(p, Math.max(lastReply.get(p) ?? 0, at))\n', '']],
   mailanytime: [[TA, '    out.set(p, Math.max(out.get(p) ?? 0, at))', '    out.set(p, now)']],
   mailbroadcast: [[TA, '> ONE_TO_ONE_MAX) continue', '> 1000) continue']],
+  discmissed: [[D, '  const list = eligible.filter(([bookingId]) => postCallHeld(attendance.facts.get(bookingId), attendance.readable))', '  const list = eligible']],
   bookskip: [[D, 'if (now - Date.parse(l.created_at) < THRESHOLDS.booking_link_not_booked) continue', 'if (now - Date.parse(l.created_at) < THRESHOLDS.booking_link_not_booked * 100) continue']],
   mailskip: [[D, 'now - Date.parse(waiting.received_at) < THRESHOLDS.inbound_no_reply)', 'now - Date.parse(waiting.received_at) < THRESHOLDS.inbound_no_reply * 100)']],
   cardback: [[RUN, '  // no board card (hub-ops inbox 004): the situation is posted in #np-follow-ups with its link instead\n  return true',
@@ -156,7 +161,7 @@ const TAMPERS = {
   dailyagain: [[RU, '  return claimedDays.includes(day) ? null : day', '  return day']],
 }
 const RED_OF_009 = { offignored: ['S_OFF_TYPE'], nowindow: ['S_BACKLOG'], anyemail: ['S_TRIAGE'], nolink: ['S_THREAD_LINK'], allcounted: ['S_HEADER_COUNT'], perkind: ['S_ONE_LINE'] }
-const RED_OF = { ...RED_OF_009, bookskip: ['S_BOOK'], mailskip: ['S_MAIL'], cardback: ['S_NOCARD'], itemsagain: ['S_FOLLOW_POST'], nocover: ['S_COVERED'], modessilent: ['S_MODES'], emailday: ['S_CLOCKS'], courseskip: ['S_COURSE'], discskip: ['S_DISC'], twice: ['S_ONCE'],
+const RED_OF = { ...RED_OF_009, bookskip: ['S_BOOK'], mailskip: ['S_MAIL'], cardback: ['S_NOCARD'], itemsagain: ['S_FOLLOW_POST'], nocover: ['S_COVERED'], modessilent: ['S_MODES'], emailday: ['S_CLOCKS'], courseskip: ['S_COURSE'], discskip: ['S_DISC'], discmissed: ['S_DISC_VERDICT'], twice: ['S_ONCE'],
   noclearmove: ['S_CLEAR'], letin: ['S_EXCLUDE'], readsubject: ['S_NOCONTENT'], dailyagain: ['S_DIGEST'],
   staff_second_email: ['S_STAFF2'], staff_mailbox_address: ['S_MAILBOX'], duplicate_pair: ['S_DUP'], clear_on_staff: ['S_CLEARSTAFF'],
   other_org_admin: ['S_OTHERORG'], reopen_after_clear: ['S_REOPEN'],
@@ -306,6 +311,42 @@ const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
     const again = rules.toRaise([{ contactId: 'cbook', kind: 'booking_link_not_booked', key: 'cbook:booking_link_not_booked:link1' }], new Set(['cbook:booking_link_not_booked:link1']), new Set())
     check('S_ONCE', again.length === 0 && keys.filter((k) => k === 'cbook:booking_link_not_booked:link1').length === 1 && r2.raised === 0 && T.hub_touchpoint_situations.length === after1
       && new Set(keys).size === keys.length, { keys, raised2: r2.raised })
+  }
+
+  // ── S_DISC_VERDICT: a Zoom discovery call raises the post-call touchpoint only on a held verdict ──
+  // The discovery detector itself, on a call that ended 300 days ago with the window opened to 400 days, so the 48 h wait
+  // (S_DISC's rule) cannot decide the result: what is found here is decided by the verdict alone.
+  {
+    const det = load(D)
+    const zoomWorld = (verdicts) => {
+      const T = world()
+      T.hub_booking_syncs = []
+      T.nr_appointment_types = [{ id: 'at-call', name: 'Discovery Call', is_public: true, requires_card: false, paywall_id: null, payment_flow: 'free' }]
+      T.nr_bookings = []
+      T.hub_booking_attendance = []
+      for (const [c, outcome] of verdicts) {
+        T.hub_booking_syncs.push({ org_id: ORG, booking_id: `b-${c}`, contact_id: c, appointment_type: 'Discovery Call', starts_at: ago(300 * 24 + 1), ends_at: ago(300 * 24), status: 'confirmed', first_synced_at: ago(301 * 24) })
+        T.nr_bookings.push({ id: `b-${c}`, appointment_type_id: 'at-call', location_kind: 'zoom' })
+        if (outcome) T.hub_booking_attendance.push({ booking_id: `b-${c}`, outcome })
+      }
+      return T
+    }
+    const found = async (db, cs) => {
+      const outD = { found: [], resolved: new Map() }
+      await det.DETECTORS.discovery_no_followup({ db, orgId: ORG, now: NOW, from: NOW - 400 * 24 * 3_600_000, enrolledPipeline: 'enrolled',
+        contacts: new Map(cs.map((c) => [c, { id: c, email: `${c}@example.com` }])) }, outD)
+      return cs.map((c) => outD.found.filter((f) => f.contactId === c && f.kind === 'discovery_no_followup').length)
+    }
+    // hub_264 applied: held is found; missed, exception and no verdict yet are not
+    const cs = ['czheld', 'czmissed', 'czexc', 'cznone']
+    const applied = await found(memDb(zoomWorld([['czheld', 'held'], ['czmissed', 'missed'], ['czexc', 'exception'], ['cznone', null]])), cs)
+    // hub_264 not applied: hub_booking_attendance errors, and the call is held at its end time as today
+    const udb = memDb(zoomWorld([['czold', null]])), from = udb.from.bind(udb)
+    udb.from = (t) => t === 'hub_booking_attendance'
+      ? { select() { return this }, in() { return this }, then: (res, rej) => Promise.resolve({ data: null, error: { code: '42P01' } }).then(res, rej) }
+      : from(t)
+    const unapplied = await found(udb, ['czold'])
+    check('S_DISC_VERDICT', JSON.stringify(applied) === '[1,0,0,0]' && JSON.stringify(unapplied) === '[1]', { applied, unapplied })
   }
 
   // ── S_CLEAR: an open email situation clears when we reply, and its card moves to Done ──

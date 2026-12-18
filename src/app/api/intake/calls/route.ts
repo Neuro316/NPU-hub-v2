@@ -3,7 +3,8 @@
 //
 // Body: { org_id, action, task_id?, outcome? }
 //   env      the Supabase project this server writes to (the screen's banner)
-//   queue    the open Choose Your Year call tasks in queue order, and the events whose stage move a route kept back
+//   queue    the open Choose Your Year call tasks in queue order, and the events whose stage move a route kept back, and
+//            the discovery calls Zoom could not mark held or missed (hub_booking_attendance exceptions; null when unreadable)
 //   outcome  one staff outcome on one call task (src/lib/ads/call-tasks.ts outcomeEffects)
 //   derive_preview  booked, held and enrolled derived from hub_booking_syncs and payments (planDerivation); writes nothing
 //   derive_write    plans again, refuses when the plan differs from the preview (preview_hash), then writes (writeDerivation).
@@ -17,6 +18,7 @@ import { serverProject } from '@/lib/ads/klaviyo-import'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
 import { loadQueue, applyOutcome } from '@/lib/ads/call-tasks'
 import { planDerivation, writeDerivation } from '@/lib/ads/booking-events'
+import { loadAttendanceExceptions } from '@/lib/ads/call-attendance'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 300
@@ -43,7 +45,8 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
       const settings = await loadCyySettings(ctx.db, orgId).catch(() => null)
       const view = await loadQueue(ctx.db, orgId, settings)
       if (!view) return NextResponse.json({ error: 'The Choose Your Year Dec 15 pipeline is not set up in this workspace yet (migration hub_255).', environment }, { status: 409 })
-      return NextResponse.json({ ok: true, environment, ...view })
+      const attendance = await loadAttendanceExceptions(ctx.db, orgId).catch(() => null)
+      return NextResponse.json({ ok: true, environment, ...view, attendance })
     }
 
     if (action === 'derive_preview' || action === 'derive_write') {

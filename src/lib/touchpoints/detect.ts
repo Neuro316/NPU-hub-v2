@@ -16,10 +16,14 @@
 //                            7 days, by the same activity sources as the lifecycle inactive_5d scan (clientActivityTimes).
 //   discovery_no_followup    a discovery call held (lifecycle booking_held or coaching_held, or a synced discovery
 //                            booking that has ended) more than 48 h ago, and no touch since by the one touch rule.
+//                            A Zoom call booking counts as held only on a held verdict in hub_booking_attendance
+//                            (postCallHeld): a missed or exception verdict, or none yet, raises nothing. While that
+//                            table is unreadable (hub_264 not applied) the end time rule above stands.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { firstTouches } from '@/lib/touch/first-touch'
 import { clientActivityTimes } from '@/lib/lifecycle/scan'
 import { bookingComplete } from '@/lib/bookings/placement'
+import { loadAttendanceState, postCallHeld } from '@/lib/bookings/attendance'
 import { loadPipelines, loadPositions, findPipeline } from '@/lib/pipelines/positions'
 import { CLEARED, THRESHOLDS, key, type SituationKind } from './rules'
 
@@ -159,8 +163,10 @@ async function discovery(d: DetectDeps, out: Detection) {
     if (!/discovery/i.test(b.appointment_type ?? '') || held.has(b.booking_id)) continue
     if (bookingComplete(b, new Date(now))) held.set(b.booking_id, { contactId: b.contact_id, at: b.ends_at ?? b.starts_at })
   }
-  const list = Array.from(held.entries()).filter(([, h]) => d.contacts.has(h.contactId))
-  if (!list.length) return
+  const eligible = Array.from(held.entries()).filter(([, h]) => d.contacts.has(h.contactId))
+  if (!eligible.length) return
+  const attendance = await loadAttendanceState(db, eligible.map(([bookingId]) => bookingId))
+  const list = eligible.filter(([bookingId]) => postCallHeld(attendance.facts.get(bookingId), attendance.readable))
   for (const [bookingId, h] of list) {
     const k = key(h.contactId, 'discovery_no_followup', bookingId)
     const touch = (await firstTouches(db, [{ id: h.contactId, email: d.contacts.get(h.contactId)?.email ?? null, since: h.at }])).get(h.contactId)

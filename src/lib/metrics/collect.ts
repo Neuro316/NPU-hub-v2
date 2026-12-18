@@ -9,6 +9,7 @@
 // produced when the range includes today.
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { TestFilter } from './test-filter'
+import { countedStatus } from '@/lib/bookings/attendance'
 import { nyDay, addDays, daysBetween, daysInMonth, eachDay, queryFrom, queryTo } from './dates'
 import { loadPositions, type Position } from '@/lib/pipelines/positions'
 import { COACHING_HOURS_PER_MONTH, COMMITTED_WEEKS, STEP_TARGET_DEFAULTS } from './registry'
@@ -254,7 +255,14 @@ const bookingsLoader: Loader = async ctx => {
   const typeName = new Map(types.map(t => [t.id, t.name]))
   const cols = 'id, appointment_type_id, lead_id, participant_id, status, starts_at, created_at'
   const created = await all((a, b) => db.from('nr_bookings').select(cols).gte('created_at', queryFrom(ctx.from)).lt('created_at', queryTo(ctx.to)).range(a, b), 'nr_bookings')
-  const started = await all((a, b) => db.from('nr_bookings').select(cols).in('status', ['arrived', 'no_show']).gte('starts_at', queryFrom(ctx.from)).lt('starts_at', queryTo(ctx.to)).range(a, b), 'nr_bookings')
+  const started = await all((a, b) => db.from('nr_bookings').select(cols).in('status', ['arrived', 'no_show', 'confirmed']).gte('starts_at', queryFrom(ctx.from)).lt('starts_at', queryTo(ctx.to)).range(a, b), 'nr_bookings')
+  // a confirmed call counts by the Hub's Zoom verdict (hub_booking_attendance, src/lib/bookings/attendance.ts; inbox 021,
+  // cleared by Shane Dec 11 2026); a University 'arrived' or 'no_show' always wins (countedStatus)
+  const zoomOutcome = new Map((await inChunks(started.filter(b => b.status === 'confirmed').map(b => b.id),
+    ch => db.from('hub_booking_attendance').select('booking_id, outcome').in('outcome', ['held', 'missed']).in('booking_id', ch), 'hub_booking_attendance')
+    // until hub_264 is applied the table is unreadable: confirmed calls then count as they did before (not at all)
+    .catch((e: Error) => { console.warn(`[metrics] ${e.message}; Zoom verdicts not counted`); return [] as any[] }))
+    .map(r => [r.booking_id, r.outcome]))
   const leadIds = Array.from(new Set([...created, ...started].map(b => b.lead_id).filter(Boolean)))
   const partIds = Array.from(new Set([...created, ...started].map(b => b.participant_id).filter(Boolean)))
   const leads = new Map((await inChunks(leadIds, ch => db.from('nr_booking_leads').select('id, name, email').in('id', ch), 'nr_booking_leads')).map(l => [l.id, l]))
@@ -272,9 +280,10 @@ const bookingsLoader: Loader = async ctx => {
   }
   for (const b of started) {
     const day = nyDay(b.starts_at)
-    if (!inRange(ctx, day) || isTest(b)) continue
+    const status = countedStatus(b.status, zoomOutcome.get(b.id))
+    if (!status || !inRange(ctx, day) || isTest(b)) continue
     const rec = { id: b.id, label: guest(b).name, sub: typeName.get(b.appointment_type_id) ?? '' }
-    items.push({ metric: b.status === 'arrived' ? 'shows' : 'no_shows', day, value: 1, rec })
+    items.push({ metric: status === 'arrived' ? 'shows' : 'no_shows', day, value: 1, rec })
     items.push({ metric: 'show_outcomes', day, value: 1, rec })
   }
   return items
