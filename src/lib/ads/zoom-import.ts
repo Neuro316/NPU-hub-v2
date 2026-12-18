@@ -46,6 +46,8 @@ export const ZOOM_WRITE_RPCS = ['hub_pipeline_place', 'hub_pipeline_remove'] as 
 /** The Sales Pipeline's legacy key and first stage: where a qualified attendee is placed (inbox 025). */
 export const SALES_PIPELINE_KEY = 'default'
 export const SALES_NEW_LEAD = NEW_LEAD
+/** The stage before New Lead (lib/bookings/lapsed.ts): a card there is still moved forward to New Lead. */
+const LAPSED_STAGE = 'Booking started, not confirmed'
 /** contact_pipeline_positions.source of that placement. */
 export const SALES_SOURCE = 'cyy_dec15:qualified'
 /** The tag written with that placement, saying why the person is in Sales. Removed only by the Undo of the confirm that placed them. */
@@ -520,11 +522,11 @@ export interface AttendeeFacts {
 
 /**
  * Pure: whether this attendee is placed in Sales at New Lead: a qualified lead (attended AND Q2 ready now or in the next
- * few months), not a staff or test address, with no Sales card yet (New Lead is the first stage, so any card there is
- * already at New Lead or further and stays where it is).
+ * few months), not a staff or test address, with no Sales card yet or one still before New Lead (a lapsed booking); a
+ * card at New Lead or further stays where it is.
  */
 export function salesPlacement(attended: boolean, f: Pick<AttendeeFacts, 'q2' | 'staffTest' | 'salesCard'>): boolean {
-  return isQualifiedLead(attended, f.q2) && !f.staffTest && f.salesCard == null
+  return isQualifiedLead(attended, f.q2) && !f.staffTest && (f.salesCard == null || f.salesCard === LAPSED_STAGE)
 }
 
 /** Pure: the active routes that listen on what the Sales step writes (the New Lead stage, the marker tag). */

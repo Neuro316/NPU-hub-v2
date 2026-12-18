@@ -365,7 +365,7 @@ const BA = 'lib/ads/booking-attribution.ts', BS = 'lib/bookings/sync.ts'
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
 const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
-  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', 'lib/marketing/contact-country.ts', 'lib/marketing/opt-out-default.ts']
+  BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', 'lib/marketing/contact-country.ts', 'lib/marketing/opt-out-default.ts', 'lib/bookings/lapsed.ts', 'lib/metrics/test-filter.ts']
 // text files read (not compiled), from the repo root; tampers name them the same way
 const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
 const EV_ROUTE = 'src/app/api/intake/events/route.ts', AD_CARD = 'src/components/crm/ad-source.tsx', BOARD = 'src/app/(dashboard)/crm/pipelines/page.tsx'
@@ -449,7 +449,7 @@ const TAMPERS = {
   'qualified-not-in-sales': [[ZI, 'placeContact(db, p.contactId, plan.salesStageId,', "placeContact(db, p.contactId, plan.salesStageId + ':other',"]],
   'unqualified-in-sales': [[ZI, 'return isQualifiedLead(attended, f.q2) && ', 'return true && ']],
   'sales-moved-back': [[ZI, ', true, SALES_SOURCE)', ', false, SALES_SOURCE)']],
-  'rerun-places-twice': [[ZI, ' && f.salesCard == null', '']],
+  'rerun-places-twice': [[ZI, ' && (f.salesCard == null || f.salesCard === LAPSED_STAGE)', '']],
   'call-task-created': [[ZI, '          res.salesPlaced++\n', "          res.salesPlaced++\n          await db.from('tasks').insert({ org_id: orgId, contact_id: p.contactId, source: 'campaign', title: 'Choose Your Year call', status: 'todo' })\n"]],
   'staff-in-sales': [[ZI, ' && !f.staffTest', '']],
   'confirm-skips-sales': [[ZI, '  const sales = !!s.sales && salesPlacement(true, f)', "  const sales = !!s.sales && person.matchedBy !== 'confirmed' && salesPlacement(true, f)"]],

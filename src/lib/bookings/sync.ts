@@ -27,6 +27,7 @@ import { findContactByPhoneNormalized } from '@/lib/crm-server'
 import { isUsableEmail } from '@/lib/contacts/match'
 import { loadPipelines, placeContact } from '@/lib/pipelines/positions'
 import { answerFill, answerList, bookingComplete, completedStageFor, placementOf, routeStage, type Pipeline, type Placement } from './placement'
+import { loadLapsedConfigs, onHold } from './lapsed'
 import { parseConfig, parseTypeRoutes } from '@/lib/lifecycle/rules'
 import {
   BOOKING_ATTRIBUTION_SOURCE, LATEST_SELECT, discoveryTypeIds, planBookingTouch, readBookingTouch, writeBookingTouch,
@@ -94,7 +95,7 @@ async function guestFor(db: SupabaseClient, b: Booking) {
 
 const CONTACT_COLS = 'id, org_id, merged_into_id'
 
-async function findContact(db: SupabaseClient, orgId: string, email: string | null, phone: string | null) {
+export async function findContact(db: SupabaseClient, orgId: string, email: string | null, phone: string | null) {
   if (email && isUsableEmail(email)) {
     const { data } = await db.from('contacts').select(CONTACT_COLS)
       .eq('org_id', orgId).ilike('email', escapeLike(email.trim())).is('merged_into_id', null)
@@ -276,6 +277,9 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
     return pipelinesByOrg.get(orgId)!
   }
 
+  // with lapsed bookings on, a guest's unconfirmed hold is not placed as booked (lapsed.ts)
+  const lapsed = await loadLapsedConfigs(db)
+
   const completedByOrg = new Map<string, unknown>()
   const completedFor = async (orgId: string) => {
     if (!completedByOrg.has(orgId)) {
@@ -359,6 +363,12 @@ export async function runBookingSync(db: SupabaseClient, deadline: number): Prom
 
       // first sight: a booking already cancelled before we saw it brings nobody in
       if (b.status === 'cancelled') { counts.skipped++; continue }
+      if (b.lead_id && lapsed.get(b.org_id)?.types.has(b.appointment_type_id)) {
+        // a released booking brings nobody in here (lapsed.ts places them); a held one waits for the confirmation
+        const { data: lead, error: lErr } = await db.from('nr_booking_leads').select('verified_at, created_at').eq('id', b.lead_id).maybeSingle()
+        if (lErr) throw new Error(`lead ${lErr.code ?? 'unknown'}`)
+        if ((b.status === 'released' && !(lead as any)?.verified_at) || onHold(lead as any, now.getTime())) { counts.skipped++; continue }
+      }
       const guest = await guestFor(db, b)
       if (!guest) { counts.skipped++; continue }
 
