@@ -85,6 +85,21 @@ Register the harness and its selectors in `scripts/verify.cjs`.
 
 ---
 
+## Working rules (Cameron, Dec 18 2026)
+
+Where these rules and the Standing practices differ, these rules win, except that Shane or Cameron still merges and migrations are still applied by the Hub chat, nonprod first, on Cameron's go.
+
+1. Done means live, used by real people, and moving a number for 7 days. A merged PR is not done. Every report names who used the feature and which number moved, or says plainly that nobody has used it yet.
+2. Ship switched on with a kill switch, not off or in dry run awaiting a go. Exceptions that still wait for Cameron's go: database migrations (full SQL first, go as a separate message), money paths, and the first live send of a campaign to real people.
+3. Work one weekly outcome at a time. Cameron sets it Monday morning; it is tied to revenue or customer service. Work that does not serve it goes to the Hub Running List, not into this week.
+4. 30-minute cap on small problems. If an issue affects fewer than about 10 people and does not block the weekly outcome, spend at most 30 minutes, then write it as one line on the Running List and move on. No new rulings rounds, data-fix chains or harnesses for it.
+5. Decisions within 24 hours. Put every open question on Cameron's daily decision list with a recommended option. If it is not answered within 24 hours, proceed with the recommended option and say so in the report.
+6. Heavy testing only where risk is real: money, migrations, RLS, and anything that sends to real people. Read-only dashboards and admin views get a quick check on production data, not tamper harnesses or parity pins.
+7. Keep the record true as you go: docs/STATE.md updated at every merge, data-fix and migration headers marked applied when they are applied, Running List items ticked the day they go live.
+8. Friday: write a 15-line outcomes report for the Friday review (what went live, who used it, which numbers moved, what is switched off and why).
+
+---
+
 ## Context protocol (11 Dec 2026)
 
 Cameron's Context Protocol v1 applies to every Code session in this repo. The full text is `CONTEXT-PROTOCOL.md` at the top of the shared Drive folder Marketing Engine Coordination.
