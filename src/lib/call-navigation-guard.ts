@@ -29,7 +29,7 @@ export const DASHBOARD_SEGMENTS = [
   'equipment', 'finance', 'financial', 'flowcharts', 'forms', 'guest-sheet', 'icps', 'ideas',
   'integrations', 'journeys', 'library', 'mail', 'media', 'media-affiliates', 'media-appearances',
   'meetings', 'platform-advisor', 'resources', 'rocks', 'settings', 'shipit', 'social', 'sops', 'tasks',
-  'team', 'tickets', 'university-access', 'usage-analytics',
+  'team', 'team-activity', 'tickets', 'university-access', 'usage-analytics',
 ] as const
 const DASHBOARD = new Set<string>(DASHBOARD_SEGMENTS)
 

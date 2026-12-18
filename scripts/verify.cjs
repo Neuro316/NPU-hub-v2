@@ -20,6 +20,7 @@ const run = (cmd, args, env = {}) => {
 /** Why a child failed, always non-empty: exit code, signal (a kill, e.g. out of memory, sets status to null), and spawn error. */
 const why = (r) => `exit code ${r.code === null ? 'none' : r.code}, signal ${r.signal || 'none'}${r.error ? `, spawn error ${r.error}` : ''}`
 const HARNESSES = [
+  { file: 'scripts/comms/trail-write-check.cjs', selectors: ['bodyuser', 'ignoreoff', '1'] },
   { file: 'scripts/comms/actor-tamper.cjs', selectors: ['outnull', 'answered', 'cellany', 'notebody', 'movebody', 'unknownsys', 'forge', '1'] },
   { file: 'scripts/marketing/pure-tamper.cjs', selectors: ['flagson', 'placeholder', 'svixopen', 'redirect', 'nostop', 'onefail', 'unsubreq', 'noescape', 'stopmerged', 'connected', 'optout', 'nocap', 'footwhy', 'footaddr', 'nopreview', 'nolink', 'relink', 'mergelink', '1'] },
   { file: 'scripts/marketing/entry-wiring-tamper.cjs', selectors: ['nocall', 'mergeorder', 'importoptin', 'nosummary', 'hardcoded', 'consent', 'cached', '1'] },

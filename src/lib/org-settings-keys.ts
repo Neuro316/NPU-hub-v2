@@ -29,6 +29,7 @@ export const ORG_MEMBER_READABLE_KEYS = new Set([
   'cross_org_contact_sharing',
   'meeting_ai_instructions',
   'meeting_team_roster',
+  'team_activity_trail',
 ])
 
 export function isCredentialKey(key: string): boolean {
