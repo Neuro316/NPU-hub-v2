@@ -9,7 +9,7 @@ import {
   Clock, TrendingUp, Target, Percent, Save, User, ArrowRightLeft, LayoutGrid, Sliders, Mail
 } from 'lucide-react'
 import { fetchContacts, createContact, removeFromPipeline as removeFromPipelineApi } from '@/lib/crm-client'
-import { findPipeline, firstStage, loadPipelines, loadPositions, type PipelineRef, type Position, type StageRef } from '@/lib/pipelines/positions'
+import { findPipeline, firstDefaultStage, firstStage, loadPipelines, loadPositions, type PipelineRef, type Position, type StageRef } from '@/lib/pipelines/positions'
 import { apiSetStage, fetchContactPositions } from '@/lib/pipelines/client'
 import { TAGS_PARAM, boardTags, filterByTags, formatTags, parseTags } from '@/lib/pipelines/board-tags'
 import { boardPipelines, columnPage, COLUMN_PAGE, pipelineFromRef } from '@/lib/pipelines/board-list'
@@ -903,7 +903,7 @@ function AddContactModal({ pipeline, stages, onBoard, onAdded, onClose }: {
 }) {
   const { currentOrg } = useWorkspace()
   const [mode, setMode] = useState<'new' | 'existing'>('new')
-  const [stageId, setStageId] = useState(stages[0]?.ref.id || '')
+  const [stageId, setStageId] = useState(firstDefaultStage(stages.map(s => ({ ...s, key: s.ref.key, id: s.cfg.id, name: s.cfg.name })))?.ref.id || '')
   const [firstName, setFirstName] = useState('')
   const [lastName, setLastName] = useState('')
   const [email, setEmail] = useState('')
@@ -1347,7 +1347,7 @@ export default function PipelinesPage() {
   const addToPipeline = async (id: string, pipelineKey: string) => {
     const ref = findPipeline(refs, pipelineKey)
     const target = pipelines.find(p => p.id === pipelineKey)
-    const cfgFirst = target?.stages[0]
+    const cfgFirst = firstDefaultStage(target?.stages)
     const sr = (cfgFirst ? stageRefFor(cfgFirst, ref) : null) ?? firstStage(ref)
     if (!ref || !sr) { toast.show('That pipeline has no stages ready yet.', 'error'); return }
     try {
@@ -1437,7 +1437,8 @@ export default function PipelinesPage() {
   const tagChoices = boardTags(allPipelineContacts)
   const pipelineContacts = filterByTags(allPipelineContacts, chosenTags)
   const mappedStageIds = new Set(columns.map(c => c.ref?.id).filter(Boolean) as string[])
-  const firstColumnKey = activePipeline.stages[0] ? colKey(activePipeline.stages[0]) : null
+  const firstRealColumn = firstDefaultStage(activePipeline.stages)
+  const firstColumnKey = firstRealColumn ? colKey(firstRealColumn) : null
   const stageContacts = (cfg: PipelineStageConfig) => {
     const sr = columns.find(c => colKey(c.cfg) === colKey(cfg))?.ref
     const isFirst = colKey(cfg) === firstColumnKey

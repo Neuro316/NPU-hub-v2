@@ -5,7 +5,7 @@ import { useState, useRef, useCallback, useEffect } from 'react'
 import { useWorkspace } from '@/lib/workspace-context'
 import { createClient } from '@/lib/supabase-browser'
 import { readOrgSettingValue, saveTeamSetting } from '@/lib/org-settings-client'
-import { loadPipelines, findPipeline, resolveStage, firstStage, type PipelineRef } from '@/lib/pipelines/positions'
+import { loadPipelines, findPipeline, resolveStage, firstDefaultStage, firstStage, type PipelineRef } from '@/lib/pipelines/positions'
 import { apiSetStage } from '@/lib/pipelines/client'
 import {
   Upload, Download, FileSpreadsheet, Loader2, CheckCircle2, AlertTriangle,
@@ -863,7 +863,7 @@ export default function ImportPage() {
     setImportRows(prev => prev.map(r => r._selected ? {
       ...r,
       _pipelineId: bulkPipeline,
-      _pipelineStage: pl?.stages?.[0]?.name || 'New Lead',
+      _pipelineStage: firstDefaultStage(pl?.stages)?.name || 'New Lead',
     } : r))
   }
 
@@ -1175,7 +1175,7 @@ export default function ImportPage() {
                   if (val) {
                     const pl = pipelines.find((p: any) => p.id === val)
                     setImportRows(prev => prev.map(r => r._selected ? {
-                      ...r, _pipelineId: val, _pipelineStage: pl?.stages?.[0]?.name || 'New Lead',
+                      ...r, _pipelineId: val, _pipelineStage: firstDefaultStage(pl?.stages)?.name || 'New Lead',
                     } : r))
                   }
                 }}
@@ -1256,7 +1256,7 @@ export default function ImportPage() {
                           onChange={e => {
                             const pl = pipelines.find((p: any) => p.id === e.target.value)
                             updateRow(row._rowId, '_pipelineId', e.target.value)
-                            updateRow(row._rowId, '_pipelineStage', pl?.stages?.[0]?.name || '')
+                            updateRow(row._rowId, '_pipelineStage', firstDefaultStage(pl?.stages)?.name || '')
                           }}
                           className="text-[9px] border border-gray-200 rounded px-1 py-0.5 w-24 focus:outline-none focus:ring-1 focus:ring-np-blue/30">
                           <option value="">No pipeline</option>

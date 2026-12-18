@@ -201,6 +201,10 @@ const FOLLOWUPS_FILES = new Set(['src/app/(dashboard)/crm/conversations/page.tsx
 // forwarded cell's answered callback, the actor on the outbound activity entry, and the inbound row's source.
 const CALL_ACTOR_BASE = process.env.CALL_ACTOR_BASE || '16cd227'
 const CALL_ACTOR_FILES = new Set(['src/app/api/voice/token/route.ts', 'src/lib/inbound-voice.ts', 'src/app/api/twilio/call-status/route.ts', 'src/app/api/twilio/inbound-call/route.ts'])
+// First-stage defaults (Shane, Dec 18) made the number-routing label in /api/sms/send prefer a real stage over the lapsed
+// "Booking started, not confirmed" one, on purpose. It is a label for choosing the line; no call path moved.
+const FIRST_STAGE_BASE = process.env.FIRST_STAGE_BASE || '109e16d'
+const FIRST_STAGE_FILES = new Set(['src/app/api/sms/send/route.ts'])
 const base = (f, ref = BASE) => {
   if (MULTI_PIPELINE_FILES.has(f)) ref = MULTI_PIPELINE_BASE
   if (ORG_VAULT_FILES.has(f)) ref = ORG_VAULT_BASE
@@ -215,6 +219,7 @@ const base = (f, ref = BASE) => {
   if (RESOLVE_FILES.has(f)) ref = RESOLVE_BASE
   if (FOLLOWUPS_FILES.has(f)) ref = FOLLOWUPS_BASE
   if (CALL_ACTOR_FILES.has(f)) ref = CALL_ACTOR_BASE
+  if (FIRST_STAGE_FILES.has(f)) ref = FIRST_STAGE_BASE
   try { return norm(execFileSync('git', ['show', `${ref}:${f}`], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
   catch (e) { console.error(`git show ${ref}:${f} failed (is the history fetched?)`); process.exit(2) }
 }
