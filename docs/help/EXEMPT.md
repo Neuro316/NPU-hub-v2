@@ -53,6 +53,7 @@ Exempt routes, one per line, each starting with a slash:
 /tasks
 /tasks/my-tasks
 /team
+/team-activity
 /tickets
 /usage-analytics
 /ads/import

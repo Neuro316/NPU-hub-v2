@@ -991,6 +991,7 @@ export default function SettingsPage() {
                 {([
                   { href: '/integrations', icon: Activity, label: 'Integrations', desc: 'Google, Slack, Twilio connections and OAuth setup' },
                   { href: '/activity-log', icon: History, label: 'Activity Log', desc: 'Real-time CRM activity feed with filters' },
+                  { href: '/team-activity', icon: Eye, label: 'Team activity', desc: 'What one team member did: calls, texts, notes, pipeline moves and pages' },
                   { href: '/usage-analytics', icon: BarChart3, label: 'Usage Analytics', desc: 'Page views, team activity, API health, and sunset candidates' },
                   { href: '/auditor', icon: Shield, label: 'System Auditor', desc: 'System health score, data integrity, and repair tools' },
                 ] as const).map(tool => (
