@@ -3,6 +3,8 @@ import { createServerSupabase, createAdminSupabase } from '@/lib/supabase';
 import { getOrgTwilioConfig, generateOrgVoiceToken, getVoiceCallerId, findOrgNumber } from '@/lib/twilio-org';
 import { getOrCreateConversation, logActivity, isDNC, bumpConversation } from '@/lib/crm-server';
 import { toE164 } from '@/lib/phone';
+import { ACTOR } from '@/lib/actor';
+import { teamMemberId } from '@/lib/marketing/team-member';
 
 export async function POST(request: NextRequest) {
   try {
@@ -78,13 +80,14 @@ export async function POST(request: NextRequest) {
       // called_by was REMOVED from this payload. It has never existed on the
       // live table, and PostgREST rejects the whole insert on an unknown
       // column, so this insert has always failed and the catch below swallowed
-      // it. That is why call_logs held 42 rows and every one was inbound. The
-      // owner of an outbound call is still recorded: logActivity writes
-      // actor_id just below, and the 'answered' path sets team_member_id. Do
-      // not re-add called_by without a migration that creates the column.
+      // it. That is why call_logs held 42 rows and every one was inbound. Who
+      // placed it is actor_user_id (hub_270), from the session, never the body.
+      // Do not re-add called_by.
       const { data: callLog, error: callLogErr } = await supabase.from('call_logs').insert({
         conversation_id: conversation.id, contact_id, direction: 'outbound',
         status: 'ringing', started_at: startedAt,
+        actor_user_id: user.id, actor_source: ACTOR.browser,
+        team_member_id: await teamMemberId(admin, contact.org_id, user.id),
         // org_id / from_number / to_number were never written on outbound rows,
         // which left them invisible under the 067 org-scoped policy and with no
         // derivable line. Stamped from here on.

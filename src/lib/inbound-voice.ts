@@ -239,7 +239,14 @@ export function appendRingDial(response: any, o: RingDialOptions): void {
   client.identity(receiverIdentity(o.orgId));
   if (forward && o.callerE164) client.parameter({ name: 'caller', value: o.callerE164 });
   if (o.lineE164) client.parameter({ name: 'line', value: o.lineE164 });
-  if (forward) ring.number(forward);
+  if (forward) {
+    // Tells the Hub the cell answered, so the call is not left with nobody on it (hub_270).
+    ring.number(o.appUrl ? {
+      statusCallback: `${o.appUrl}/api/twilio/forward-answered`,
+      statusCallbackEvent: ['answered'],
+      statusCallbackMethod: 'POST',
+    } : {}, forward);
+  }
 }
 
 /**

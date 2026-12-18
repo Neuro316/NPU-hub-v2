@@ -9,6 +9,7 @@
 // Reads work with any client that can see the rows: staff read positions, pipelines and pipeline_stages under
 // RLS, and the service role reads everything. Writes go through the hub_pipeline_* RPCs, which only the service
 // role may call, so client code writes through /api/crm/pipeline-positions (see ./client.ts).
+import { ACTOR } from '@/lib/actor'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 export interface StageRef {
@@ -191,7 +192,7 @@ export async function placeContact(db: SupabaseClient, contactId: string, stageI
 export async function notePlacementFailure(db: SupabaseClient, orgId: string, contactId: string, where: string, reason: string): Promise<void> {
   try {
     const { error } = await db.from('contact_notes').insert({
-      org_id: orgId, contact_id: contactId, author_id: null, type: 'system', pinned: false,
+      org_id: orgId, contact_id: contactId, author_id: null, actor_source: ACTOR.placement, type: 'system', pinned: false,
       body: `Pipeline placement failed (${where}): ${reason}. The payment or record was saved; set the stage on this card by hand.`,
     })
     if (error) console.error(`[pipelines] contact=${contactId} placement note failed: ${error.code ?? 'unknown'}`)

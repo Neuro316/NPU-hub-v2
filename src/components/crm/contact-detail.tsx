@@ -732,7 +732,12 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
 
   const handleAddNote = async () => {
     if (!newNote.trim() || !contact) return
-    await createNote({ contact_id: contact.id, org_id: contact.org_id, body: newNote, type: 'manual' })
+    try {
+      await createNote({ contact_id: contact.id, org_id: contact.org_id, body: newNote })
+    } catch (e) {
+      alert((e as Error).message)   // the text stays in the box
+      return
+    }
     setNewNote('')
     load()
     onActivityChange?.()
@@ -1222,6 +1227,7 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
                             <p className="text-[11px] text-np-dark whitespace-pre-wrap leading-snug">{note.body}</p>
                             <p className="text-[8px] text-gray-400 mt-0.5">
                               {new Date(note.created_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                              {note.actor_name && ` · ${note.actor_name}`}
                             </p>
                           </div>
                         ))}
@@ -2218,6 +2224,7 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
                         <p className="text-[11px] text-np-dark whitespace-pre-wrap">{note.body}</p>
                         <p className="text-[9px] text-gray-300 mt-1">
                           {new Date(note.created_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                          {note.actor_name && <span className="text-gray-500"> · {note.actor_name}</span>}
                         </p>
                       </div>
                     ))}

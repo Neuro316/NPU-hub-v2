@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServerSupabase } from '@/lib/supabase'
 import { logActivity, updateLastContacted } from '@/lib/crm-server'
+import { ACTOR } from '@/lib/actor'
+import { teamMemberId } from '@/lib/marketing/team-member'
 
 // ═══════════════════════════════════════════════════════════════
 // Voice Call End — Log completed call + trigger counter increment
@@ -30,6 +32,8 @@ export async function POST(request: NextRequest) {
       .from('contacts').select('id, org_id, first_name, last_name').eq('id', contact_id).single()
     if (!contact) return NextResponse.json({ error: 'Contact not found' }, { status: 404 })
 
+    const memberId = await teamMemberId(supabase, contact.org_id, user.id)
+
     // Insert into call_logs (trigger auto-increments counters on contacts)
     const { data: callLog, error: logErr } = await supabase
       .from('call_logs')
@@ -39,7 +43,10 @@ export async function POST(request: NextRequest) {
         status: 'completed',
         duration_seconds,
         recording_url: recording_url || null,
-        called_by: user.id,
+        org_id: contact.org_id,
+        actor_user_id: user.id,
+        actor_source: ACTOR.browser,
+        team_member_id: memberId,
         started_at: new Date(Date.now() - (duration_seconds * 1000)).toISOString(),
         ended_at: new Date().toISOString(),
       })
@@ -56,10 +63,12 @@ export async function POST(request: NextRequest) {
       await supabase.from('contact_notes').insert({
         contact_id,
         org_id: contact.org_id,
-        author_id: user.id,
+        author_id: memberId,
+        actor_user_id: user.id,
+        actor_source: ACTOR.hubUi,
         body: notes.trim(),
-        type: 'call_note',
-        is_pinned: false,
+        type: 'manual',
+        pinned: false,
       }).then(({ error: e }) => { if (e) console.warn('Note insert skipped:', e) })
     }
 

@@ -420,7 +420,7 @@ const CHK_F = 'lib/ads/call-attendance-check.ts', CHK_R = 'app/api/cron/booking-
 // the staff note's route, component and host card are read as text (tampers apply to them too)
 const OS_ROUTE = 'src/app/api/ads/registrations/route.ts', OS_CARD = 'src/components/crm/other-signups.tsx', OS_HOST = 'src/components/crm/contact-detail.tsx'
 const ZMF = 'lib/ads/zoom-match.ts', ZR = 'src/app/api/intake/zoom/route.ts', ZPAGE = 'src/app/(dashboard)/ads/import/page.tsx'
-const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts',
+const FILES = [CT, KI, LS, ZI, BE, CTK, MG, ML, WB, LCF, RG, KW, RF, ZM, ZMF, 'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts', 'lib/actor.ts',
   BA, BS, 'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/ads/cyy-sms-enroll.ts', 'lib/marketing/contact-country.ts', 'lib/marketing/opt-out-default.ts', AT_F, CA_F, 'lib/metrics/test-filter.ts', CHK_F, CHK_R, 'lib/cron-auth.ts', MP_F, 'lib/touchpoints/rules.ts']
 // text files read (not compiled), from the repo root; tampers name them the same way
 const DFIX = 'supabase/data-fixes/2026-12-07_wnw_discovery_route_to_wnw.sql', ATTR_ROUTE = 'src/app/api/ads/attribution/route.ts'
