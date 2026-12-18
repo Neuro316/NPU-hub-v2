@@ -154,7 +154,31 @@ export function resolveStage(pipelines: PipelineRef[], pipelineIdOrKey: string |
 }
 
 /** Pure: the first live stage of a pipeline, the default when a person is added with no stage chosen. */
-export const firstStage = (p: PipelineRef | null | undefined): StageRef | null => p?.stages[0] ?? null
+export const LAPSED_STAGE_KEY = 'stage-lapsed-booking'
+export const LAPSED_STAGE_NAME = 'Booking started, not confirmed'
+
+/**
+ * Pure: the lapsed-booking stage (lib/bookings/lapsed.ts), the first column of Sales and the WNW pipeline. Matched by its
+ * legacy key (a StageRef.key, or the id in the org's crm_pipelines config), else by its name where only a name is loaded.
+ */
+export const isLapsedStage = (s: { key?: string | null; id?: string | null; name?: string | null } | string | null | undefined): boolean => {
+  if (!s) return false
+  const name = typeof s === 'string' ? s : s.name
+  const key = typeof s === 'string' ? null : (s.key ?? s.id)
+  return key === LAPSED_STAGE_KEY || String(name ?? '').trim().toLowerCase() === LAPSED_STAGE_NAME.toLowerCase()
+}
+
+/** Pure: the stage a hand-add, an import row or a move-to-pipeline starts at: the first stage that is not the lapsed one. */
+export function firstDefaultStage<T extends { key?: string | null; id?: string | null; name?: string | null }>(stages: T[] | null | undefined): T | null {
+  const list = stages ?? []
+  return list.find((s) => !isLapsedStage(s)) ?? list[0] ?? null
+}
+
+/** The same for plain stage names (a route's stage list). */
+export const firstDefaultName = (names: string[] | null | undefined): string => (names ?? []).find((n) => !isLapsedStage(n)) ?? names?.[0] ?? ''
+
+/** A pipeline's default first stage: the first one that is not the lapsed stage. */
+export const firstStage = (p: PipelineRef | null | undefined): StageRef | null => firstDefaultStage(p?.stages)
 
 // ── Writes (service role only) ───────────────────────────────────────────────────────────────────────────────
 
