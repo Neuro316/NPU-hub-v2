@@ -17,6 +17,7 @@
 // the route key); /ads/calls lists those. The ad_events row and the tag are always written.
 //
 // Logs carry the kind, the external_id and the outcome: never the body, an email or a phone.
+import { activeSettingsKey } from '@/lib/campaigns/active'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { isUsableEmail } from '@/lib/contacts/match'
@@ -366,7 +367,7 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
   if (rErr) throw fail('campaign_routes', rErr)
   // the same hook codes as the Klaviyo import (one function, hookFromUtm); an invalid extra code is left out here, so an
   // event is never refused for it
-  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (sErr) throw fail('org_settings', sErr)
   const extraHookCodes = hookCodes((setRow as any)?.setting_value?.extra_hook_codes)
 
@@ -720,7 +721,7 @@ const inChunks = async <T,>(ids: string[], q: (ch: string[]) => PromiseLike<{ da
 /** Reads everything and plans every booking and purchase. Writes nothing. */
 export async function planDerivation(db: SupabaseClient, orgId: string, now = new Date()): Promise<Derivation> {
   const summary = emptySummary()
-  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (sErr) throw fail('org_settings', sErr)
   const st = deriveSettings(((setRow as any)?.setting_value ?? null) as Partial<HubCyySettings> | null, now)
   const empty = (problem: Derivation['problem']): Derivation => ({ problem, summary, plans: [], hash: '', settings: st })

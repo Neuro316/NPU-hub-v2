@@ -31,8 +31,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabase } from '@/lib/supabase'
 import { intakeAuthorized, bookingOrg } from '@/lib/ads/booking-events'
 import { serverProject, planImport, writeImport } from '@/lib/ads/klaviyo-import'
-import { webhookCsv, webhookStaffSkip, WEBHOOK_MAX_CHARS } from '@/lib/ads/klaviyo-webhook'
+import { webhookCsv, webhookCampaignHint, webhookStaffSkip, WEBHOOK_MAX_CHARS } from '@/lib/ads/klaviyo-webhook'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
+import { inCampaign } from '@/lib/campaigns/run'
 import { readTestEmails } from '@/lib/ads/registrations'
 
 export const dynamic = 'force-dynamic'
@@ -62,30 +63,34 @@ export async function POST(req: NextRequest) {
       console.error(`${TAG} problem=${org.problem}`)
       return NextResponse.json({ error: org.problem }, { status: 503 })
     }
-    const cyy = await loadCyySettings(db, org.orgId)
-    if (webhookStaffSkip(mapped, readTestEmails((cyy as { test_emails?: unknown } | null)?.test_emails))) {
-      console.info(`${TAG} skipped reason=staff_test`)
-      return NextResponse.json({ skipped: 'staff_test' })
-    }
-    const plan = await planImport(db, org.orgId, mapped.csv)
-    if (plan.problem) {
-      console.error(`${TAG} problem=${plan.problem}`)
-      return NextResponse.json({ error: plan.problem }, { status: 503 })
-    }
-    if (!plan.plans.length) {
-      const reason = plan.read.skipped[0]?.reason ?? 'no_row'
-      console.info(`${TAG} skipped reason=${reason}`)
-      return NextResponse.json({ ok: true, outcome: 'skipped', reason })
-    }
-    if (plan.blockedBy.length) {
-      console.warn(`${TAG} held routes=${plan.blockedBy.length}`)
-      return NextResponse.json({ error: 'held', routes: plan.blockedBy }, { status: 409 })
-    }
-    const r = await writeImport(db, org.orgId, plan, null)
-    const outcome = r.contactsCreated ? 'created' : r.leadEvents ? 'registered' : r.rowsUnchanged ? 'duplicate' : 'updated'
-    console.info(`${TAG} outcome=${outcome} enrolled=${r.smsEnrolled} created=${r.contactsCreated} attribution=${r.attributionRows} lead=${r.leadEvents} tags=${r.tagsAdded} consent=${r.consentGrants} card=${r.cardsPlaced} errors=${r.errors.map((e) => `${e.step}:${e.code}`).join(',') || 'none'}`)
-    if (r.errors.length) return NextResponse.json({ error: 'partial', outcome }, { status: 500 })
-    return NextResponse.json({ ok: true, outcome, enrolled: r.smsEnrolled })
+    // the campaign of this sign-up: its campaign_key, Klaviyo list or utm_campaign; none is Dec 15 (hub_271)
+    const hint = webhookCampaignHint(body), orgId = org.orgId
+    return await inCampaign(db, orgId, hint, TAG, async () => {
+      const cyy = await loadCyySettings(db, orgId)
+      if (webhookStaffSkip(mapped, readTestEmails((cyy as { test_emails?: unknown } | null)?.test_emails))) {
+        console.info(`${TAG} skipped reason=staff_test`)
+        return NextResponse.json({ skipped: 'staff_test' })
+      }
+      const plan = await planImport(db, orgId, mapped.csv)
+      if (plan.problem) {
+        console.error(`${TAG} problem=${plan.problem}`)
+        return NextResponse.json({ error: plan.problem }, { status: 503 })
+      }
+      if (!plan.plans.length) {
+        const reason = plan.read.skipped[0]?.reason ?? 'no_row'
+        console.info(`${TAG} skipped reason=${reason}`)
+        return NextResponse.json({ ok: true, outcome: 'skipped', reason })
+      }
+      if (plan.blockedBy.length) {
+        console.warn(`${TAG} held routes=${plan.blockedBy.length}`)
+        return NextResponse.json({ error: 'held', routes: plan.blockedBy }, { status: 409 })
+      }
+      const r = await writeImport(db, orgId, plan, null)
+      const outcome = r.contactsCreated ? 'created' : r.leadEvents ? 'registered' : r.rowsUnchanged ? 'duplicate' : 'updated'
+      console.info(`${TAG} outcome=${outcome} enrolled=${r.smsEnrolled} created=${r.contactsCreated} attribution=${r.attributionRows} lead=${r.leadEvents} tags=${r.tagsAdded} consent=${r.consentGrants} card=${r.cardsPlaced} errors=${r.errors.map((e) => `${e.step}:${e.code}`).join(',') || 'none'}`)
+      if (r.errors.length) return NextResponse.json({ error: 'partial', outcome }, { status: 500 })
+      return NextResponse.json({ ok: true, outcome, enrolled: r.smsEnrolled })
+    })
   } catch (e) {
     console.error(`${TAG} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'failed' }, { status: 500 })

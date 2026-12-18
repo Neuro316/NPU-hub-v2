@@ -22,7 +22,7 @@ export interface Speed {
   persons: number; left_out: { total: number; do_not_call: number; existing_client: number; no_phone: number }
   from_signup: Clock; from_arrival: Clock
 }
-export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null } & (
+export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null; frozen_at?: string | null; not_frozen?: boolean } & (
   | { state: 'unavailable'; reason: string }
   | {
       state: State; webinar_spend: Spend; speed: Speed; row: Cols; hooks: (Cols & { hook: string })[]
@@ -114,7 +114,7 @@ export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEn
         <p className="text-sm font-bold text-np-dark">Webinar scorecard</p>
         <p className="text-[11px] text-gray-500">These numbers cover the whole webinar and do not follow the range switch.</p>
         {entries.map((w) => w.state === 'unavailable' ? null : (
-          <p key={w.key} className="text-[11px] text-gray-500">{entries.length > 1 ? `${w.label}: ` : ''}Events as of {asOf(w.events_as_of)}. State: {STATE_LABEL[w.state]}.</p>
+          <p key={w.key} className="text-[11px] text-gray-500">{entries.length > 1 ? `${w.label}: ` : ''}Events as of {asOf(w.events_as_of)}. State: {STATE_LABEL[w.state]}.{w.frozen_at ? ` Frozen ${asOf(w.frozen_at)}: later data changes do not move these numbers.` : ''}{w.not_frozen ? ' Completed but not frozen: shown live.' : ''}</p>
         ))}
       </div>
       <div className="overflow-x-auto">

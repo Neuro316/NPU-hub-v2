@@ -19,6 +19,7 @@
 // written and a lead is never refused because of a route. New contacts get their tags in the INSERT.
 //
 // Logs carry lead ids, form ids, counts and codes only: never a name, an email, a phone or an answer.
+import { activeSettingsKey } from '@/lib/campaigns/active'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { last10 } from '@/lib/contacts/same-person'
@@ -419,7 +420,7 @@ export interface MetaContext {
 
 /** The org's Meta settings, routes and pipeline. A malformed setting is a problem with its words; nothing is written. */
 export async function loadMetaContext(db: SupabaseClient, orgId: string): Promise<{ ctx: MetaContext | null; problem: MetaProblem | null; problemDetail: string | null }> {
-  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (sErr) throw fail('org_settings', sErr)
   const hubCyy = ((setRow as any)?.setting_value ?? null) as Record<string, any> | null
   const s = readMetaSettings(hubCyy)

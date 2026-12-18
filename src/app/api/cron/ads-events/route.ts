@@ -14,6 +14,7 @@ import { cronAuthorized } from '@/lib/cron-auth'
 import { withJobRun } from '@/lib/marketing/job-runs'
 import { serverProject } from '@/lib/ads/klaviyo-import'
 import { bookingOrg, planDerivation, writeDerivation } from '@/lib/ads/booking-events'
+import { eachPullCampaign } from '@/lib/campaigns/run'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -32,16 +33,27 @@ export async function GET(req: NextRequest) {
     const r = await withJobRun(db, 'ads-events', async () => {
       const org = await bookingOrg(db)
       if (!org.orgId) return { rows: 0, detail: { skipped: org.problem ?? 'no_org' } }
-      const d = await planDerivation(db, org.orgId)
-      if (d.problem) return { rows: 0, detail: { skipped: d.problem } }
-      const w = await writeDerivation(db, org.orgId, d)
-      const s = d.summary
-      if (w.errors.length) throw new Error(`write errors ${w.errors.length}`)
+      // each campaign that is not completed derives its own booked, held and enrolled events and moves its own cards;
+      // with the campaigns table missing or switched off that is Dec 15 alone, exactly as before
+      const runs = await eachPullCampaign(db, org.orgId, async () => {
+        const d = await planDerivation(db, org.orgId!)
+        if (d.problem) return { rows: 0, detail: { skipped: d.problem } as Record<string, unknown> }
+        const w = await writeDerivation(db, org.orgId!, d)
+        const s = d.summary
+        if (w.errors.length) throw new Error(`write errors ${w.errors.length}`)
+        return {
+          rows: w.events + w.patched + w.deleted + w.cards,
+          detail: { bookings: s.bookingsRead, matched: s.matched, booked: s.booked, held_real: s.heldReal, held_inferred: s.heldInferred,
+            no_show: s.noShowMarks, enrolled: s.enrolled, already_done: s.alreadyDone, moves_skipped: s.movesSkipped, no_card: s.noCard,
+            events: w.events, patched: w.patched, deleted: w.deleted, tags: w.tags, cards: w.cards } as Record<string, unknown>,
+        }
+      })
+      const first = runs[0]
+      if (!first?.ok) throw new Error('first campaign failed')
+      const others = runs.slice(1)
       return {
-        rows: w.events + w.patched + w.deleted + w.cards,
-        detail: { bookings: s.bookingsRead, matched: s.matched, booked: s.booked, held_real: s.heldReal, held_inferred: s.heldInferred,
-          no_show: s.noShowMarks, enrolled: s.enrolled, already_done: s.alreadyDone, moves_skipped: s.movesSkipped, no_card: s.noCard,
-          events: w.events, patched: w.patched, deleted: w.deleted, tags: w.tags, cards: w.cards },
+        rows: runs.reduce((n, x) => n + (x.ok ? x.value!.rows : 0), 0),
+        detail: others.length ? { ...first.value!.detail, other_campaigns: Object.fromEntries(others.map((x) => [x.key, x.ok ? x.value!.detail : { error: x.error }])) } : first.value!.detail,
       }
     })
     return NextResponse.json(r.detail ?? {})

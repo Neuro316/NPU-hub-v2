@@ -32,7 +32,8 @@ import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spen
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { importGoogleSpend, GOOGLE_JOB } from '@/lib/ads/google-spend'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
-import { webinarEntry } from '@/lib/ads/webinar-entry'
+import { loadCampaigns, chooseCampaign, chooseCompare, dropdownOrder } from '@/lib/campaigns/campaigns'
+import { campaignEntry } from '@/lib/campaigns/entry'
 import { signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
@@ -43,7 +44,7 @@ import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
 } from '@/lib/ads/broadcasts'
 import {
-  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert, WEBINARS,
+  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert,
   type SpendLike, type HubAds, type DatedSpend,
   type ScoreAttribution, type ScoreEvent, type WorkbookDownloads, type WorkbookContact,
 } from '@/lib/ads/roi'
@@ -305,7 +306,13 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     if (sErr) throw new Error('settings')
     const settings = parseHubAds((s as any)?.setting_value)
     // the whole webinar, independent of range; runs beside the reads below and never fails the response
-    const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
+    // the campaign in view: ?campaign=<key>, else the current one (active with the nearest event, else the latest
+    // completed); ?compare=a,b,c puts those campaigns' rows side by side. Completed campaigns show their frozen snapshot.
+    const camps = await loadCampaigns(db, NP_ORG)
+    const sp = req.nextUrl.searchParams
+    const compare = chooseCompare(camps.campaigns, sp.get('compare'))
+    const chosen = compare.length ? compare : [chooseCampaign(camps.campaigns, sp.get('campaign'), new Date())]
+    const scorecardP = Promise.all(chosen.map((c) => campaignEntry(db, c, settings)))
     // every broadcast, independent of range; sign-ups wait while the Dec 15 scorecard waits on import
     // workbook downloads in the range, beside spend by hook; never in the scorecard or the lead counts
     const workbookP = loadWorkbook(db, since)
@@ -349,6 +356,8 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
 
     return NextResponse.json({
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
+      campaign: chosen[0].key, compare: compare.map((c) => c.key), campaigns_source: camps.source,
+      hub_campaigns: dropdownOrder(camps.campaigns, new Date()).map((c) => ({ key: c.key, label: c.label, status: c.status, event_at: c.eventAt, frozen_at: c.frozenAt })),
       broadcasts: { ...broadcasts, campaign_ids: undefined, window_days: BROADCAST_WINDOW_DAYS }, email_in_broadcasts: email.inBroadcasts,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
       ads, campaigns, left_out: excluded, no_leads: noLeads, workbook: await workbookP, outcomes: await outcomesP,

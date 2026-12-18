@@ -58,4 +58,5 @@ Exempt routes, one per line, each starting with a slash:
 /usage-analytics
 /ads/import
 /analytics/ads
+/analytics/ads/campaigns
 /ads/calls

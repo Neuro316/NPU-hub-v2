@@ -11,6 +11,7 @@ import { usePermissions } from '@/lib/hooks/use-permissions'
 import { createClient } from '@/lib/supabase-browser'
 import { KPI_GROUPS, KPI_RANGES, RANGE_LABEL, HOME_KPI_ORG, fmtKpi, type KpiCard, type KpiRange } from '@/lib/metrics/home-kpis'
 import { KPI_COPY } from '@/lib/metrics/kpi-copy'
+import { CampaignSelect, useUrlParam, type CampaignOption } from '@/components/campaigns/campaign-select'
 
 const PILL: Record<string, [string, string]> = {
   green: ['bg-green-50 text-green-800', 'On target'],
@@ -41,22 +42,25 @@ export function HomeKpis() {
   const [cards, setCards] = useState<KpiCard[] | null>(null)
   const [state, setState] = useState<'idle' | 'loading' | 'ok' | 'forbidden' | 'error'>('idle')
   const [open, setOpen] = useState<string | null>(null)
+  const [campaign, setCampaign] = useUrlParam('campaign')
+  const [campaigns, setCampaigns] = useState<CampaignOption[]>([])
+  const [shown, setShown] = useState('')
 
   useEffect(() => {
     if (!maySee) return
     let live = true
     setState('loading')
-    fetch(`/api/metrics/home-kpis?range=${range}`, { cache: 'no-store' })
+    fetch(`/api/metrics/home-kpis?range=${range}${campaign ? `&campaign=${encodeURIComponent(campaign)}` : ''}`, { cache: 'no-store' })
       .then(async (r) => {
         if (!live) return
         if (r.status === 401 || r.status === 403) return setState('forbidden')
         const d = await r.json().catch(() => ({}))
         if (!r.ok) return setState('error')
-        setCards(d.cards ?? []); setState('ok')
+        setCards(d.cards ?? []); setCampaigns(d.campaigns ?? []); setShown(d.campaign ?? ''); setState('ok')
       })
       .catch(() => { if (live) setState('error') })
     return () => { live = false }
-  }, [maySee, range])
+  }, [maySee, range, campaign])
 
   if (!maySee || state === 'forbidden' || state === 'idle') return null
   const byKey = new Map((cards ?? []).map((c) => [c.key, c]))
@@ -74,6 +78,7 @@ export function HomeKpis() {
           ))}
         </div>
       </div>
+      <div className="mb-2"><CampaignSelect campaigns={campaigns} value={shown} onChange={setCampaign} id="home-campaign-select" /></div>
       <p className="text-xs text-gray-500 mb-4">Read left to right: attention, then conversations, then revenue. Tap the eye on any number to see why it matters, what good looks like, and the decision it drives.</p>
       {state === 'error' && <p className="text-xs text-red-700 mb-3">The key numbers could not be loaded. Try again later.</p>}
 

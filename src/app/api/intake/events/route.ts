@@ -10,7 +10,8 @@
 // Logs carry the kind, the external_id and the outcome only: never the body, an email or a phone.
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabase } from '@/lib/supabase'
-import { intakeAuthorized, validateBookingEvent, handleBookingEvent } from '@/lib/ads/booking-events'
+import { intakeAuthorized, validateBookingEvent, handleBookingEvent, bookingOrg } from '@/lib/ads/booking-events'
+import { inCampaign } from '@/lib/campaigns/run'
 import { serverProject } from '@/lib/ads/klaviyo-import'
 
 export const dynamic = 'force-dynamic'
@@ -28,7 +29,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'not_available' }, { status: 503 })
   }
   try {
-    const r = await handleBookingEvent(createAdminSupabase(), ev)
+    const db = createAdminSupabase()
+    // the campaign of a booking: the booking link's utm_campaign (a campaign key); none or unknown is Dec 15, as before
+    const org = await bookingOrg(db).catch(() => ({ orgId: null }))
+    const r = org.orgId
+      ? await inCampaign(db, org.orgId, { utmCampaign: ev.utm_campaign }, '[events-intake]', () => handleBookingEvent(db, ev))
+      : await handleBookingEvent(db, ev)
     if ('problem' in r) {
       console.error(`[events-intake] kind=${ev.kind} external_id=${ev.external_id} problem=${r.problem}`)
       return NextResponse.json({ error: r.problem }, { status: 503 })

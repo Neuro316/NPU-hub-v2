@@ -12,7 +12,8 @@
 // Call outcomes are normal staff work: no typed PRODUCTION word. An unknown Supabase project never writes.
 // Logs carry the task id, the outcome and counts: never a name or a phone.
 import { NextRequest, NextResponse } from 'next/server'
-import { withStaff, requireOrg, bad } from '@/lib/api-guard'
+import { withStaff, type StaffContext, requireOrg, bad } from '@/lib/api-guard'
+import { withRequestCampaign } from '@/lib/campaigns/run'
 import { CALL_OUTCOMES, writeGate, gateText, type CallOutcome } from '@/lib/ads/contract'
 import { serverProject } from '@/lib/ads/klaviyo-import'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
@@ -31,7 +32,7 @@ const ACTIONS = ['env', 'queue', 'outcome', 'derive_preview', 'derive_write'] as
 type Action = (typeof ACTIONS)[number]
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-export const POST = withStaff(async (req: NextRequest, ctx) => {
+async function handlePost(req: NextRequest, ctx: StaffContext): Promise<Response> {
   const body = await req.json().catch(() => null)
   const orgId = requireOrg(ctx, body?.org_id)
   if (typeof orgId !== 'string') return orgId
@@ -84,4 +85,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     console.error(`[calls] ${action} org=${orgId} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'Something went wrong. Try again.', environment }, { status: 500 })
   }
-})
+}
+
+// a request may name its campaign (`campaign`, a key); none is Dec 15, as before (hub_271)
+export const POST = withStaff(async (req: NextRequest, ctx) => withRequestCampaign(ctx.db, req, () => handlePost(req, ctx)))
