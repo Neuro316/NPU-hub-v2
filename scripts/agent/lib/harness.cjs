@@ -10,7 +10,7 @@ const SRC = path.join(ROOT, 'src')
 
 /** Every module under these folders is compiled, so imports between them just work. */
 const DIRS = ['lib/agent', 'lib/marketing', 'lib/lead-devices', 'app/api/marketing/agent', 'app/api/marketing/pages', 'app/api/marketing/campaigns', 'app/api/marketing/sequences', 'app/api/sequences/enroll', 'lib/pipelines', 'app/api/crm/pipeline-positions', 'app/api/cron/lead-identity-purge', 'lib/lead-alerts', 'lib/lifecycle', 'lib/comms', 'app/api/crm/contacts', 'lib/notify', 'lib/contacts', 'lib/resources', 'app/api/resources/links', 'app/r', 'lib/mail', 'app/api/agent', 'lib/touch', 'lib/metrics', 'lib/health', 'lib/touchpoints', 'lib/bookings', 'lib/drafts', 'lib/texts', 'lib/resolve', 'app/api/resolve']
-const EXTRA = ['lib/phone.ts', 'lib/sms-split.ts', 'lib/crm-server.ts', 'lib/activity-log.ts', 'lib/bookings/placement.ts', 'lib/org-vault.ts', 'lib/org-vault-fields.ts', 'app/api/settings/read/route.ts', 'app/api/settings/route.ts', 'app/api/slack/send/route.ts', 'app/api/mail/messages/route.ts']
+const EXTRA = ['lib/phone.ts', 'lib/actor.ts', 'lib/sms-split.ts', 'lib/crm-server.ts', 'lib/activity-log.ts', 'lib/bookings/placement.ts', 'lib/org-vault.ts', 'lib/org-vault-fields.ts', 'app/api/settings/read/route.ts', 'app/api/settings/route.ts', 'app/api/slack/send/route.ts', 'app/api/mail/messages/route.ts']
 
 function listTs(dir) {
   const abs = path.join(SRC, dir)
@@ -28,11 +28,11 @@ function listTs(dir) {
  * Compiles the source tree with the active tampers applied. tampers: { name: [[file, from, to], ...] }.
  * Exits 2 on an unknown selector or a substitution that matched nothing (a dead tamper).
  */
-function compile(tampers, active, prefix) {
+function compile(tampers, active, prefix, extra = []) {
   for (const t of active) if (!tampers[t]) { console.error(`unknown selector ${t}`); process.exit(2) }
   const out = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
   const hits = Object.fromEntries(active.map((t) => [t, 0]))
-  const files = [...new Set([...DIRS.flatMap(listTs), ...EXTRA])]
+  const files = [...new Set([...DIRS.flatMap(listTs), ...EXTRA, ...extra])]
   for (const rel of files) {
     // CRLF normalised: with core.autocrlf a Windows checkout has CRLF, and anchors use LF
     let src = fs.readFileSync(path.join(SRC, rel), 'utf8').replace(/\r\n/g, '\n')

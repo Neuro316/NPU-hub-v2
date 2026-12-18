@@ -8,6 +8,7 @@
 // phones AND the alternates a merge records in custom_fields (alt_emails: emails, alt_phones: E.164 phones).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { toE164 } from '@/lib/phone'
+import { actorLabel } from '@/lib/actor'
 import { EVENT_TITLE, type EventType } from '@/lib/lifecycle/rules'
 import { inboundEmail, outboundEmail, sortTouches, touch, MAILBOX_COLUMNS, type Mailbox, type Touch, type Viewer } from './privacy'
 import { withAlso } from '@/lib/mail/access'
@@ -104,7 +105,7 @@ async function texts(db: SupabaseClient, s: Subject): Promise<Touch[]> {
 }
 
 async function calls(db: SupabaseClient, s: Subject): Promise<Touch[]> {
-  const cols = 'id, direction, status, started_at, created_at, duration_seconds, ai_summary, team_member_id'
+  const cols = 'id, direction, status, started_at, created_at, duration_seconds, ai_summary, team_member_id, actor_user_id, actor_source'
   const rows: any[] = []
   const { data, error } = await db.from('call_logs').select(cols).in('contact_id', s.ids).order('created_at', { ascending: false }).limit(LIMIT)
   if (error) throw fail('call_logs', error)
@@ -116,13 +117,16 @@ async function calls(db: SupabaseClient, s: Subject): Promise<Touch[]> {
   }
   const seen = new Set<string>()
   const list = rows.filter((c) => !seen.has(c.id) && seen.add(c.id))
-  const who = await names(db, 'team_members', 'id', list.map((c) => c.team_member_id))
+  const [who, people] = await Promise.all([
+    names(db, 'team_members', 'id', list.map((c) => c.team_member_id)),
+    names(db, 'team_profiles', 'user_id', list.map((c) => c.actor_user_id)),
+  ])
   return list.map((c) => {
     const mins = c.duration_seconds ? `${Math.max(1, Math.round(c.duration_seconds / 60))} min` : ''
     const head = [c.direction === 'outbound' ? 'Call out' : 'Call in', c.status && c.status !== 'completed' ? c.status : '', mins].filter(Boolean).join(', ')
     const ai = String(c.ai_summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
     return touch({ id: `call:${c.id}`, type: 'call', direction: c.direction === 'outbound' ? 'out' : 'in', at: c.started_at ?? c.created_at,
-      who: who.get(c.team_member_id) ?? null, summary: ai ? `${head}: ${ai}` : head })
+      who: actorLabel(c, people) ?? who.get(c.team_member_id) ?? null, summary: ai ? `${head}: ${ai}` : head })
   })
 }
 

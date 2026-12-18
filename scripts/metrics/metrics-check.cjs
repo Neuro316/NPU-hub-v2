@@ -17,7 +17,13 @@ for (const f of ['registry.ts', 'dates.ts', 'targets.ts', 'test-filter.ts', 'imp
     .replace(/require\("@\/lib\/touch\/first-touch"\)/g, 'require("./touch-stub.js")')
     // the returning flag (q44) reads the database too; scripts/resolve/resolve-tamper.cjs proves it
     .replace(/require\("@\/lib\/touch\/returning"\)/g, 'require("./returning-stub.js")')
+    // the Zoom verdict rule (inbox 021) is pure; compiled below from src/lib/bookings with the rule it uses
+    .replace(/require\("@\/lib\/bookings\/attendance"\)/g, 'require("./attendance.js")')
   fs.writeFileSync(path.join(out, f.replace(/\.ts$/, '.js')), js)
+}
+for (const f of ['attendance.ts', 'placement.ts']) {
+  const src = fs.readFileSync(path.join(SRC, '..', 'bookings', f), 'utf8')
+  fs.writeFileSync(path.join(out, f.replace(/\.ts$/, '.js')), ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText)
 }
 fs.writeFileSync(path.join(out, 'positions-stub.js'), 'exports.loadPositions = async () => []\n')
 fs.writeFileSync(path.join(out, 'touch-stub.js'), 'exports.firstTouches = async () => new Map()\nexports.resolvedLeads = async () => new Set()\n')

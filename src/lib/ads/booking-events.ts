@@ -37,6 +37,7 @@ import {
   readBookingTouch, writeBookingTouch, type LatestTouch, type TouchPlan,
 } from '@/lib/ads/booking-attribution'
 import { REGISTRATION_EVENT, REGISTRATION_SOURCES } from '@/lib/ads/registrations'
+import { attendanceGate, loadAttendanceFacts, type AttendanceGate } from '@/lib/bookings/attendance'
 
 /** Tables this module writes, and RPCs it calls. Nothing else. */
 export const BOOKING_WRITE_TABLES = ['contacts', 'contact_attribution', 'ad_events'] as const
@@ -506,19 +507,22 @@ export function heldAfter(b: Pick<SyncBooking, 'starts_at' | 'ends_at'>): number
  * Pure: what a hub_booking_syncs row is. Held comes from a held status (held_statuses, empty by default) or, for a
  * confirmed booking, from time (inferred); never for a cancelled booking and never with a no-show mark.
  */
-export function classifyBooking(b: Pick<SyncBooking, 'appointment_type' | 'status' | 'starts_at' | 'ends_at'>, noShowMark: boolean, st: DeriveSettings): BookingClass {
+export function classifyBooking(b: Pick<SyncBooking, 'appointment_type' | 'status' | 'starts_at' | 'ends_at'>, noShowMark: boolean, st: DeriveSettings,
+  gate: AttendanceGate = null): BookingClass {
   if (!isDiscoveryType(b.appointment_type, st.discoveryTypes)) return { counts: false, reason: 'not_discovery' }
   const status = norm(b.status)
   if (NOT_A_BOOKING_STATUSES.includes(status)) return { counts: false, reason: 'not_a_booking' }
   const real = st.heldStatuses.map(norm).includes(status)
-  const noShow = noShowMark || NO_SHOW_STATUSES.includes(status)
+  // a confirmed Zoom call (src/lib/bookings/attendance.ts): a missed verdict is a no-show, a held verdict is real, and
+  // while it waits nothing is inferred (inbox 021, Shane Dec 11 2026)
+  const noShow = noShowMark || NO_SHOW_STATUSES.includes(status) || gate === 'missed'
   const cancelled = CANCELLED_STATUSES.includes(status)
   const confirmed = CONFIRMED_STATUSES.includes(status)
   if (!real && !noShow && !cancelled && !confirmed) return { counts: false, reason: 'unknown_status' }
   let held: 'real' | 'inferred' | null = null
   if (!cancelled && !noShow) {
-    if (real) held = 'real'
-    else if (confirmed && st.now >= heldAfter(b)) held = 'inferred'
+    if (real || (confirmed && gate === 'held')) held = 'real'
+    else if (confirmed && gate !== 'waiting' && st.now >= heldAfter(b)) held = 'inferred'
   }
   return { counts: true, cancelled, noShow, held }
 }
@@ -748,6 +752,7 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
   try {
     for (const r of await inChunks<any>(bookIds, (ch) => db.from('nr_bookings').select('id, created_at').in('id', ch), 'nr_bookings')) made.set(r.id, r.created_at)
   } catch (e) { console.warn(`[ads-events] nr_bookings created_at unreadable, using first_synced_at: ${(e as Error).message}`) }
+  const attendance = await loadAttendanceFacts(db, books.filter((b) => b.status === 'confirmed').map((b) => String(b.booking_id)))
   const marks = new Set((await inChunks<any>(bookIds, (ch) => db.from('hub_lifecycle_events').select('source_id').eq('org_id', orgId)
     .eq('event_type', 'booking_no_show').in('source_id', ch), 'hub_lifecycle_events')).map((r) => String(r.source_id)))
   const bookContacts = new Map((await inChunks<any>(Array.from(new Set(books.map((b) => String(b.contact_id)))), (ch) =>
@@ -769,7 +774,7 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
   for (const r of books) {
     const b: SyncBooking = { booking_id: String(r.booking_id), contact_id: r.contact_id, appointment_type: r.appointment_type, status: r.status,
       starts_at: r.starts_at, ends_at: r.ends_at, made_at: made.get(String(r.booking_id)) ?? r.first_synced_at }
-    const cls = classifyBooking(b, marks.has(b.booking_id), st)
+    const cls = classifyBooking(b, marks.has(b.booking_id), st, attendanceGate(b, attendance.get(b.booking_id), st.now))
     const tName = String(r.appointment_type ?? ''), sName = String(r.status ?? '')
     summary.types[tName] = { count: (summary.types[tName]?.count ?? 0) + 1, counted: isDiscoveryType(tName, st.discoveryTypes) }
     const statusCounted = !NOT_A_BOOKING_STATUSES.includes(norm(sName)) && [...CONFIRMED_STATUSES, ...CANCELLED_STATUSES, ...NO_SHOW_STATUSES, ...st.heldStatuses.map(norm)].includes(norm(sName))

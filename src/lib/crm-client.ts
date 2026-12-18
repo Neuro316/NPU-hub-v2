@@ -8,6 +8,7 @@ import { createClient } from '@/lib/supabase-browser'
 import { contactSearchFilter } from '@/lib/contacts/search'
 import { contactForNumber, type NumberContact } from '@/lib/call-new-number'
 import { loadActivity } from '@/lib/activity-log'
+import { actorLabel } from '@/lib/actor'
 import { loadPositions } from '@/lib/pipelines/positions'
 import type {
   CrmContact, Conversation, Message, CallLog, EmailCampaign,
@@ -259,17 +260,29 @@ export async function fetchNotes(contactId: string) {
     .order('pinned', { ascending: false })
     .order('created_at', { ascending: false })
   if (error) throw error
-  return (data || []) as ContactNote[]
+  const notes = (data || []) as ContactNote[]
+  // Who wrote each one. A failed name read shows "Team member", never no notes.
+  const userIds = Array.from(new Set(notes.map(n => n.actor_user_id).filter(Boolean))) as string[]
+  const memberIds = Array.from(new Set(notes.filter(n => !n.actor_user_id).map(n => n.author_id).filter(Boolean))) as string[]
+  const [profiles, members] = await Promise.all([
+    userIds.length ? supabase().from('team_profiles').select('user_id, display_name').in('user_id', userIds) : null,
+    memberIds.length ? supabase().from('team_members').select('id, display_name').in('id', memberIds) : null,
+  ])
+  const byUser = new Map<string, string>((profiles?.data ?? []).map((p: any) => [p.user_id, p.display_name]))
+  const byMember = new Map<string, string>((members?.data ?? []).map((m: any) => [m.id, m.display_name]))
+  return notes.map(n => ({ ...n, actor_name: actorLabel(n, byUser) ?? (n.author_id ? byMember.get(n.author_id) : null) ?? null }))
 }
 
-export async function createNote(note: Partial<ContactNote>) {
-  const { data, error } = await supabase()
-    .from('contact_notes')
-    .insert(note)
-    .select()
-    .single()
-  if (error) throw error
-  return data as ContactNote
+/** A note typed in the Hub. The server records the signed-in caller as its author. */
+export async function createNote(note: { org_id: string; contact_id: string; body: string }) {
+  const res = await fetch('/api/crm/notes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(note),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data?.error || 'The note could not be saved. Try again.')
+  return data.note as ContactNote
 }
 
 // ─── Lifecycle Events ───

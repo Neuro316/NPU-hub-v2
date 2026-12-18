@@ -74,8 +74,13 @@ export function answerFill(
 /** Statuses a booking can be in once its time has passed and it counts as held. */
 const HELD = ['confirmed', 'arrived']
 
-/** A booking is complete when its end time has passed and it was not cancelled, released, failed or a no-show. */
-export function bookingComplete(b: { status: string; ends_at: string | null; starts_at: string }, now: Date): boolean {
+/**
+ * A booking is complete when its end time has passed and it was not cancelled, released, failed or a no-show. A confirmed
+ * Zoom call booking also waits for its Zoom verdict (src/lib/bookings/attendance.ts attendanceGate): never complete while
+ * 'waiting' or once 'missed'. Without a gate (other readers, other bookings) the rule is unchanged.
+ */
+export function bookingComplete(b: { status: string; ends_at: string | null; starts_at: string }, now: Date, gate: 'held' | 'missed' | 'waiting' | null = null): boolean {
+  if (gate === 'waiting' || gate === 'missed') return false
   const end = Date.parse(b.ends_at ?? b.starts_at)
   return HELD.includes(b.status) && !Number.isNaN(end) && end <= now.getTime()
 }

@@ -116,7 +116,7 @@ one amount per checkout.
 | **Leads** | New contacts by `contacts.created_at`; dimension `channel` from the table above | count where channel ∉ {`prospecting`, `import`} (the scorecard counts inbound demand; prospecting is shown separately on Acquisition) | ✅ 22 contacts in Oct, all channels |
 | **Assessments sold** | `payments` whose product (the description without "Paywall: ") contains "assessment", by `paid_at`, test excluded, **paid only** ($0 rows are comps since 2026-11-09). Dimension = product | count | ✅ |
 | **Booked calls** | `nr_bookings` created in period, status not `released`, for public free call types (WNW Discovery Call, Interesting meeting, Collaboration Meeting); coaching types are never calls (2026-11-09), whatever their payment flow | count | ⚠ 4 real bookings ever |
-| **Shows** | `nr_bookings.status='arrived'`, by `starts_at` | count | ⚠ the status exists but is never set yet (no one marks arrival) |
+| **Shows** | `nr_bookings.status='arrived'`, or a `confirmed` booking whose Zoom verdict in `hub_booking_attendance` is `held` (a `missed` verdict is a no-show; the University's own mark always wins; `src/lib/bookings/attendance.ts` countedStatus, inbox 021), by `starts_at` | count | ⚠ nobody marks arrival in the University; Zoom verdicts start once hub_264 is applied |
 | **Sales (paid)** | `payments` with `amount_cents > 0` and a positive net after refunds, by `coalesce(paid_at, created_at)`, test excluded; dimension = product | count | ✅ |
 | Comps (Sales tab) | `payments` with `amount_cents = 0` and status `succeeded` (100% promo enrollments); dimension = product. With **Comps at list value** (the paywall's price plus its add-ons'). Never toward a goal; no target | count, $ | ✅ |
 | Clarity sales (Sales tab) | Paid sales with product `clarity-protocol`. Clarity comps count under Comps. **Retired 2026-11-09**: off the scorecard, no target, history readable | count | ✅ |
@@ -251,7 +251,7 @@ completed lesson in the last 14 days.
 | # | Gap | What would close it |
 |---|---|---|
 | G1 | **Closed 2026-11-03 (my error).** The first mapping read `payments` as empty. It holds 29 rows, 5 with amounts, and four of those are Cameron's tests. The platform ledger is accurate. Revenue now comes from `payments`, and no Stripe reader is needed | — |
-| G2 | **Shows and no-shows.** `nr_bookings.status` supports `arrived` / `no_show`, but nothing sets them | Mark arrival in the University, or infer it from the Zoom join |
+| G2 | **Shows and no-shows.** `nr_bookings.status` supports `arrived` / `no_show`, but nothing sets them | Inferred from the Zoom join (inbox 021): the Hub's own `hub_booking_attendance` (hub_264), read by the bookings loader |
 | G3 | **Comp vs sale (ruled).** A $0 payment (100% promo) is a comp. It is shown beside sales and not counted as one | — |
 | G4 | **Lead device.** No table stores a device or user agent | Capture it at the lead forms and quiz (University) |
 | G5 | **Ad spend.** Only clinic marketing co-op charges exist (`acct_marketing_charges`) | A spend table or entries per channel |

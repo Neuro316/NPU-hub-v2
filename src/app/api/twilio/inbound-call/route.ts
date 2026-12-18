@@ -13,6 +13,7 @@ import { validateTwilioSignatureWithToken } from '@/lib/twilio';
 import {
   resolveVoiceWebhookAuth, voiceSignatureUrl, voiceSignatureMode,
 } from '@/lib/twilio-voice-signature';
+import { ACTOR } from '@/lib/actor';
 import twilio from 'twilio';
 
 export async function POST(request: NextRequest) {
@@ -320,6 +321,8 @@ export async function POST(request: NextRequest) {
           from_number: from,
           to_number: to,
           external_call_sid: callSid,
+          // No person yet. /api/voice/answered or /api/twilio/forward-answered replaces this when someone answers.
+          actor_source: ACTOR.inbound,
           started_at: new Date().toISOString(),
         });
       } catch (e) {
