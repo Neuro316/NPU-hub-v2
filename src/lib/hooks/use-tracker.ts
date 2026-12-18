@@ -43,9 +43,13 @@ interface QueuedEvent {
 }
 
 let eventQueue: QueuedEvent[] = []
+// Kill switch (org_settings team_activity_trail { enabled: false }, inbox 018): when off, nothing is queued, flushed or
+// beaconed. Unknown (not read yet) counts as on; /api/usage/batch checks the same setting on the server.
+let trackingOff = false
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 
 async function flushQueue(orgId: string, userId: string) {
+  if (trackingOff) { eventQueue = []; return }
   if (eventQueue.length === 0) return
   const batch = [...eventQueue]
   eventQueue = []
@@ -66,6 +70,7 @@ async function flushQueue(orgId: string, userId: string) {
 }
 
 function queueEvent(event: QueuedEvent, orgId: string, userId: string) {
+  if (trackingOff) return
   eventQueue.push(event)
 
   // Flush every 10 events or every 30 seconds
@@ -88,6 +93,17 @@ export function useTracker() {
 
   const orgId = currentOrg?.id
   const userId = user?.id
+
+  // Read the kill switch once per org.
+  useEffect(() => {
+    if (!orgId) return
+    let live = true
+    fetch(`/api/settings/read?org_id=${orgId}&key=team_activity_trail`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (live) { trackingOff = j?.setting_value?.enabled === false; if (trackingOff) eventQueue = [] } })
+      .catch(() => {})
+    return () => { live = false }
+  }, [orgId])
 
   // Track page view + time on previous page
   useEffect(() => {
@@ -149,6 +165,7 @@ export function useTracker() {
     if (!orgId || !userId) return
 
     const handleUnload = () => {
+      if (trackingOff) return
       // Log final page time
       if (lastPath.current) {
         eventQueue.push({
