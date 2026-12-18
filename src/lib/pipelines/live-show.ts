@@ -10,6 +10,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { PIPELINE_ID, PIPELINE_STAGES, type PipelineStageName } from '@/lib/ads/contract'
 import { loadPipelines, placeContact, type PipelineRef, type StageRef } from '@/lib/pipelines/positions'
+import { activePipelineKey } from '@/lib/campaigns/active'
 
 export const STAGE_ORDER: readonly PipelineStageName[] = PIPELINE_STAGES.map((s) => s.name)
 const FINAL: readonly PipelineStageName[] = ['Enrolled']
@@ -32,13 +33,17 @@ export function forwardMove(current: string | null, target: PipelineStageName): 
   return stageRank(target) > from ? 'move' : null
 }
 
-/** The pipeline and its stages by name, from the tables; null when hub_255 has not been applied to this org. */
-export function cyyPipeline(pipelines: PipelineRef[]): { pipeline: PipelineRef; stages: Map<PipelineStageName, StageRef> } | null {
-  const pipeline = pipelines.find((p) => p.key === PIPELINE_ID)
+/**
+ * The pipeline and its stages by name, from the tables; null when hub_255 has not been applied to this org. The pipeline
+ * is the active campaign's (campaigns/active.ts), pipeline-cyy-dec15 outside a campaign. Dec 15's stages are found by
+ * their legacy key, as always; another campaign's pipeline holds the same eight stages, found by name when its keys differ.
+ */
+export function cyyPipeline(pipelines: PipelineRef[], pipelineKey: string = activePipelineKey()): { pipeline: PipelineRef; stages: Map<PipelineStageName, StageRef> } | null {
+  const pipeline = pipelines.find((p) => p.key === pipelineKey)
   if (!pipeline) return null
   const stages = new Map<PipelineStageName, StageRef>()
   for (const def of PIPELINE_STAGES) {
-    const st = pipeline.stages.find((s) => s.key === def.id)
+    const st = pipeline.stages.find((s) => s.key === def.id) ?? (pipelineKey === PIPELINE_ID ? undefined : pipeline.stages.find((s) => s.name.trim().toLowerCase() === def.name.toLowerCase()))
     if (!st) return null
     stages.set(def.name, st)
   }

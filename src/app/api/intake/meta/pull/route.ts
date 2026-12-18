@@ -14,7 +14,8 @@
 // The catch-up for leads the webhook missed, made before the subscription, or not delivered in Development mode.
 // Never sends, never enrolls. Logs carry counts, form ids and codes only.
 import { NextRequest, NextResponse } from 'next/server'
-import { withStaff, requireOrg, bad } from '@/lib/api-guard'
+import { withStaff, type StaffContext, requireOrg, bad } from '@/lib/api-guard'
+import { withRequestCampaign } from '@/lib/campaigns/run'
 import { writeGate, gateText } from '@/lib/ads/contract'
 import { serverProject } from '@/lib/ads/klaviyo-import'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
@@ -46,7 +47,7 @@ function view(plans: MetaPlan[], hash: string, ctxSettings: { formIds: string[];
   }
 }
 
-export const POST = withStaff(async (req: NextRequest, ctx) => {
+async function handlePost(req: NextRequest, ctx: StaffContext): Promise<Response> {
   const body = await req.json().catch(() => null)
   const orgId = requireOrg(ctx, body?.org_id)
   if (typeof orgId !== 'string') return orgId
@@ -108,4 +109,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     console.error(`[meta-pull] ${action} org=${orgId} step=${step} failed: ${name}`)
     return NextResponse.json({ error: step === 'graph' ? `Meta answered ${name}.` : 'Something went wrong. Try again.', environment }, { status: step === 'graph' ? 502 : 500 })
   }
-})
+}
+
+// a request may name its campaign (`campaign`, a key); none is Dec 15, as before (hub_271)
+export const POST = withStaff(async (req: NextRequest, ctx) => withRequestCampaign(ctx.db, req, () => handlePost(req, ctx)))

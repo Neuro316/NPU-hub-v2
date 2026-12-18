@@ -238,7 +238,7 @@ const TAMPERS = {
   rowsource: [[ROI, "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page']", "export const ROW_SOURCES: readonly string[] = ['klaviyo_cyy', 'zoom_direct', 'meta_lead_form', 'live_page', 'participant_import', 'university']"]],
   qualified: [[ROI, ".filter((a): a is ScoreAttribution => !!a && !!String(a.q2 ?? '').trim())", '.filter((a): a is ScoreAttribution => !!a)']],
   closerate: [[ROI, "  if (!(held > 0)) return 'n/a'\n", '  if (!(held > 0)) return 0\n']],
-  webspend: [[ROI, "    if (!(r.date <= lastDate && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!countsCampaign(r.campaign_name, lists)) continue\n']],
+  webspend: [[ROI, "    if (!(r.date <= lastDate && (firstDate == null || r.date >= firstDate) && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue\n", '    if (!countsCampaign(r.campaign_name, lists)) continue\n']],
   hooksum: [[ROI, '  for (const p of people) byHook.get(p.hook)!.push(p)\n', "  for (const p of people) if (p.hook !== 'organic') byHook.get(p.hook)!.push(p)\n"]],
   marks: [[ROI, '  if (l.leads_reported >= DECISION_LEADS || l.spend >= DECISION_SPEND)', '  if (l.leads_reported >= DECISION_LEADS && l.spend >= DECISION_SPEND)']],
   freq: [[ROI, '  const reached = dailyReach.reduce((sum, r) => sum + r, 0)\n', '  const reached = Math.max(0, ...dailyReach)\n']],

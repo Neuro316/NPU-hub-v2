@@ -24,6 +24,7 @@
 // by this step. A route listening on the New Lead stage or the marker tag holds this step only (salesHeldBy).
 //
 // Logs carry counts and codes only: never a name, an email or a registrant id.
+import { activeSettingsKey } from '@/lib/campaigns/active'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   TAGS, SETTINGS_KEY, attendance, giveawayEligible, hookTags, isQualifiedLead, type HubCyySettings, type PipelineStageName,
@@ -70,7 +71,7 @@ const bump = (o: Record<string, number>, k: string) => { o[k] = (o[k] ?? 0) + 1 
 
 /** hub_cyy, read at run time (the rehearsal points it at a test meeting). Null when absent or without a meeting id. */
 export async function loadCyySettings(db: SupabaseClient, orgId: string): Promise<HubCyySettings | null> {
-  const { data, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (error) throw fail('org_settings', error)
   const v = (data as any)?.setting_value
   if (!v || typeof v !== 'object' || !String(v.meeting_id ?? '').trim()) return null

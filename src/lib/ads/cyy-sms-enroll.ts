@@ -12,6 +12,7 @@
 //
 // A failure is logged (codes only) and never thrown: an enroll problem never fails the webhook or the import that called.
 // Nothing is sent here; the campaign engine sends C2 on its next run (every 5 minutes) through the gate.
+import { activeSettingsKey } from '@/lib/campaigns/active'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { isStaffTest, readTestEmails } from '@/lib/ads/registrations'
 
@@ -48,7 +49,7 @@ type Ready = { campaignId: string; testEmails: string[] } | { skip: EnrollOutcom
 export function cyySmsEnroller(db: SupabaseClient, orgId: string) {
   let ready: Promise<Ready> | null = null
   const load = async (): Promise<Ready> => {
-    const { data: row, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', CYY_SETTINGS_KEY).maybeSingle()
+    const { data: row, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
     if (error) throw new Error(`org_settings ${error.code ?? 'unknown'}`)
     const hub = ((row as any)?.setting_value ?? null) as Record<string, unknown> | null
     const id = readSmsCampaignId(hub)

@@ -24,6 +24,7 @@
 // public.tasks only; a task insert raises no entry event.
 //
 // Logs carry counts, line numbers and error codes only: never a name, an email, a phone or an answer.
+import { activeSettingsKey } from '@/lib/campaigns/active'
 import { recordOptOutDefaultEmail, recordSourceEmailOptOut } from '@/lib/marketing/opt-out-default'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { personKeys, last10 } from '@/lib/contacts/same-person'
@@ -663,7 +664,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
   const empty = (problem: string, problemDetail: string | null = null): ImportPlan =>
     ({ read, plans: [], summary: summarise(read, []), blockedBy: [], problem, problemDetail, registeredStageId: null })
   if (read.headers.missingRequired.length) return empty('missing_required_header')
-  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (sErr) throw fail('org_settings', sErr)
   const cfg = importSettings(((setRow as any)?.setting_value ?? null) as Record<string, unknown> | null)
   if (cfg.problem) return empty('settings_malformed', cfg.problem)

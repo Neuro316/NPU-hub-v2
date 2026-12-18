@@ -47,7 +47,7 @@ const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
 const E = 'lib/marketing/engine.ts', KI = 'lib/ads/klaviyo-import.ts', ML = 'lib/ads/meta-leads.ts', CE = 'lib/ads/cyy-sms-enroll.ts'
-const ADS = ['lib/ads/contract.ts', 'lib/ads/registrations.ts', 'lib/ads/meta.ts', KI, ML, CE]
+const ADS = ['lib/ads/contract.ts', 'lib/ads/registrations.ts', 'lib/ads/meta.ts', KI, ML, CE, 'lib/campaigns/active.ts']
 const TAMPERS = {
   onebatch: [[E, '    if (!take.length) break\n', '    if (!take.length || seen.size >= 25) break\n']],
   onestep: [[E, 'export const PASS_THROUGH = /^(advanced|skipped_(inactive|rules_unsupported|repeat_unsupported|anchor_passed)_advanced)$/', 'export const PASS_THROUGH = /^(skipped_(rules_unsupported|repeat_unsupported|anchor_passed)_advanced)$/']],
@@ -85,7 +85,7 @@ const out = H.compile(notAds, active, 'hub-cyythru')
       src = src.split(from).join(to); hits[t]++
     }
     const js = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText
-    fs.mkdirSync(path.join(out, 'lib/ads'), { recursive: true })
+    fs.mkdirSync(path.dirname(path.join(out, rel)), { recursive: true })
     fs.writeFileSync(path.join(out, rel.replace(/\.ts$/, '.js')), js)
   }
   for (const t of active) {

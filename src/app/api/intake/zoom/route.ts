@@ -33,7 +33,8 @@
 // Never sends, never enrolls, never records consent. Logs carry counts and codes only.
 import { NextRequest, NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
-import { withStaff, requireOrg, bad } from '@/lib/api-guard'
+import { withStaff, type StaffContext, requireOrg, bad } from '@/lib/api-guard'
+import { withRequestCampaign } from '@/lib/campaigns/run'
 import { writeGate, gateText } from '@/lib/ads/contract'
 import { serverProject } from '@/lib/ads/klaviyo-import'
 import { listRegistrants, participantReport, connectionTest, configured, ZoomError } from '@/lib/ads/zoom'
@@ -70,7 +71,7 @@ const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const problem = (code: string, extra: Record<string, unknown> = {}) =>
   NextResponse.json({ error: PROBLEMS[code] ?? code, problem: code, environment: serverProject(), ...extra }, { status: 409 })
 
-export const POST = withStaff(async (req: NextRequest, ctx) => {
+async function handlePost(req: NextRequest, ctx: StaffContext): Promise<Response> {
   const body = await req.json().catch(() => null)
   const orgId = requireOrg(ctx, body?.org_id)
   if (typeof orgId !== 'string') return orgId
@@ -227,4 +228,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     if (e instanceof ZoomError) return NextResponse.json({ error: `Zoom answered ${code}. Run Test Zoom connection.`, code, environment }, { status: 502 })
     return NextResponse.json({ error: isWrite ? 'The write stopped part way. Run it again: what is already written is skipped.' : 'The preview could not be built. Try again.', environment }, { status: 500 })
   }
-})
+}
+
+// a request may name its campaign (`campaign`, a key); none is Dec 15, as before (hub_271)
+export const POST = withStaff(async (req: NextRequest, ctx) => withRequestCampaign(ctx.db, req, () => handlePost(req, ctx)))

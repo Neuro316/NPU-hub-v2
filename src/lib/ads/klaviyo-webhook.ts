@@ -70,6 +70,25 @@ export function webhookCsv(body: unknown): { ok: true; csv: string; email: strin
 }
 
 /**
+ * Pure: what the webhook body says about its campaign (hub_271), read beside the profile fields and never imported:
+ * campaign_key, list_id (the Klaviyo list the flow is on) and the sign-up's utm_campaign (cyy_utm_campaign). All
+ * optional; a body that names none is Dec 15, as before. Keys are matched like the CSV headers (case, spaces and
+ * underscores ignored).
+ */
+export function webhookCampaignHint(body: unknown): { campaignKey: string; listId: string; utmCampaign: string } {
+  const out = { campaignKey: '', listId: '', utmCampaign: '' }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return out
+  const norm = (h: string) => String(h ?? '').toLowerCase().replace(/[\s_]+/g, '')
+  for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
+    const n = norm(k), t = asText(v).trim()
+    if (n === 'campaignkey' && !out.campaignKey) out.campaignKey = t
+    else if (n === 'listid' && !out.listId) out.listId = t
+    else if ((n === 'cyyutmcampaign' || n === 'utmcampaign') && !out.utmCampaign) out.utmCampaign = t
+  }
+  return out
+}
+
+/**
  * Pure: whether the webhook skips this sign-up as a staff test, by THE staff-test rule the backfill uses (isStaffTest in
  * registrations.ts, with hub_cyy.test_emails and the sign-up's utm_source). Shane's Dec 8 ruling: addresses at
  * neuroprogeny.com and sensoriumneuro.com stay out of the counts. A skipped sign-up writes nothing.

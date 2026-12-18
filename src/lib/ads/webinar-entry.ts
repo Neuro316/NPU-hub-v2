@@ -53,7 +53,7 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
     const raw = (cfg as any)?.setting_value?.start_at
     if (typeof raw !== 'string' || !Number.isFinite(Date.parse(raw))) throw new Unavailable(`${w.settingsKey} or its start_at is missing.`)
     startAt = raw
-    const lastDate = nyParts(new Date(raw)).date
+    const lastDate = w.adEnd ?? nyParts(new Date(raw)).date
 
     const pipe = await step('pipeline', db.from('pipelines').select('id').eq('org_id', NP_ORG).eq('legacy_key', w.pipelineKey).is('archived_at', null).maybeSingle())
     const pipelineId = (pipe as any)?.id as string | undefined
@@ -62,10 +62,14 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
     const read = async <T,>(what: string, page: (a: number, b: number) => PromiseLike<{ data: T[] | null; error: any }>) => {
       try { return (await readAll<T>(page)).rows } catch { throw new Unavailable(`The ${what} could not be read.`) }
     }
-    const spendRows = await read<DatedSpend>('spend', (a, b) => db.from('ad_spend_daily')
-      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
-      .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate).order('id').range(a, b))
-    const spend = webinarSpend(spendRows, ads, lastDate)
+    const spendRows = await read<DatedSpend>('spend', (a, b) => {
+      let q = db.from('ad_spend_daily')
+        .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
+        .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate)
+      if (w.adStart) q = q.gte('date', w.adStart)
+      return q.order('id').range(a, b)
+    })
+    const spend = webinarSpend(spendRows, ads, lastDate, w.adStart ?? null)
 
     const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
       .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
