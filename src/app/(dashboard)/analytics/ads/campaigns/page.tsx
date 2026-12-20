@@ -8,12 +8,13 @@ import Link from 'next/link'
 
 interface Camp {
   key: string; label: string; status: string; event_at: string | null; ad_start: string | null; ad_end: string | null; pipeline_key: string
-  settings_key: string; show_rate_target: number; frozen_at: string | null; meeting_id: string | null; meta_form_ids: string[]; klaviyo_list_ids: string[]
+  settings_key: string; show_rate_target: number; frozen_at: string | null; meeting_id: string | null; meta_form_ids: string[]; klaviyo_list_ids: string[]; workshop_date: string | null
 }
-interface Listing { source: 'table' | 'fallback'; reason: string; campaigns: Camp[]; pipelines: { key: string; name: string }[] }
+interface Waiting { id: string; at: string; name: string; email: string; reason: string; workshop: string | null; utm_campaign: string | null }
+interface Listing { source: 'table' | 'fallback'; reason: string; campaigns: Camp[]; pipelines: { key: string; name: string }[]; unassigned?: Waiting[]; unassigned_failed?: boolean }
 
 const when = (iso: string | null) => (iso ? `${new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/New_York' })} ET` : 'not set')
-const EMPTY = { label: '', key: '', event_date: '', event_time: '12:00', ad_start: '', ad_end: '', pipeline_key: '', meeting_id: '', show_rate_pct: '40', meta_form_ids: '', klaviyo_list_ids: '' }
+const EMPTY = { label: '', key: '', event_date: '', event_time: '12:00', ad_start: '', ad_end: '', pipeline_key: '', meeting_id: '', show_rate_pct: '40', meta_form_ids: '', klaviyo_list_ids: '', workshop_date: '', meta_campaign_match: '', drawing_time: '', auto_pull: true }
 const FIELD = 'border border-gray-200 rounded-lg px-2 py-1.5 text-xs w-full'
 
 export default function CampaignsPage() {
@@ -40,7 +41,7 @@ export default function CampaignsPage() {
       if (r.ok) { if (method === 'POST') setForm(EMPTY); await load() }
     } catch { setMsg('That did not work.') } finally { setBusy(false) }
   }
-  const set = (k: keyof typeof EMPTY) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm((f) => ({ ...f, [k]: e.target.value }))
+  const set = (k: keyof typeof EMPTY) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm((f) => ({ ...f, [k]: e.target.type === 'checkbox' ? (e.target as HTMLInputElement).checked : e.target.value }))
 
   if (allowed === false) return <p className="p-6 text-sm text-gray-600">Campaigns are set up by superadmins.</p>
   return (
@@ -70,11 +71,31 @@ export default function CampaignsPage() {
                   {c.status === 'completed' && <button disabled={busy} onClick={() => send('PATCH', { key: c.key, action: 'reopen' })} className="px-2 py-1 border rounded-lg">Reopen</button>}
                 </span>
               </div>
-              <p className="text-gray-500">Event {when(c.event_at)}. Ads {c.ad_start ?? 'from the start'} to {c.ad_end ?? 'the event date'}. Pipeline {c.pipeline_key}. Settings {c.settings_key}. Zoom {c.meeting_id ?? 'not set'}. Show-rate target {Math.round(c.show_rate_target * 100)}%.</p>
+              <p className="text-gray-500">Event {when(c.event_at)}. Ads {c.ad_start ?? 'from the start'} to {c.ad_end ?? 'the event date'}. Pipeline {c.pipeline_key}. Settings {c.settings_key}. Zoom {c.meeting_id ?? 'not set'}. Workshop date {c.workshop_date ?? (c.event_at ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(c.event_at)) : 'not set')}. Show-rate target {Math.round(c.show_rate_target * 100)}%.</p>
             </li>
           ))}
         </ul>
       </section>
+
+      {(data?.unassigned?.length || data?.unassigned_failed) ? (
+        <section className="bg-white border border-yellow-300 rounded-xl p-4">
+          <h2 className="text-sm font-bold text-np-dark mb-1">Unassigned sign-ups ({data.unassigned?.length ?? 0})</h2>
+          {data.unassigned_failed && <p className="text-xs text-gray-700">They could not be read. Reload to try again.</p>}
+          <p className="text-xs text-gray-500 mb-2">Nobody could place these. Assigning adds the campaign tag and places the card at Registered. Nothing is sent and nobody is enrolled.</p>
+          <ul className="space-y-2">
+            {data.unassigned?.map((u) => (
+              <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-700 border-t border-gray-100 pt-2">
+                <span>{u.name || u.email || 'No name'} {u.name && u.email ? `(${u.email})` : ''}, {when(u.at)}. Why: {u.reason.replace(/_/g, ' ')}{u.workshop ? `, workshop ${u.workshop}` : ''}{u.utm_campaign ? `, utm ${u.utm_campaign}` : ''}.</span>
+                <select aria-label="Assign to campaign" className="border border-gray-200 rounded-lg px-2 py-1 text-xs" disabled={busy} value=""
+                  onChange={(e) => { if (e.target.value) send('PATCH', { key: e.target.value, action: 'assign', event_id: u.id }) }}>
+                  <option value="">Assign to...</option>
+                  {data.campaigns.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+                </select>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       <section className="bg-white border border-gray-100 rounded-xl p-4">
         <h2 className="text-sm font-bold text-np-dark mb-1">Set up a new campaign</h2>
@@ -93,6 +114,10 @@ export default function CampaignsPage() {
             </select>
           </label>
           <label className="text-xs">Zoom meeting id<input className={FIELD} value={form.meeting_id} onChange={set('meeting_id')} inputMode="numeric" /></label>
+          <label className="text-xs">Workshop date the sign-up page sends (empty: the event date)<input type="date" className={FIELD} value={form.workshop_date} onChange={set('workshop_date')} /></label>
+          <label className="text-xs">Meta campaign name contains (empty: all hook ad spend)<input className={FIELD} value={form.meta_campaign_match} onChange={set('meta_campaign_match')} placeholder="Choose Your Year Dec 30" /></label>
+          <label className="text-xs">Drawing time (New York, empty: none)<input type="time" className={FIELD} value={form.drawing_time} onChange={set('drawing_time')} /></label>
+          <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={form.auto_pull} onChange={set('auto_pull')} />Pull Zoom registrants automatically</label>
           <label className="text-xs">Show-rate target (%)<input type="number" min={0} max={100} className={FIELD} value={form.show_rate_pct} onChange={set('show_rate_pct')} /></label>
           <label className="text-xs">Meta form ids (comma separated)<input className={FIELD} value={form.meta_form_ids} onChange={set('meta_form_ids')} /></label>
           <label className="text-xs md:col-span-2">Klaviyo list ids (comma separated)<input className={FIELD} value={form.klaviyo_list_ids} onChange={set('klaviyo_list_ids')} /></label>

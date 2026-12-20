@@ -14,7 +14,7 @@ import { buildCards, rangeOf, type KpiRange, type KpiCard, type CtrIn, type Coun
 import type { Target } from './targets'
 import { NP_ORG } from '@/lib/ads/spend'
 import { parseHubAds, spendTables, type SpendLike } from '@/lib/ads/roi'
-import { loadCampaigns, chooseCampaign, dropdownOrder, type Campaign } from '@/lib/campaigns/campaigns'
+import { loadCampaigns, chooseCampaign, chooseView, dropdownOrder, ALL_CAMPAIGNS, type Campaign } from '@/lib/campaigns/campaigns'
 import { campaignEntry } from '@/lib/campaigns/entry'
 
 const PAGE = 1000
@@ -64,6 +64,12 @@ async function webinarShow(db: SupabaseClient, ads: ReturnType<typeof parseHubAd
   return { label, value: r == null ? null : Math.round(r * 1000) / 10 }
 }
 
+/** All campaigns: no single show rate, so each campaign's own, against its own target, in the note. */
+async function webinarShowAll(db: SupabaseClient, ads: ReturnType<typeof parseHubAds>, list: Campaign[]): Promise<WebinarIn> {
+  const each = await Promise.all(list.map(async (c) => ({ c, w: await webinarShow(db, ads, c).catch(() => null) })))
+  return { label: 'All campaigns', value: null, note: each.map(({ c, w }) => `${w?.label ?? c.label} ${w?.value == null ? 'no show rate yet' : `${w.value}%`} (target ${Math.round(c.showRateTarget * 100)}%)`).join('; ') }
+}
+
 export interface HomeCampaigns { campaign: string; campaigns: { key: string; label: string; status: string }[] }
 
 /** campaignKey is ?campaign= (unknown or empty: the current campaign). The campaign list never fails the cards. */
@@ -72,14 +78,15 @@ export async function loadHomeKpis(db: SupabaseClient, range: KpiRange, now = ne
   const { from, to } = rangeOf(range, today, addDays)
   const ads = await hubAds(db).catch(() => null)
   const camps = await loadCampaigns(db, NP_ORG)
-  const chosen = chooseCampaign(camps.campaigns, campaignKey, now)
+  const view = chooseView(camps.campaigns, campaignKey, now)
+  const chosen = chooseCampaign(camps.campaigns, view, now)
   const [sum, ctr, web] = await Promise.all([
     summarize(db, from, to, today).catch(() => null),
     ads ? adCtr(db, from, to, ads).catch(() => null) : Promise.resolve(null),
-    ads ? webinarShow(db, ads, chosen).catch(() => null) : Promise.resolve(null),
+    ads ? (view === ALL_CAMPAIGNS ? webinarShowAll(db, ads, dropdownOrder(camps.campaigns)) : webinarShow(db, ads, chosen)).catch(() => null) : Promise.resolve(null),
   ])
   return {
     range, from, to, cards: buildCards(sum?.metrics ?? null, (sum?.targets ?? []) as Target[], to, ctr, web),
-    campaign: chosen.key, campaigns: dropdownOrder(camps.campaigns, now).map((c) => ({ key: c.key, label: c.label, status: c.status })),
+    campaign: view, campaigns: dropdownOrder(camps.campaigns).map((c) => ({ key: c.key, label: c.label, status: c.status })),
   }
 }

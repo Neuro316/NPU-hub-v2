@@ -75,7 +75,7 @@ async function handlePost(req: NextRequest, ctx: StaffContext): Promise<Response
 
   let plan: ImportPlan
   try {
-    plan = await planImport(ctx.db, orgId, csv)
+    plan = await planImport(ctx.db, orgId, csv, new Date(), { ownRowsOnly: true })
   } catch (e) {
     console.error(`[klaviyo-import] plan org=${orgId} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'The file could not be checked against the contacts. Try again.' }, { status: 500 })

@@ -24,7 +24,7 @@
 // public.tasks only; a task insert raises no entry event.
 //
 // Logs carry counts, line numbers and error codes only: never a name, an email, a phone or an answer.
-import { activeSettingsKey } from '@/lib/campaigns/active'
+import { activeSettingsKey, activeCampaignKey, activeCampaignTag, activeEventAt, scopedExternalId, campaignMeta, FIRST_CAMPAIGN_KEY, UNASSIGNED_KEY } from '@/lib/campaigns/active'
 import { recordOptOutDefaultEmail, recordSourceEmailOptOut } from '@/lib/marketing/opt-out-default'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { personKeys, last10 } from '@/lib/contacts/same-person'
@@ -128,7 +128,13 @@ export const HEADER_ALIASES: Record<Field, readonly string[]> = {
   cyy_sms_text: ['cyy_sms_text'],
   cyy_has_question: ['cyy_has_question'],
   cyy_question: ['cyy_question'],
+  cyy_workshop: ['cyy_workshop'],
+  cyy_stage: ['cyy_stage'],
+  cyy_stage_slug: ['cyy_stage_slug'],
+  cyy_lead_event_id: ['cyy_lead_event_id'],
 }
+/** The thank-you page's own fields (cyy_prep_*): kept by name on the registration record, whatever they are called. */
+export const isPrepHeader = (h: string) => normHeader(h).startsWith('cyyprep')
 export const REQUIRED_FIELDS: readonly Field[] = ['email']
 /** Expected on this list; the preview names any not in this export as information ("treated as empty"), never as an error. */
 export const EXPECTED_FIELDS: readonly Field[] = ['first_name', 'last_name', 'cyy_q1', 'cyy_q1_slug', 'cyy_q2', 'cyy_q2_slug',
@@ -158,7 +164,7 @@ export function mapHeaders(headers: string[]): HeaderMap {
     const f = lookup.get(normHeader(h))
     if (f && index[f] === undefined) index[f] = i
     else if (known.has(normHeader(h))) ignored.push(String(h).trim())
-    else if (String(h ?? '').trim() !== '') unrecognised.push(String(h).trim())
+    else if (String(h ?? '').trim() !== '' && !isPrepHeader(h)) unrecognised.push(String(h).trim())
   })
   return {
     index, unrecognised, ignored,
@@ -195,8 +201,8 @@ export function isoOrNull(v: string | null | undefined): string | null {
   return Number.isFinite(t) ? new Date(t).toISOString() : null
 }
 
-export interface ParsedRow { line: number; row: KlaviyoProfileRow; phone: string | null }
-export interface Skipped { line: number; reason: 'no_email' | 'test_profile' | 'same_person_in_file' | 'too_many_rows' }
+export interface ParsedRow { line: number; row: KlaviyoProfileRow; phone: string | null; prep?: Record<string, string> }
+export interface Skipped { line: number; reason: 'no_email' | 'test_profile' | 'same_person_in_file' | 'too_many_rows' | 'other_workshop' }
 export interface ReadResult {
   headers: HeaderMap
   rows: ParsedRow[]
@@ -239,8 +245,9 @@ export function readRows(text: string): ReadResult {
     }
     const phoneRaw = str(r, 'cyy_mobile_phone') ?? str(r, 'phone_number')
     const phone = phoneRaw ? (toE164(phoneRaw) || null) : null
+    const prep = Object.fromEntries((grid[0] ?? []).map((h, i) => [String(h).trim(), String(r[i] ?? '').trim().slice(0, 500)] as const).filter(([h, v]) => isPrepHeader(h) && v))
     out.rows.push({
-      line, phone,
+      line, phone, prep,
       row: {
         email,
         first_name: str(r, 'first_name'), last_name: str(r, 'last_name'),
@@ -253,6 +260,7 @@ export function readRows(text: string): ReadResult {
         profile_id: str(r, 'profile_id'), email_state,
         cyy_consent_version: str(r, 'cyy_consent_version'), cyy_email_notice: str(r, 'cyy_email_notice'), cyy_sms_text: str(r, 'cyy_sms_text'),
         cyy_has_question: parseBool(cell(r, 'cyy_has_question')), cyy_question: questionOf(cell(r, 'cyy_question')),
+        cyy_workshop: str(r, 'cyy_workshop'), cyy_stage: str(r, 'cyy_stage'), cyy_stage_slug: str(r, 'cyy_stage_slug'), cyy_lead_event_id: str(r, 'cyy_lead_event_id'),
       },
     })
   }
@@ -457,6 +465,32 @@ const qSlug = (slug: string | null | undefined, label: string | null | undefined
 export interface ImportSettings { versions: readonly PageVersion[]; extraHookCodes: readonly string[] }
 export const DEFAULT_IMPORT_SETTINGS: ImportSettings = { versions: CYY_PAGE_VERSIONS, extraHookCodes: [] }
 
+/**
+ * What another campaign's record keeps about its own sign-up (inbox 018 c, d): the campaign, this sign-up's answers
+ * (first touch stays in contact_attribution), the page's stage and prep fields and its UTMs. Nothing for Dec 15.
+ */
+function campaignAnswers(p: ParsedRow, q1: string | null, q2: string | null): Record<string, unknown> {
+  const meta = campaignMeta()
+  if (!meta.campaign) return {}
+  const r = p.row
+  const kept = { q1, q2, question: r.cyy_question, workshop: r.cyy_workshop, stage: r.cyy_stage, stage_slug: r.cyy_stage_slug, lead_event_id: r.cyy_lead_event_id,
+    utm_medium: r.cyy_utm_medium, utm_campaign: r.cyy_utm_campaign, utm_term: r.cyy_utm_term }
+  return { ...meta, ...Object.fromEntries(Object.entries(kept).filter(([, v]) => v)), ...(p.prep && Object.keys(p.prep).length ? { prep: p.prep } : {}) }
+}
+
+/**
+ * Pure: whether a row of a staff import belongs to the campaign it runs in. A row that names another workshop (its
+ * cyy_workshop date, else a cyy_ utm_campaign) is left for that campaign. Inside a campaign other than Dec 15, a row
+ * that names nothing is left too.
+ */
+export function rowBelongs(row: KlaviyoProfileRow, key: string, workshopDate: string): boolean {
+  const day = /^\d{4}-\d{2}-\d{2}/.exec(String(row.cyy_workshop ?? '').trim())?.[0]
+  if (day) return day === workshopDate
+  const utm = String(row.cyy_utm_campaign ?? '').trim().toLowerCase()
+  if (utm.startsWith('cyy_')) return utm === key
+  return key === FIRST_CAMPAIGN_KEY
+}
+
 /** Pure: everything one row writes, given what is already there. */
 export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string, cfg: ImportSettings = DEFAULT_IMPORT_SETTINGS): RowPlan {
   const r = p.row
@@ -465,7 +499,8 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
   const at = isoOrNull(r.cyy_registered_at) ?? nowIso
   // the sign-up's tags: first-touch tags for a contact with no first touch, else its own hook tags (registrations.ts)
   const first = signupTags(hookTags(hook), { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)
-  const want = Array.from(new Set([TAGS.campaign, ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
+  const tag = activeCampaignTag()
+  const want = Array.from(new Set([...(tag ? [tag] : []), ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
   const have = f.contact?.tags ?? []
   const tagsToAdd = f.contact ? want.filter((t) => !have.includes(t)) : []
   const utm = { utm_source: r.cyy_utm_source ?? null, utm_medium: r.cyy_utm_medium ?? null, utm_campaign: r.cyy_utm_campaign ?? null,
@@ -486,8 +521,9 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
   const c = decideConsent(r, f.consent, cfg.versions)
   // the registration record: one per sign-up (klaviyo:<profile id or email>), whatever touch came first
   const record = registrationRecord({
-    orgId, source: IMPORT_SOURCE, externalId: klaviyoExternalId(r), at, hook, utmContent: r.cyy_utm_content,
-    extra: { list_id: KLAVIYO_LIST_ID, signup_page: r.cyy_signup_page ?? null, referrer: r.cyy_referrer ?? null, utm_source: r.cyy_utm_source ?? null },
+    orgId, source: IMPORT_SOURCE, externalId: scopedExternalId(klaviyoExternalId(r)), at, hook, utmContent: r.cyy_utm_content,
+    extra: { list_id: KLAVIYO_LIST_ID, signup_page: r.cyy_signup_page ?? null, referrer: r.cyy_referrer ?? null, utm_source: r.cyy_utm_source ?? null,
+      ...campaignAnswers(p, q1, q2) },
   })
   return {
     line: p.line, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null, hook,
@@ -495,7 +531,7 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
     consent: c.grants, consentSkipped: c.skipped,
     leadEvent: f.leadRecorded ? null : record,
     leadFill: f.leadRecorded ? planFill(f.leadExisting, record) : null,
-    place: forwardMove(f.card, 'Registered') !== null,
+    place: activeCampaignKey() !== UNASSIGNED_KEY && forwardMove(f.card, 'Registered') !== null,
   }
 }
 
@@ -659,7 +695,7 @@ export function importSettings(hubCyy: Record<string, unknown> | null | undefine
 }
 
 /** Reads everything the plan needs and plans every row. Writes nothing. */
-export async function planImport(db: SupabaseClient, orgId: string, csv: string, now = new Date()): Promise<ImportPlan> {
+export async function planImport(db: SupabaseClient, orgId: string, csv: string, now = new Date(), opts: { ownRowsOnly?: boolean } = {}): Promise<ImportPlan> {
   const read = readRows(csv)
   const empty = (problem: string, problemDetail: string | null = null): ImportPlan =>
     ({ read, plans: [], summary: summarise(read, []), blockedBy: [], problem, problemDetail, registeredStageId: null })
@@ -668,6 +704,13 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
   if (sErr) throw fail('org_settings', sErr)
   const cfg = importSettings(((setRow as any)?.setting_value ?? null) as Record<string, unknown> | null)
   if (cfg.problem) return empty('settings_malformed', cfg.problem)
+  if (opts.ownRowsOnly) {
+    // the list is shared by every workshop: a staff import takes only the rows of the campaign it runs in
+    const key = activeCampaignKey() ?? FIRST_CAMPAIGN_KEY
+    const own = String((setRow as any)?.setting_value?.workshop_date ?? '') || (key === FIRST_CAMPAIGN_KEY ? '2026-12-15' : String(activeEventAt() ?? '').slice(0, 10))
+    read.skipped.push(...read.rows.filter((p) => !rowBelongs(p.row, key, own)).map((p) => ({ line: p.line, reason: 'other_workshop' as const })))
+    read.rows = read.rows.filter((p) => rowBelongs(p.row, key, own))
+  }
   const cyy = cyyPipeline(await loadPipelines(db, orgId))
   if (!cyy) return empty('pipeline_missing')
   const probe = await db.from('contact_attribution').select('contact_id', { count: 'exact', head: true }).eq('org_id', orgId)
@@ -689,7 +732,7 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
     ;((pos.data ?? []) as any[]).forEach((r) => cards.set(r.contact_id, cyy.pipeline.stages.find((s) => s.id === r.stage_id)?.name ?? '?'))
   }
   // registration records already in the org, by the sign-up's own id (one per sign-up per source, whichever contact)
-  for (const ch of chunks(Array.from(new Set(read.rows.map((p) => klaviyoExternalId(p.row)))), 200)) {
+  for (const ch of chunks(Array.from(new Set(read.rows.map((p) => scopedExternalId(klaviyoExternalId(p.row))))), 200)) {
     const ev = await db.from('ad_events').select('id, external_id, metadata').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
     if (ev.error) throw fail('ad_events', ev.error)
     ;((ev.data ?? []) as any[]).forEach((r) => { if (!leads.has(String(r.external_id ?? ''))) leads.set(String(r.external_id ?? ''), { id: r.id, metadata: r.metadata }) })
@@ -724,8 +767,8 @@ export async function planImport(db: SupabaseClient, orgId: string, csv: string,
     const contactPhone = c ? c.phone : p.phone
     const facts: RowFacts = {
       contact: c, hasAttribution: !!c && hasAttr.has(c.id), card: c ? cards.get(c.id) ?? null : null,
-      enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: leads.has(klaviyoExternalId(p.row)),
-      leadExisting: leads.get(klaviyoExternalId(p.row)) ?? null,
+      enrolled: enrolled.has(p.row.email.toLowerCase()), leadRecorded: leads.has(scopedExternalId(klaviyoExternalId(p.row))),
+      leadExisting: leads.get(scopedExternalId(klaviyoExternalId(p.row))) ?? null,
       consent: {
         emailMarketing: st?.em ?? null, emailService: st?.es ?? null, smsMarketing: st?.sm ?? null, smsService: st?.ss ?? null,
         suppressedEmail: supEmail.has(p.row.email), suppressedSms: !!last10(p.phone) && supSms.has(last10(p.phone)),
@@ -798,7 +841,7 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
       // first-touch tags ride only with the attribution row this run wrote
       // (a raced first touch keeps the sign-up's own hook tags, as for any contact that already had one)
       const own = signupTags(hookTags(p.hook), {}, true)
-      const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => t === TAGS.campaign || t === TAGS.existingClient || own.includes(t))
+      const add = firstTouch ? p.tagsToAdd : p.tagsToAdd.filter((t) => t === activeCampaignTag() || t === TAGS.existingClient || own.includes(t))
       const t = await addMissingTags(db, contactId!, add)
       if (t.code) err('tags', { code: t.code }); else { res.tagsAdded += t.added; tagsWrote = add }
     }

@@ -1,7 +1,8 @@
 -- hub_271: campaigns as records (hub-analytics inbox 016, Cameron's request, Dec 18 2026).
--- PROPOSED 2026-12-18. NOT APPLIED. NEEDS hub_271 APPLIED BEFORE THE PR IS MERGED.
--- Apply nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm), the Hub chat, on a go from
--- Cameron or Shane. Then notify pgrst and read back (queries at the end).
+-- APPLIED 2026-12-19 by the Hub chat: nonprod cpasntagxhxitavivwlb ledger 20261219161800, production
+-- htfrfaxlcuyawtlztxxm ledger 20261219161825 (hub_271_campaign_records), notify pgrst on both. Cameron's go (voice,
+-- Dec 19 about 11:17 AM ET): "Yes, and all going forward, we are going to need to do that as well for any new
+-- workshop. That we are doing."
 --
 -- WHAT IT DOES
 --   1. Creates public.hub_campaigns: one row per campaign (a webinar today). Each row names the campaign's own

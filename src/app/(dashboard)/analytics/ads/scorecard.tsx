@@ -107,7 +107,8 @@ function Kept({ w }: { w: ScorecardEntry }) {
 
 export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEntry[]; windowDays: number }) {
   const [open, setOpen] = useState<Record<string, boolean>>({})
-  const target = entries[0]?.show_rate_target ?? 0.4
+  const targets = Array.from(new Set(entries.map((e) => e.show_rate_target)))
+  const target = targets[0] ?? 0.4
   return (
     <div className="bg-white border border-gray-100 rounded-xl p-4 space-y-2">
       <div>
@@ -124,7 +125,7 @@ export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEn
               <th className={`${TH} text-left`}>Webinar</th>
               <th className={TH}>Registrants</th>
               <th className={TH}>Live attendees</th>
-              <th className={TH}>Show rate<span className="block normal-case tracking-normal text-gray-400">target {Math.round(target * 100)}% or more</span></th>
+              <th className={TH}>Show rate<span className="block normal-case tracking-normal text-gray-400">{targets.length > 1 ? targets.map((t) => `${Math.round(t * 100)}%`).join(' or ') + ' by campaign' : `target ${Math.round(target * 100)}% or more`}</span></th>
               <th className={TH}>Qualified leads (proposed)</th>
               <th className={TH}>Calls booked</th>
               <th className={TH}>Close rate</th>

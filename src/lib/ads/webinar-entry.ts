@@ -13,6 +13,7 @@ import {
   type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
   type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
 } from '@/lib/ads/roi'
+import { eventsForCampaign } from '@/lib/campaigns/attribute'
 
 const PAGE = 1000
 const MAX_ROWS = 50_000
@@ -69,7 +70,9 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
       if (w.adStart) q = q.gte('date', w.adStart)
       return q.order('id').range(a, b)
     })
-    const spend = webinarSpend(spendRows, ads, lastDate, w.adStart ?? null)
+    // a campaign that names its Meta campaign counts only that spend (two workshops can run in the same days)
+    const only = String((cfg as any)?.setting_value?.meta_campaign_match ?? '').trim().toLowerCase()
+    const spend = webinarSpend(only ? spendRows.filter((r) => String(r.campaign_name ?? '').toLowerCase().includes(only)) : spendRows, ads, lastDate, w.adStart ?? null)
 
     const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
       .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
@@ -88,11 +91,12 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
       contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
     }
     // registrants are contacts with a registration record, credited to the source of the earliest one
-    const touches = registrationTouches(contacts, attribution, events as (ScoreEvent & { source: string })[],
+    const mine = eventsForCampaign(events as (ScoreEvent & { source: string })[], w.key, w.otherMeetings ?? [])
+    const touches = registrationTouches(contacts, attribution, mine,
       { testEmails: readTestEmails((cfg as any)?.setting_value?.test_emails) })
-    const card = scorecard(contacts, touches, events, ads.attribution_window_days, spend, ads)
+    const card = scorecard(contacts, touches, mine, ads.attribution_window_days, spend, ads)
     const now = new Date()
-    const speed = speedToFirstCall(contacts, touches, events, calls, now)
+    const speed = speedToFirstCall(contacts, touches, mine, calls, now)
     const state = scoreState(card.row.registrants, card.row.attendees, startAt, now)
     return { ...head, start_at: startAt, state, webinar_spend: spend, speed, ...card }
   } catch (e) {

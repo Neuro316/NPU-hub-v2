@@ -24,7 +24,7 @@
 // by this step. A route listening on the New Lead stage or the marker tag holds this step only (salesHeldBy).
 //
 // Logs carry counts and codes only: never a name, an email or a registrant id.
-import { activeSettingsKey } from '@/lib/campaigns/active'
+import { activeSettingsKey, activeCampaignTag, scopedExternalId, campaignMeta } from '@/lib/campaigns/active'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   TAGS, SETTINGS_KEY, attendance, giveawayEligible, hookTags, isQualifiedLead, type HubCyySettings, type PipelineStageName,
@@ -133,7 +133,7 @@ export function planRegistrant(r: ZoomRegistrantRow, index: number, orgId: strin
   // a Zoom-direct registration is organic: hook:organic as a first touch only; a contact with a first touch gets no
   // hook:organic (signupTags), so a Klaviyo registrant also on the Zoom list keeps only their own hook
   const first = signupTags(hookTags('organic'), {}, !!f.attribution)
-  const want = Array.from(new Set([TAGS.campaign, ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
+  const want = Array.from(new Set([activeCampaignTag() ?? TAGS.campaign, ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
   const have = f.contact?.tags ?? []
   const tagsToAdd = f.contact ? want.filter((t) => !have.includes(t)) : []
   const create = f.contact ? null : {
@@ -153,7 +153,7 @@ export function planRegistrant(r: ZoomRegistrantRow, index: number, orgId: strin
   }
   // the registration record: one per registrant (zoom:<registrant id>), whatever touch came first
   const record = registrationRecord({
-    orgId, source: ZOOM_DIRECT_SOURCE, externalId: `zoom:${r.id}`, at, hook: 'organic', utmContent: null, extra: { meeting_id: meetingId },
+    orgId, source: ZOOM_DIRECT_SOURCE, externalId: scopedExternalId(`zoom:${r.id}`), at, hook: 'organic', utmContent: null, extra: { meeting_id: meetingId, ...campaignMeta() },
   })
   return {
     index, registrantId: r.id, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null,
@@ -238,7 +238,7 @@ export async function planRegistrantSync(db: SupabaseClient, orgId: string, meet
   }
   // registration records already in the org, by registrant id (one per registrant, whichever contact)
   const leads = new Map<string, ExistingLead>()
-  for (const ch of chunks(usable.map((r) => `zoom:${r.id}`), 200)) {
+  for (const ch of chunks(usable.map((r) => scopedExternalId(`zoom:${r.id}`)), 200)) {
     const ev = await db.from('ad_events').select('id, external_id, metadata').eq('org_id', orgId).eq('event', 'lead').in('external_id', ch)
     if (ev.error) throw fail('ad_events', ev.error)
     ;((ev.data ?? []) as any[]).forEach((r) => { if (!leads.has(String(r.external_id ?? ''))) leads.set(String(r.external_id ?? ''), { id: r.id, metadata: r.metadata }) })
@@ -251,7 +251,7 @@ export async function planRegistrantSync(db: SupabaseClient, orgId: string, meet
     const c = matched[i]
     return planRegistrant(r, i, orgId, {
       contact: c, attribution: c ? attr.get(c.id) ?? null : null, card: c ? cards.get(c.id) ?? null : null,
-      enrolled: enrolled.has(r.email), leadRecorded: leads.has(`zoom:${r.id}`), leadExisting: leads.get(`zoom:${r.id}`) ?? null,
+      enrolled: enrolled.has(r.email), leadRecorded: leads.has(scopedExternalId(`zoom:${r.id}`)), leadExisting: leads.get(scopedExternalId(`zoom:${r.id}`)) ?? null,
     }, meetingId, nowIso)
   })
   const blockedBy = listeningRoutes(await activeRouteKeys(db, orgId), Array.from(new Set(plans.flatMap((p) => p.tagsWritten))),
@@ -440,7 +440,7 @@ export interface ParticipantIndex {
 export function nameIndex(contacts: ContactSnap[]): Map<string, string[]> {
   const m = new Map<string, string[]>()
   for (const c of contacts) {
-    if (!(c.tags ?? []).includes(TAGS.campaign)) continue
+    if (!(c.tags ?? []).includes(activeCampaignTag() ?? TAGS.campaign)) continue
     const n = normName(`${c.first_name ?? ''} ${c.last_name ?? ''}`)
     if (!n) continue
     m.set(n, [...(m.get(n) ?? []), c.id])
@@ -724,7 +724,7 @@ export async function planParticipantImport(db: SupabaseClient, orgId: string, s
   // held: who the Sales step would place if no route listened (shown on the screen as held)
   const salesHeld = salesHeldBy.length ? people.filter((p) => planAttendee(p, factsOf(p.contactId), { ...base, sales: true }).sales).length : 0
   const blockedBy = listeningRoutes(routeKeys, [TAGS.giveawayEligible], ATTENDANCE_STAGES.map((n) => cyy.stages.get(n)!.id))
-  const registrants: Registrant[] = contacts.filter((c) => (c.tags ?? []).includes(TAGS.campaign))
+  const registrants: Registrant[] = contacts.filter((c) => (c.tags ?? []).includes(activeCampaignTag() ?? TAGS.campaign))
     .map((c) => ({ id: c.id, first_name: c.first_name ?? null, last_name: c.last_name ?? null, email: c.email ?? null }))
   const summary = { ...summariseParticipants(rows.length, skipped, plans, unmatched), salesHeld, notetakers: notetakers.length }
   return { plans, unmatched, summary, end, warnings, blockedBy, problem: null, registrants, stored, salesStageId, salesProblem, salesHeldBy, notetakers }

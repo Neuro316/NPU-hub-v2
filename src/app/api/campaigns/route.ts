@@ -2,7 +2,8 @@
 //   GET    the campaigns (with their routing settings) and the pipelines a new campaign may use.
 //   POST   create a campaign (planned): a hub_campaigns row and its own org_settings key hub_cmp_<key>. Never edits
 //          hub_cyy and never touches another campaign.
-//   PATCH  { key, action: 'complete' | 'reopen' }: complete freezes the scorecard snapshot; reopen clears it.
+//   PATCH  { key, action: 'activate' | 'complete' | 'reopen' }: complete freezes the scorecard snapshot; reopen clears it.
+//   PATCH  { action: 'assign', event_id, key }: files an unassigned sign-up under that campaign (lib/campaigns/assign.ts).
 // Service role through withStaff. When hub_271 is not applied the answer says so; nothing else is affected.
 import { NextRequest, NextResponse } from 'next/server'
 import { withStaff, forbidden } from '@/lib/api-guard'
@@ -12,6 +13,7 @@ import { SETTINGS_KEY } from '@/lib/ads/contract'
 import { loadCampaigns, DEFAULT_CAMPAIGN } from '@/lib/campaigns/campaigns'
 import { validateSetup, newCampaignSettings } from '@/lib/campaigns/setup'
 import { completeCampaign, reopenCampaign } from '@/lib/campaigns/entry'
+import { unassignedSignups, assignSignup } from '@/lib/campaigns/assign'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -29,13 +31,19 @@ export const GET = withStaff(async (_req: NextRequest, ctx) => {
   const settings = await settingsOf(ctx.db, list.campaigns.map((c) => c.settingsKey))
   const { data: pipes } = await ctx.db.from('pipelines').select('legacy_key, name').eq('org_id', NP_ORG).is('archived_at', null).order('name')
   const taken = new Set(list.campaigns.map((c) => c.pipelineKey))
+  const waiting = await unassignedSignups(ctx.db, NP_ORG)
+  const ids = Array.from(new Set(waiting.rows.map((r) => r.contact_id)))
+  const { data: people } = ids.length ? await ctx.db.from('contacts').select('id, first_name, last_name, email').in('id', ids) : { data: [] }
+  const who = new Map(((people ?? []) as any[]).map((p) => [p.id, p]))
   return NextResponse.json({
     source: list.source, reason: list.reason,
+    unassigned: waiting.rows.map((r) => { const p = who.get(r.contact_id); return { ...r, name: p ? [p.first_name, p.last_name].filter(Boolean).join(' ') : '', email: p?.email ?? '' } }),
+    unassigned_failed: waiting.failed,
     campaigns: list.campaigns.map((c) => {
       const s = (settings[c.settingsKey] ?? {}) as Record<string, unknown>
       return { key: c.key, label: c.label, status: c.status, event_at: c.eventAt, ad_start: c.adStart, ad_end: c.adEnd, pipeline_key: c.pipelineKey,
         settings_key: c.settingsKey, show_rate_target: c.showRateTarget, frozen_at: c.frozenAt, meeting_id: s.meeting_id ?? null,
-        meta_form_ids: s.meta_form_ids ?? [], klaviyo_list_ids: s.klaviyo_list_ids ?? [] }
+        meta_form_ids: s.meta_form_ids ?? [], klaviyo_list_ids: s.klaviyo_list_ids ?? [], workshop_date: s.workshop_date ?? null }
     }),
     pipelines: ((pipes ?? []) as any[]).filter((p) => p.legacy_key && !taken.has(p.legacy_key)).map((p) => ({ key: p.legacy_key, name: p.name })),
   })
@@ -66,8 +74,12 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
 
 export const PATCH = withStaff(async (req: NextRequest, ctx) => {
   if (!ctx.isSuperadmin) return forbidden(ONLY)
-  const body = (await req.json().catch(() => null)) as { key?: unknown; action?: unknown } | null
+  const body = (await req.json().catch(() => null)) as { key?: unknown; action?: unknown; event_id?: unknown } | null
   const key = typeof body?.key === 'string' ? body.key : ''
+  if (key && body?.action === 'assign' && typeof body.event_id === 'string') {
+    const r = await assignSignup(ctx.db, NP_ORG, body.event_id, key, ctx.userId)
+    return r.ok ? NextResponse.json({ ok: true, outcome: r.outcome }) : NextResponse.json({ error: r.error }, { status: 409 })
+  }
   if (!key || (body?.action !== 'complete' && body?.action !== 'reopen' && body?.action !== 'activate')) return NextResponse.json({ error: 'Send key and action (complete, reopen or activate).' }, { status: 400 })
   if (body.action === 'activate') {
     const { error } = await ctx.db.from('hub_campaigns').update({ status: 'active', updated_at: new Date().toISOString() }).eq('org_id', NP_ORG).eq('key', key).eq('status', 'planned')

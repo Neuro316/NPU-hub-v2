@@ -8,6 +8,7 @@ import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
+import { CampaignCompare, type Unassigned } from './compare'
 import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, HOOK_ROWS, type HubAds, type AdLine, type NoLeadFlag, type WorkbookDownloads } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
@@ -25,7 +26,7 @@ interface Run { started_at: string; finished_at: string | null; ok: boolean | nu
 interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
   /** the campaign in view, the campaigns compared (empty: one campaign), and every campaign for the dropdown (hub_271) */
-  campaign: string; compare: string[]; hub_campaigns: { key: string; label: string; status: string; event_at: string | null; frozen_at: string | null }[]
+  campaign: string; unassigned?: Unassigned; compare: string[]; hub_campaigns: { key: string; label: string; status: string; event_at: string | null; frozen_at: string | null }[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
   ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }; no_leads: NoLeadFlag[]
   workbook?: ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
@@ -357,6 +358,7 @@ export default function AdsDashboardPage() {
               </fieldset>
             </div>
           )}
+          <CampaignCompare entries={data.scorecard ?? []} unassigned={data.unassigned} />
           <WebinarScorecard entries={data.scorecard ?? []} windowDays={data.settings.attribution_window_days} />
 
           <BroadcastsSection block={data.broadcasts} onExport={() => exportCsv('broadcasts')} lastFile={lastFile} />

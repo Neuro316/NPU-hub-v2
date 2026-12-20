@@ -19,7 +19,7 @@
 // written and a lead is never refused because of a route. New contacts get their tags in the INSERT.
 //
 // Logs carry lead ids, form ids, counts and codes only: never a name, an email, a phone or an answer.
-import { activeSettingsKey } from '@/lib/campaigns/active'
+import { activeSettingsKey, activeCampaignTag, campaignMeta } from '@/lib/campaigns/active'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { last10 } from '@/lib/contacts/same-person'
@@ -304,7 +304,7 @@ export function planMetaLead(m: MappedLead, formName: string | null, form: Pick<
     // a record written before PR 139 gets its hook and form extras filled in; nothing else is written for a stored lead
     const leadFill = planFill(f.leadExisting, registrationRecord({
       orgId: ctx.orgId, source: META_LEAD_SOURCE, externalId: metaExternalId(lead.lead_id), at: lead.created_time || ctx.nowIso, hook: ad[0], utmContent: null,
-      extra: { form_id: formId, form_name: formName, platform: lead.platform, ad_name: lead.ad_name ?? null, adset_name: lead.adset_name ?? null, ...(cyy ? {} : { other_form: true }) },
+      extra: { form_id: formId, form_name: formName, platform: lead.platform, ad_name: lead.ad_name ?? null, adset_name: lead.adset_name ?? null, ...(cyy ? campaignMeta() : { other_form: true }) },
     }))
     if (leadFill) return { ...base, leadFill, duplicate: false }
   }
@@ -314,7 +314,7 @@ export function planMetaLead(m: MappedLead, formName: string | null, form: Pick<
   const q1 = qSlug(lead.q1), q2 = qSlug(lead.q2)
   // the sign-up's tags: first-touch tags for a contact with no first touch, else its own hook tags (registrations.ts)
   const first = signupTags(ad, { q1: q1 ?? undefined, q2: q2 ?? undefined }, f.hasAttribution)
-  const campaignTag = cyy ? TAGS.campaign : `${META_FORM_TAG_PREFIX}${formId}`
+  const campaignTag = cyy ? activeCampaignTag() ?? TAGS.campaign : `${META_FORM_TAG_PREFIX}${formId}`
   const want = Array.from(new Set([campaignTag, ...first, ...(f.enrolled ? [TAGS.existingClient] : [])]))
   const have = f.contact?.tags ?? []
   const missing = f.contact ? want.filter((t) => !have.includes(t)) : []
@@ -343,7 +343,7 @@ export function planMetaLead(m: MappedLead, formName: string | null, form: Pick<
     orgId: ctx.orgId, source: META_LEAD_SOURCE, externalId: metaExternalId(lead.lead_id), at, hook: ad[0], utmContent: null,
     extra: {
       form_id: formId, form_name: formName, platform: lead.platform, ad_name: lead.ad_name ?? null, adset_name: lead.adset_name ?? null,
-      ...(cyy ? {} : { other_form: true }),
+      ...(cyy ? campaignMeta() : { other_form: true }),
       ...(held.length ? { stage_move_skipped: held[0], held_back: { routes: held, tags: tagsHeld, card: placeHeld ? 'Registered' : null } } : {}),
     },
   })

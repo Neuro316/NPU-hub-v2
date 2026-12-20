@@ -21,7 +21,7 @@ export function useUrlParam(name: string): [string, (v: string | null) => void] 
   return [value, set]
 }
 
-const STATUS_NOTE: Record<string, string> = { active: '', planned: ' (planned)', completed: ' (completed)' }
+const STATUS_NOTE: Record<string, string> = { active: ' (active)', planned: ' (planned)', completed: ' (completed)' }
 
 export function CampaignSelect({ campaigns, value, onChange, id = 'campaign-select' }: { campaigns: CampaignOption[]; value: string; onChange: (key: string) => void; id?: string }) {
   if (campaigns.length < 2) return null
@@ -30,6 +30,7 @@ export function CampaignSelect({ campaigns, value, onChange, id = 'campaign-sele
       Campaign
       <select id={id} value={value} onChange={(e) => onChange(e.target.value)}
         className="border border-gray-200 rounded-lg px-2 py-1.5 text-xs text-np-dark bg-white">
+        <option value="all">All campaigns</option>
         {campaigns.map((c) => <option key={c.key} value={c.key}>{c.label}{STATUS_NOTE[c.status] ?? ''}</option>)}
       </select>
     </label>

@@ -735,6 +735,11 @@ export interface KlaviyoProfileRow {
    * logged, never sent to Meta.
    */
   cyy_question?: string | null
+  /** The workshop date the page signs up for (2026-12-30): the routing key while the list is shared (inbox 020). */
+  cyy_workshop?: string | null
+  cyy_stage?: string | null
+  cyy_stage_slug?: string | null
+  cyy_lead_event_id?: string | null
 }
 
 /**

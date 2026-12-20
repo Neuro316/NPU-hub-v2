@@ -20,9 +20,17 @@ interface Env { kind: 'nonprod' | 'production' | 'unknown'; ref: string }
 type Tab = 'klaviyo' | 'registrants' | 'attendance' | 'derive' | 'meta' | 'backfill'
 
 const post = async (url: string, body: unknown) => {
-  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  // /ads/import?campaign=<key> runs every tool on this page in that campaign; without it, Dec 15, as before
+  const campaign = new URLSearchParams(window.location.search).get('campaign')
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(campaign ? { campaign, ...(body as object) } : body) })
   const data = await res.json().catch(() => ({ error: 'The server did not answer. Try again.' }))
   return { ok: res.ok, data: data as any }
+}
+
+const CampaignNote = () => {
+  const [key, setKey] = useState('')
+  useEffect(() => { setKey(new URLSearchParams(window.location.search).get('campaign') ?? '') }, [])
+  return <strong>{key ? `Running for campaign ${key}.` : 'Running for Choose Your Year, Dec 15. For another campaign add ?campaign=<key> to the address.'}</strong>
 }
 
 const Counts = ({ title, counts }: { title: string; counts: Record<string, number> }) => {
@@ -273,7 +281,7 @@ export default function ImportPage() {
       <div>
         <h1 className="text-xl font-semibold text-gray-900 flex items-center gap-2"><FileSpreadsheet className="w-5 h-5" /> Choose Your Year imports</h1>
         <p className="text-sm text-gray-600 mt-1">
-          Run them in this order: the Klaviyo list, then the Zoom registrants, then after the meeting the Zoom attendance. Each previews first; nothing is saved until you click.
+          <CampaignNote /> Run them in this order: the Klaviyo list, then the Zoom registrants, then after the meeting the Zoom attendance. Each previews first; nothing is saved until you click.
           The Hub never emails or texts these contacts for this event, and no import enrolls anyone in a campaign.
         </p>
       </div>

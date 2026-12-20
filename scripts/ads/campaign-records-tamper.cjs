@@ -10,9 +10,9 @@
 //   C_DEFAULT      the built-in fallback campaign is Dec 15 exactly as roi.ts WEBINARS and contract.ts name it
 //   C_FALLBACK     table missing, any read error, a thrown read, no rows or no usable rows: a sign-up still resolves,
 //                  to Dec 15 (hub_cyy, pipeline-cyy-dec15), and nothing throws
-//   C_NOMATCH      a sign-up that names no campaign, or one nobody owns, is Dec 15, never another campaign
+//   C_NOMATCH      while Dec 15 is the only campaign not completed, a sign-up naming none or nobody's is Dec 15
 //   C_ROUTE        a form id, a Zoom meeting id, a Klaviyo list id, a utm_campaign or a campaign key reaches that campaign
-//   C_AMBIG        a form that two campaigns list reaches neither: nobody is guessed, it takes Dec 15
+//   C_AMBIG        a meeting that two campaigns list reaches neither by guess: the reason says ambiguous
 //   C_KILL         the kill switch (hub_campaigns enabled false) sends everything to Dec 15 even with the table full
 //   C_SETTINGS     inside a campaign the Choose Your Year settings are that campaign's key; outside, hub_cyy
 //   C_PIPELINE     inside a campaign the pipeline is that campaign's (stages found by name); outside, Dec 15's
@@ -26,7 +26,17 @@
 //   C_FROZEN       a completed campaign shows its snapshot, not today's numbers
 //   C_FREEZE_GUARD a campaign whose scorecard is unavailable is never frozen
 //   C_CURRENT      the current campaign is the active one with the nearest event; none active: the latest completed
-//   C_ORDER        the dropdown lists active first, then planned, then completed newest first
+//   C_ORDER        the dropdown lists the newest event first
+//   C_KEY          (inbox 018 a) a Dec 15 registrant signing up again gets a second record under the later campaign
+//   C_TAG          (018 b) that sign-up is tagged with its own campaign, never Dec 15's tag
+//   C_ANSWERS      (018 c, d) the webhook keeps cyy_workshop, stage, prep and answers, on that campaign's record
+//   C_WORKSHOP     (020) cyy_workshop decides before utm_campaign; the shared list Ry8nWX never decides
+//   C_UNASSIGNED   (019) with campaigns side by side, a sign-up nobody can place is Unassigned, never Dec 15; so is one
+//                  naming another workshop when the campaigns cannot be read or only Dec 15 is open
+//   C_UNFILED      an unassigned sign-up gets no campaign tag and no card, and its record says it is unassigned
+//   C_TEXT         (018 f) an unassigned sign-up enrolls in no text campaign, though hub_cyy names one
+//   C_SCOPE        a repeat registrant's later sign-up and booking count for the later campaign only
+//   C_IMPORT_OTHER a staff import of the shared list leaves another workshop's rows alone
 //   C_SETUP_ADSTART the setup form refuses a campaign with no ads start date
 //   C_SETUP_COLLIDE the setup form refuses a pipeline, Zoom meeting, form or list another campaign owns
 //   C_SETUP_SETTINGS a new campaign's settings carry none of Dec 15's per-event values
@@ -37,6 +47,15 @@
 // Selectors and the checks each must turn red (declared here, before the run):
 //   fb-throws        a table read error throws                                        {C_FALLBACK}
 //   nomatch-first    a sign-up nobody owns takes the first campaign listed            {C_NOMATCH}
+//   key-perperson    the registration id stays per person                             {C_KEY}
+//   tag-const        every campaign tags Choose Your Year Dec 15                      {C_TAG}
+//   csv-drops        the webhook drops the prep fields                                {C_ANSWERS}
+//   workshop-ignored cyy_workshop is not read for routing                             {C_WORKSHOP}
+//   fallback-dec15   an unplaced sign-up is Dec 15 even with campaigns side by side   {C_UNASSIGNED}
+//   unassigned-card  an unassigned sign-up is placed on a board                       {C_UNFILED}
+//   unassigned-texts an unassigned sign-up is enrolled by hub_cyy                     {C_TEXT}
+//   scope-off        every campaign counts every row                                  {C_SCOPE}
+//   import-all       a staff import takes every row                                   {C_IMPORT_OTHER}
 //   guess-ambiguous  an ambiguous sign-up takes the first match                       {C_AMBIG}
 //   kill-ignored     the kill switch is not read                                      {C_KILL}
 //   form-ignored     a Meta form id never matches                                     {C_ROUTE}
@@ -50,7 +69,7 @@
 //   frozen-ignored   a completed campaign is read live                                {C_FROZEN}
 //   freeze-failure   an unavailable scorecard is frozen anyway                         {C_FREEZE_GUARD}
 //   current-wrong    a planned campaign can be the current one                        {C_CURRENT}
-//   order-wrong      completed campaigns are listed first                             {C_ORDER}
+//   order-wrong      the oldest event is listed first                                 {C_ORDER}
 //   adstart-optional the form accepts no ads start                                    {C_SETUP_ADSTART}
 //   collide-ignored  the form accepts a Zoom meeting another campaign owns            {C_SETUP_COLLIDE}
 //   settings-copy    a new campaign copies Dec 15's meeting id and start              {C_SETUP_SETTINGS}
@@ -62,15 +81,15 @@
 //   unwrap-cron-reg  the registrant cron no longer visits each campaign               {C_WIRE_CRON_REG}
 //   unwrap-cron-ev   the derivation cron no longer visits each campaign               {C_WIRE_CRON_EV}
 //   unwrap-staff     the staff tools no longer take a campaign                        {C_WIRE_STAFF}
-// TAMPER=1 reddens the sum (28 checks across 27 selectors; pipeline-const declares two).
+// TAMPER=1 reddens the sum (37 checks across 36 selectors; pipeline-const declares two).
 const fs = require('fs'), path = require('path'), os = require('os')
 const ts = require('typescript')
 const H = require('../agent/lib/harness.cjs')
 
 const CT = 'lib/ads/contract.ts', KI = 'lib/ads/klaviyo-import.ts', LS = 'lib/pipelines/live-show.ts', ZI = 'lib/ads/zoom-import.ts', CE = 'lib/ads/cyy-sms-enroll.ts'
 const CP = 'lib/campaigns/campaigns.ts', AC = 'lib/campaigns/active.ts', EN = 'lib/campaigns/entry.ts', SU = 'lib/campaigns/setup.ts'
-const ROI = 'lib/ads/roi.ts', WE = 'lib/ads/webinar-entry.ts'
-const FILES = [CT, KI, LS, ZI, CE, CP, AC, EN, SU, ROI, WE, 'lib/ads/spend.ts', 'lib/notify/rules.ts', 'lib/ads/registrations.ts', 'lib/ads/meta.ts', 'lib/ads/meta-leads.ts', 'lib/ads/booking-events.ts',
+const ROI = 'lib/ads/roi.ts', WE = 'lib/ads/webinar-entry.ts', AT = 'lib/campaigns/attribute.ts', WH = 'lib/ads/klaviyo-webhook.ts'
+const FILES = [CT, KI, LS, ZI, CE, CP, AC, EN, SU, ROI, WE, AT, 'lib/ads/spend.ts', 'lib/notify/rules.ts', 'lib/ads/registrations.ts', 'lib/ads/meta.ts', 'lib/ads/meta-leads.ts', 'lib/ads/booking-events.ts',
   'lib/ads/call-tasks.ts', 'lib/ads/workbook.ts', 'lib/ads/registrant-feed.ts', 'lib/ads/zoom.ts', 'lib/ads/zoom-match.ts', 'lib/ads/klaviyo-webhook.ts', 'lib/marketing/lead-capture.ts',
   'lib/marketing/submitted-phone.ts', 'lib/pipelines/positions.ts', 'lib/contacts/same-person.ts', 'lib/contacts/match.ts', 'lib/phone.ts', 'lib/actor.ts', 'lib/ads/booking-attribution.ts', 'lib/bookings/sync.ts',
   'lib/bookings/placement.ts', 'lib/lifecycle/rules.ts', 'lib/marketing/contact-country.ts', 'lib/marketing/opt-out-default.ts', 'lib/bookings/attendance.ts', 'lib/ads/call-attendance.ts', 'lib/metrics/test-filter.ts',
@@ -83,10 +102,19 @@ const TEXTS = [R_WEBHOOK, R_META, R_EVENTS, R_CREG, R_CEV, ...R_STAFF]
 const TAMPERS = {
   'fb-throws': [[CP, "    if (rows.error) return FALLBACK(rows.error.code === '42P01' || rows.error.code === 'PGRST205' ? 'table_missing' : 'read_error')\n", "    if (rows.error) throw new Error('read')\n"],
     [CP, "  } catch {\n    return FALLBACK('read_error')\n  }", "  } catch (e) {\n    throw e\n  }"]],
-  'nomatch-first': [[CP, "return { campaign: defaultOf(list), reason: hit.length ? 'ambiguous' : 'no_match' }", "return { campaign: hit.length ? defaultOf(list) : list[0], reason: hit.length ? 'ambiguous' : 'no_match' }"]],
+  'nomatch-first': [[CP, 'return { campaign: defaultOf(list), reason: why }', 'return { campaign: hit.length ? defaultOf(list) : list[0], reason: why }']],
+  'key-perperson': [[AC, "externalId.replace(/^([a-z]+):/, `$1:${k}:`)", 'externalId']],
+  'tag-const': [[AC, "return String(c.label ?? c.key).replace(/,/g, '').replace(/\\s+/g, ' ').trim()", 'return TAGS.campaign']],
+  'csv-drops': [[WH, "    if (isPrepHeader(k)) { prep.set(k.trim(), asText(v)); continue }\n", '']],
+  'workshop-ignored': [[CP, "    (c) => !!workshopDay(hint.workshop) && workshopDateOf(c, s(c)) === workshopDay(hint.workshop),\n", '']],
+  'fallback-dec15': [[CP, 'if (alone && !namesAnother(hint)) return', 'if (true) return']],
+  'unassigned-card': [[KI, "place: activeCampaignKey() !== UNASSIGNED_KEY && forwardMove", 'place: forwardMove']],
+  'unassigned-texts': [[CE, "    if (activeCampaignKey() === UNASSIGNED_KEY) return { skip: 'no_setting' }\n", '']],
+  'scope-off': [[AT, "  const regs = registrationsByContact(events)\n", "  if (events) return events.slice()\n  const regs = registrationsByContact(events)\n"]],
+  'import-all': [[KI, '  if (opts.ownRowsOnly) {', '  if (false) {']],
   'guess-ambiguous': [[CP, '  if (hit.length === 1) return { campaign: hit[0], reason: \'matched\' }', '  if (hit.length >= 1) return { campaign: hit[0], reason: \'matched\' }']],
   'kill-ignored': [[CP, "    if (!sw.error && campaignsDisabled((sw.data as any)?.setting_value)) return FALLBACK('kill_switch')\n", '']],
-  'form-ignored': [[CP, "    if (lower(hint.formId) && listOf(s.meta_form_ids).includes(lower(hint.formId))) return true\n", '']],
+  'form-ignored': [[CP, '(!!lower(hint.formId) && listOf(s(c).meta_form_ids).includes(lower(hint.formId)))', 'false']],
   'settings-const': [[ZI, ".eq('setting_key', activeSettingsKey()).maybeSingle()\n  if (error) throw fail('org_settings', error)\n  const v =", ".eq('setting_key', SETTINGS_KEY).maybeSingle()\n  if (error) throw fail('org_settings', error)\n  const v ="]],
   'pipeline-const': [[LS, 'pipelineKey: string = activePipelineKey()', 'pipelineKey: string = PIPELINE_ID']],
   'import-const': [[KI, ".eq('setting_key', activeSettingsKey()).maybeSingle()\n  if (sErr) throw fail('org_settings', sErr)\n  const cfg", ".eq('setting_key', SETTINGS_KEY).maybeSingle()\n  if (sErr) throw fail('org_settings', sErr)\n  const cfg"]],
@@ -97,13 +125,13 @@ const TAMPERS = {
   'frozen-ignored': [[EN, "if (c.status === 'completed' && c.frozenAt && isEntry(c.snapshot)) {", 'if (false) {']],
   'freeze-failure': [[EN, "  if (entry.state === 'unavailable') return { ok: false, error: 'unavailable', detail: entry.reason }\n", '']],
   'current-wrong': [[CP, "  const active = list.filter((c) => c.status === 'active')\n  if (active.length) return byDist(active)", "  const active = list.filter((c) => c.status !== 'completed')\n  if (active.length) return byDist(active)"]],
-  'order-wrong': [[CP, 'const rank = { active: 0, planned: 1, completed: 2 } as const', 'const rank = { active: 2, planned: 1, completed: 0 } as const']],
+  'order-wrong': [[CP, 't(b) - t(a) || a.key', 't(a) - t(b) || a.key']],
   'adstart-optional': [[SU, "  if (!DATE.test(adStart)) return bad('The ads start date is required", "  if (false) return bad('The ads start date is required"]],
   'collide-ignored': [[SU, "    if (meeting && String(s.meeting_id ?? '') === meeting) return bad(", "    if (false) return bad("]],
   'settings-copy': [[SU, "!(EVENT_FIELDS as readonly string[]).includes(k)", 'true']],
   'fixed-offset': [[SU, "const off = offsetAt(utc) / 60000", 'const off = -300']],
   'default-drift': [[CP, "label: 'Choose Your Year, Dec 15', kind: 'webinar', pipelineKey: PIPELINE_ID", "label: 'Choose Your Year Dec 15', kind: 'webinar', pipelineKey: PIPELINE_ID"]],
-  'unwrap-webhook': [[R_WEBHOOK, 'return await inCampaign(db, orgId, hint, TAG, async () => {', 'return await (async (_a, _b, _c, _d, f) => f())(db, orgId, hint, TAG, async () => {']],
+  'unwrap-webhook': [[R_WEBHOOK, 'return await inCampaign(db, orgId, hint, TAG, async (resolved) => {', 'return await (async (_a, _b, _c, _d, f) => f({}))(db, orgId, hint, TAG, async (resolved) => {']],
   'unwrap-meta': [[R_META, 'const res = await runInCampaign(g.camp, async (): Promise<Response | null> => {', 'const res = await (async (_c, f) => f())(g.camp, async (): Promise<Response | null> => {']],
   'unwrap-events': [[R_EVENTS, "? await inCampaign(db, org.orgId, { utmCampaign: ev.utm_campaign }, '[events-intake]', () => handleBookingEvent(db, ev))", '? await handleBookingEvent(db, ev)']],
   'unwrap-cron-reg': [[R_CREG, 'const runs = await eachPullCampaign(db, orgId, async () => {', 'const runs = await (async (_a, _b, f) => [{ key: "x", ok: true, value: await f() }])(db, orgId, async () => {']],
@@ -118,6 +146,8 @@ const RED_OF = {
   'settings-copy': ['C_SETUP_SETTINGS'], 'fixed-offset': ['C_SETUP_TIME'], 'default-drift': ['C_DEFAULT'],
   'unwrap-webhook': ['C_WIRE_WEBHOOK'], 'unwrap-meta': ['C_WIRE_META'], 'unwrap-events': ['C_WIRE_EVENTS'], 'unwrap-cron-reg': ['C_WIRE_CRON_REG'],
   'unwrap-cron-ev': ['C_WIRE_CRON_EV'], 'unwrap-staff': ['C_WIRE_STAFF'],
+  'key-perperson': ['C_KEY'], 'tag-const': ['C_TAG'], 'csv-drops': ['C_ANSWERS'], 'workshop-ignored': ['C_WORKSHOP'], 'fallback-dec15': ['C_UNASSIGNED'],
+  'unassigned-card': ['C_UNFILED'], 'unassigned-texts': ['C_TEXT'], 'scope-off': ['C_SCOPE'], 'import-all': ['C_IMPORT_OTHER'],
 }
 
 const active = H.selectors(TAMPERS)
@@ -143,7 +173,7 @@ const TEXT = {}
 for (const rel of TEXTS) TEXT[rel] = apply(rel, fs.readFileSync(path.join(H.ROOT, rel), 'utf8').replace(/\r\n/g, '\n'))
 for (const t of active) if (hits[t] < TAMPERS[t].length) { console.error(`dead anchor: ${t} matched ${hits[t]} of ${TAMPERS[t].length}`); process.exit(2) }
 const load = H.install(out, { '@/lib/crm-server': { findContactByPhoneNormalized: async () => null }, '@/lib/supabase': { createAdminSupabase: () => null } })
-const C = load(CP), A = load(AC), E = load(EN), S = load(SU), RO = load(ROI), WEm = load(WE), K = load(KI), Z = load(ZI), L = load(LS), P = load('lib/pipelines/positions.ts'), CEm = load(CE), CTm = load(CT)
+const C = load(CP), A = load(AC), E = load(EN), S = load(SU), RO = load(ROI), WEm = load(WE), K = load(KI), Z = load(ZI), L = load(LS), P = load('lib/pipelines/positions.ts'), CEm = load(CE), CTm = load(CT), ATm = load(AT), WHm = load(WH)
 
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
@@ -209,7 +239,8 @@ const readKeys = (db) => db.calls.filter((c) => c.table === 'org_settings').flat
   }
   // ── C_NOMATCH ──
   {
-    const a = await C.resolveCampaign(mkdb(), ORG, { formId: 'UNKNOWN' }), b = await C.resolveCampaign(mkdb(), ORG, {}), c = await C.resolveCampaign(mkdb(), ORG, { meetingId: '999999999' })
+    const db = () => mkdb({ campaigns: [{ ...R29, status: 'completed' }, R15] })
+    const a = await C.resolveCampaign(db(), ORG, { formId: 'UNKNOWN' }), b = await C.resolveCampaign(db(), ORG, {}), c = await C.resolveCampaign(db(), ORG, { meetingId: '999999999' })
     check('C_NOMATCH', [a, b, c].every(isDefault), { a: a.campaign.key, b: b.campaign.key, c: c.campaign.key })
   }
   // ── C_ROUTE ──
@@ -223,7 +254,7 @@ const readKeys = (db) => db.calls.filter((c) => c.table === 'org_settings').flat
   {
     const both = [{ org_id: ORG, setting_key: 'hub_cyy', setting_value: { ...SET15, meeting_id: '33333333333' } }, { org_id: ORG, setting_key: 'hub_cmp_cyy_dec29', setting_value: { ...SET29, meeting_id: '33333333333' } }]
     const r = await C.resolveCampaign(mkdb({ settings: both, campaigns: [R29, R15] }), ORG, { meetingId: '33333333333' })
-    check('C_AMBIG', isDefault(r) && r.reason === 'ambiguous', { key: r.campaign.key, reason: r.reason })
+    check('C_AMBIG', r.campaign.key !== 'cyy_dec29' && (r.why || r.reason) === 'ambiguous', { key: r.campaign.key, reason: r.reason, why: r.why })
   }
   // ── C_KILL ──
   {
@@ -347,9 +378,8 @@ const readKeys = (db) => db.calls.filter((c) => c.table === 'org_settings').flat
     }
     check('C_CURRENT', got.nearest === 'cyy_dec29' && got.early === 'cyy_dec15' && got.plannedNotCurrent === 'cyy_dec15' && got.afterComplete === 'cyy_dec29' && got.noneActive === 'cyy_dec15'
       && got.choose === 'cyy_dec15' && got.chooseUnknown === 'cyy_dec29' && got.compare === 'cyy_dec29,cyy_dec15', got)
-    const order = C.dropdownOrder([d08, d15('completed'), d29('active')], T('2026-12-24T12:00:00Z')).map((x) => x.key)
-    const order2 = C.dropdownOrder([d08, d29('planned'), d15('active')], T('2026-12-17T12:00:00Z')).map((x) => x.key)
-    check('C_ORDER', order.join() === 'cyy_dec29,cyy_dec15,cyy_dec08' && order2.join() === 'cyy_dec15,cyy_dec29,cyy_dec08', { order, order2 })
+    const order = C.dropdownOrder([d08, d15('completed'), d29('active')]).map((x) => x.key)
+    check('C_ORDER', order.join() === 'cyy_dec29,cyy_dec15,cyy_dec08', { order })
   }
   // ── the setup form ──
   {
@@ -367,6 +397,73 @@ const readKeys = (db) => db.calls.filter((c) => c.table === 'org_settings').flat
       && JSON.stringify(ns.meta_form_ids) === '["F29"]' && JSON.stringify(ns.klaviyo_list_ids) === '["L29"]' && ns.call_assignee_email === 'x@example.com' && ns.workbook_notice_text === 'words', ns)
     check('C_SETUP_TIME', S.nyIso('2026-12-29', '12:00') === '2026-12-29T12:00:00-05:00' && S.nyIso('2026-07-15', '12:00') === '2026-07-15T12:00:00-04:00' && S.nyIso('2026-02-30', '12:00') === null && good.ok && good.row.settings_key === 'hub_cmp_cyy_dec29' && good.row.show_rate_target === 0.4,
       { dec: S.nyIso('2026-12-29', '12:00'), jul: S.nyIso('2026-07-15', '12:00'), bad: S.nyIso('2026-02-30', '12:00') })
+  }
+  // ── the later campaign's sign-up (inbox 018, 019, 020) ──
+  const REF29 = { key: 'cyy_dec29', label: 'Choose Your Year, Dec 29', settingsKey: 'hub_cmp_cyy_dec29', pipelineKey: 'pipeline-cyy-dec29', eventAt: '2026-12-29T12:00:00-05:00' }
+  const signup = async (camp, csv, opts) => {
+    const db = mkdb({ data: {
+      contacts: [{ id: 'C1', org_id: ORG, email: 'p@example.com', tags: ['Choose Your Year Dec 15'], created_at: '2026-12-01T00:00:00Z' }],
+      contact_attribution: [{ contact_id: 'C1', org_id: ORG }],
+      ad_events: [{ id: 'E15', org_id: ORG, contact_id: 'C1', event: 'lead', external_id: 'klaviyo:p1', metadata: { hook: 'H0' } }],
+    } })
+    const go = async () => { const plan = await K.planImport(db, ORG, csv, new Date('2026-12-27T16:00:00Z'), opts); if (!plan.problem) await K.writeImport(db, ORG, plan, null); return plan }
+    const r = await nothrow(() => (camp ? A.runInCampaign(camp, go) : go()))
+    const ins = db.calls.filter((c) => c.table === 'ad_events').flatMap((c) => c.ops.filter((o) => o[0] === 'insert').map((o) => o[1][0]))
+    const tags = db.calls.filter((c) => c.table === 'contacts').flatMap((c) => c.ops.filter((o) => o[0] === 'update' || o[0] === 'insert').flatMap((o) => o[1][0].tags || []))
+    return { r, ins, tags, placed: db.calls.filter((c) => c.rpc === 'hub_pipeline_place').length }
+  }
+  {
+    const body = { email: 'p@example.com', profile_id: 'p1', cyy_workshop: '2026-12-29', cyy_stage: 'Stuck', cyy_q2_slug: 'ready_now', cyy_utm_campaign: 'cyy_dec29', cyy_prep_goal: 'sleep', cyy_registered_at: '2026-12-27T15:00:00.000Z' }
+    const m = WHm.webhookCsv(body)
+    const s29 = await signup(REF29, m.csv)
+    const lead = s29.ins[0] || {}
+    check('C_KEY', !s29.r.threw && s29.ins.length === 1 && lead.external_id === 'klaviyo:cyy_dec29:p1', { ids: s29.ins.map((x) => x.external_id), e: s29.r.e })
+    check('C_TAG', s29.tags.includes('Choose Your Year Dec 29') && s29.tags.filter((t) => t === 'Choose Your Year Dec 29').length >= 1, { tags: s29.tags })
+    const fresh = await signup(REF29, WHm.webhookCsv({ ...body, profile_id: 'p2' }).csv)
+    const fm = (fresh.ins[0] || {}).metadata || {}
+    check('C_ANSWERS', fm.campaign === 'cyy_dec29' && fm.workshop === '2026-12-29' && fm.stage === 'Stuck' && fm.q2 === 'ready-now' && fm.utm_campaign === 'cyy_dec29' && !!fm.prep && fm.prep.cyy_prep_goal === 'sleep', fm)
+    const un = await signup({ ...C.UNASSIGNED_CAMPAIGN }, WHm.webhookCsv({ ...body, profile_id: 'p3' }).csv)
+    const um = (un.ins[0] || {}).metadata || {}
+    check('C_UNFILED', !un.r.threw && um.campaign === 'unassigned' && un.placed === 0 && !un.tags.some((t) => /Dec 29/.test(t)), { placed: un.placed, campaign: um.campaign, e: un.r.e })
+  }
+  {
+    const listed = [{ org_id: ORG, setting_key: 'hub_cyy', setting_value: { ...SET15, klaviyo_list_ids: ['Ry8nWX'] } }, { org_id: ORG, setting_key: 'hub_cmp_cyy_dec29', setting_value: SET29 }]
+    const k = async (h) => (await C.resolveCampaign(mkdb({ settings: listed }), ORG, h)).campaign.key
+    const byList = await C.resolveCampaign(mkdb({ settings: listed }), ORG, { listId: 'Ry8nWX' })
+    const got = { workshopFirst: await k({ workshop: '2026-12-29', utmCampaign: 'cyy_dec15' }), utmSecond: await k({ utmCampaign: 'cyy_dec29' }), list: byList.reason }
+    check('C_WORKSHOP', got.workshopFirst === 'cyy_dec29' && got.utmSecond === 'cyy_dec29' && got.list !== 'matched', got)
+  }
+  {
+    const settingsDown = () => H.stubDb({}, { table: (t, ops, mode) => (t === 'hub_campaigns' ? { data: [R29, R15], error: null }
+      : ops.some((o) => o[0] === 'in') ? { data: null, error: { code: 'XX000' } } : { data: mode === 'maybeSingle' ? null : [], error: null }) })
+    const k = async (db, h) => (await C.resolveCampaign(db, ORG, h)).campaign.key
+    const got = {
+      none: await k(mkdb(), {}), nobody: await k(mkdb(), { utmCampaign: 'newsletter' }),
+      only15: await k(mkdb({ campaigns: [R15] }), { workshop: '2026-12-29' }), unreadable: await k(settingsDown(), { utmCampaign: 'cyy_dec29' }),
+    }
+    check('C_UNASSIGNED', Object.values(got).every((x) => x === 'unassigned'), got)
+  }
+  {
+    const db = mkdb({ data: { funnel_campaigns: [{ id: U15, org_id: ORG, status: 'active', live_enabled: true }], contacts: [{ id: 'C1', email: 'a@example.com', tags: [] }] } })
+    const enroller = CEm.cyySmsEnroller(db, ORG)
+    const r = await nothrow(() => A.runInCampaign(C.UNASSIGNED_CAMPAIGN, () => enroller('C1')))
+    check('C_TEXT', !r.threw && !db.calls.some((c) => c.rpc === 'enroll'), { v: r.v })
+  }
+  {
+    const ev = [
+      { contact_id: 'C1', event: 'lead', at: '2026-12-01T12:00:00Z', metadata: {} },
+      { contact_id: 'C1', event: 'lead', at: '2026-12-27T12:00:00Z', metadata: { campaign: 'cyy_dec29' } },
+      { contact_id: 'C1', event: 'attended', at: '2026-12-15T17:00:00Z', external_id: 'zoom:11111111111', metadata: {} },
+      { contact_id: 'C1', event: 'booked', at: '2026-12-28T12:00:00Z', external_id: 'booking:1', metadata: {} },
+    ]
+    const seen = (key, others) => ATm.eventsForCampaign(ev, key, others).map((e) => `${e.event}@${e.at.slice(5, 10)}`).join()
+    const got = { d15: seen('cyy_dec15', ['22222222222']), d29: seen('cyy_dec29', ['11111111111']) }
+    check('C_SCOPE', got.d15 === 'lead@12-01,attended@12-15' && got.d29 === 'lead@12-27,booked@12-28', got)
+  }
+  {
+    const csv = 'email,cyy_workshop\nold@example.com,\nnew@example.com,2026-12-29\n'
+    const s = await signup(null, csv, { ownRowsOnly: true })
+    check('C_IMPORT_OTHER', !s.r.threw && s.r.v.plans.length === 1 && s.r.v.read.skipped.some((x) => x.reason === 'other_workshop'), { plans: s.r.v && s.r.v.plans.length, e: s.r.e })
   }
   // ── wiring, read as text ──
   const has = (rel, s) => TEXT[rel].includes(s)

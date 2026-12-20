@@ -489,6 +489,8 @@ export interface Webinar {
   adStart?: string | null
   /** last day of the spend window (hub_campaigns.ad_end); absent or null: the New York date of start_at */
   adEnd?: string | null
+  /** the Zoom meeting ids of the other campaigns: their attendance never counts here */
+  otherMeetings?: string[]
 }
 export const WEBINARS: readonly Webinar[] = [
   { key: 'cyy_dec15', label: 'Choose Your Year, Dec 15', pipelineKey: 'pipeline-cyy-dec15', settingsKey: 'hub_cyy', showRateTarget: 0.4 },

@@ -4,16 +4,18 @@
 // current campaign.
 //
 // FALLBACK (inbox 016 B3, live lead paths): every function that touches the database NEVER throws and NEVER drops a
-// sign-up. When the table is missing (hub_271 not applied yet), unreadable, switched off (org_settings hub_campaigns
-// {"enabled": false}, the kill switch), has no rows, or has no row that matches the sign-up, the answer is
-// DEFAULT_CAMPAIGN: Choose Your Year Dec 15, settings key hub_cyy, pipeline-cyy-dec15, exactly today's behaviour.
+// sign-up. When the table is missing, unreadable, switched off (org_settings hub_campaigns {"enabled": false}, the kill
+// switch) or empty, or when Dec 15 is the only campaign not completed, a sign-up nobody owns is DEFAULT_CAMPAIGN: Choose
+// Your Year Dec 15, settings key hub_cyy, pipeline-cyy-dec15. Once another campaign runs beside it, a sign-up that
+// matches none or more than one is UNASSIGNED instead (inbox 019 point 4), and so is one that names another workshop.
 //
-// Routing facts stay in each campaign's own org_settings key (hub_cyy-shaped): meeting_id (Zoom), meta_form_ids (Meta
-// instant forms), klaviyo_list_ids (Klaviyo list ids, new). A sign-up matches a campaign by its key (campaign_key or
-// utm_campaign), a form id, a Zoom meeting id or a list id. Two matches is a configuration error: nobody is guessed,
-// the sign-up takes the default and the reason says "ambiguous".
+// Routing facts stay in each campaign's own org_settings key (hub_cyy-shaped): workshop_date (else the event's New York
+// date), meeting_id (Zoom), meta_form_ids (Meta instant forms), klaviyo_list_ids. Order: an explicit campaign_key, then
+// the sign-up's cyy_workshop date, then utm_campaign, then a form, meeting or list id (inbox 020). The shared Klaviyo
+// list Ry8nWX never identifies a workshop. Two matches in the deciding step: nobody is guessed.
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { PIPELINE_ID, SETTINGS_KEY } from '@/lib/ads/contract'
+import { PIPELINE_ID, SETTINGS_KEY, KLAVIYO_LIST_ID } from '@/lib/ads/contract'
+import { UNASSIGNED_KEY } from '@/lib/campaigns/active'
 
 export type CampaignStatus = 'planned' | 'active' | 'completed'
 
@@ -92,9 +94,11 @@ export async function loadCampaigns(db: SupabaseClient, orgId: string): Promise<
   }
 }
 
-/** What a sign-up carries that names its campaign. Every field is optional; none at all means the default. */
+/** What a sign-up carries that names its campaign. Every field is optional. */
 export interface CampaignHint {
   campaignKey?: string | null
+  /** the sign-up page's cyy_workshop: the workshop date, YYYY-MM-DD */
+  workshop?: string | null
   utmCampaign?: string | null
   /** Meta instant form id */
   formId?: string | null
@@ -105,53 +109,80 @@ export interface CampaignHint {
 }
 
 const lower = (v: unknown) => String(v ?? '').trim().toLowerCase()
-const hasHint = (h: CampaignHint) => !!(lower(h.campaignKey) || lower(h.utmCampaign) || lower(h.formId) || lower(h.meetingId) || lower(h.listId))
 const listOf = (v: unknown): string[] => (Array.isArray(v) ? v.map((x) => lower(x)).filter(Boolean) : [])
+/** Dec 15's workshop date when its settings do not name one (hub_cyy is never edited). */
+export const FIRST_WORKSHOP_DATE = '2026-12-15'
+export const workshopDay = (v: unknown): string => /^\d{4}-\d{2}-\d{2}/.exec(lower(v))?.[0] ?? ''
+const nyDate = (iso: string | null) => (iso && Number.isFinite(Date.parse(iso)) ? new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso)) : '')
 
-/** Pure: the campaigns this hint names, given each campaign's settings (by settings key). */
-export function matches(list: readonly Campaign[], settingsByKey: Readonly<Record<string, unknown>>, hint: CampaignHint): Campaign[] {
-  return list.filter((c) => {
-    const s = isObj(settingsByKey[c.settingsKey]) ? (settingsByKey[c.settingsKey] as Record<string, unknown>) : {}
-    if (lower(hint.campaignKey) && lower(hint.campaignKey) === c.key) return true
-    if (lower(hint.utmCampaign) && lower(hint.utmCampaign) === c.key) return true
-    if (lower(hint.formId) && listOf(s.meta_form_ids).includes(lower(hint.formId))) return true
-    if (lower(hint.meetingId) && lower(s.meeting_id) === lower(hint.meetingId)) return true
-    if (lower(hint.listId) && listOf(s.klaviyo_list_ids).includes(lower(hint.listId))) return true
-    return false
-  })
+/** The workshop date a campaign answers to. */
+export function workshopDateOf(c: Campaign, settings: unknown): string {
+  return workshopDay(isObj(settings) ? settings.workshop_date : null) || (c.key === DEFAULT_CAMPAIGN.key ? FIRST_WORKSHOP_DATE : nyDate(c.eventAt))
 }
 
-export interface Resolved { campaign: Campaign; source: ListSource; reason: string }
+/** Pure: the campaigns this hint names: the first step (key, workshop, utm, ids) that names any decides. */
+export function matches(list: readonly Campaign[], settingsByKey: Readonly<Record<string, unknown>>, hint: CampaignHint): Campaign[] {
+  const s = (c: Campaign) => (isObj(settingsByKey[c.settingsKey]) ? (settingsByKey[c.settingsKey] as Record<string, unknown>) : {})
+  const listId = lower(hint.listId) === lower(KLAVIYO_LIST_ID) ? '' : lower(hint.listId)
+  const steps: ((c: Campaign) => boolean)[] = [
+    (c) => lower(hint.campaignKey) === c.key,
+    (c) => !!workshopDay(hint.workshop) && workshopDateOf(c, s(c)) === workshopDay(hint.workshop),
+    (c) => lower(hint.utmCampaign) === c.key,
+    (c) => (!!lower(hint.formId) && listOf(s(c).meta_form_ids).includes(lower(hint.formId)))
+      || (!!lower(hint.meetingId) && lower(s(c).meeting_id) === lower(hint.meetingId))
+      || (!!listId && listOf(s(c).klaviyo_list_ids).includes(listId)),
+  ]
+  for (const step of steps) {
+    const hit = list.filter(step)
+    if (hit.length) return hit
+  }
+  return []
+}
+
+export interface Resolved { campaign: Campaign; source: ListSource; reason: string; /** why it is unassigned */ why?: string }
 
 /** The table's own row for the default campaign when there is one, else the constant. */
 const defaultOf = (list: readonly Campaign[]): Campaign => list.find((c) => c.key === DEFAULT_CAMPAIGN.key) ?? DEFAULT_CAMPAIGN
 
-/** Pure: the decision. One match is it; no hint, no match or more than one match is the default, with the reason. */
-export function pickCampaign(list: readonly Campaign[], settingsByKey: Readonly<Record<string, unknown>>, hint: CampaignHint): { campaign: Campaign; reason: string } {
-  if (!hasHint(hint)) return { campaign: defaultOf(list), reason: 'no_hint' }
-  const hit = matches(list, settingsByKey, hint)
-  if (hit.length === 1) return { campaign: hit[0], reason: 'matched' }
-  return { campaign: defaultOf(list), reason: hit.length ? 'ambiguous' : 'no_match' }
+/** Not a row: where a sign-up goes when it cannot be placed. Dec 15's settings and pipeline are read, never written to. */
+export const UNASSIGNED_CAMPAIGN: Campaign = { ...DEFAULT_CAMPAIGN, key: UNASSIGNED_KEY, label: 'Unassigned', status: 'planned' }
+
+/** Pure: whether the sign-up itself says it is a workshop other than Dec 15's. */
+export function namesAnother(hint: CampaignHint): boolean {
+  const w = workshopDay(hint.workshop), u = lower(hint.utmCampaign)
+  if (w) return w !== FIRST_WORKSHOP_DATE
+  return u.startsWith('cyy_') && u !== DEFAULT_CAMPAIGN.key
 }
 
-/**
- * The campaign a sign-up belongs to. Never throws; every failure is the default campaign (today's behaviour). One
- * campaign in the table needs no settings read, so today's single-campaign state adds only the two reads of loadCampaigns.
- */
+/** Pure: the decision. One match is it. Otherwise Dec 15 only while it is the only campaign not completed. */
+export function pickCampaign(list: readonly Campaign[], settingsByKey: Readonly<Record<string, unknown>>, hint: CampaignHint): { campaign: Campaign; reason: string; why?: string } {
+  const hit = matches(list, settingsByKey, hint)
+  if (hit.length === 1) return { campaign: hit[0], reason: 'matched' }
+  const why = hit.length ? 'ambiguous' : lower(hint.workshop) || lower(hint.utmCampaign) || lower(hint.campaignKey) || lower(hint.formId) || lower(hint.meetingId) ? 'no_match' : 'no_hint'
+  const open = list.filter((c) => c.status !== 'completed')
+  const alone = open.length === 1 && open[0].key === DEFAULT_CAMPAIGN.key
+  if (alone && !namesAnother(hint)) return { campaign: defaultOf(list), reason: why }
+  return { campaign: UNASSIGNED_CAMPAIGN, reason: 'unassigned', why }
+}
+
+/** With the campaigns unreadable or switched off: Dec 15, unless the sign-up says it is another workshop. */
+const fallbackPick = (hint: CampaignHint, reason: string): Resolved => (namesAnother(hint)
+  ? { campaign: UNASSIGNED_CAMPAIGN, source: 'fallback', reason: 'unassigned', why: reason }
+  : { campaign: DEFAULT_CAMPAIGN, source: 'fallback', reason })
+
+/** The campaign a sign-up belongs to. Never throws, never drops a sign-up. */
 export async function resolveCampaign(db: SupabaseClient, orgId: string, hint: CampaignHint = {}): Promise<Resolved> {
   const l = await loadCampaigns(db, orgId)
-  if (l.source === 'fallback') return { campaign: DEFAULT_CAMPAIGN, source: 'fallback', reason: l.reason }
-  if (l.campaigns.length < 2 || !hasHint(hint)) return { campaign: pickCampaign(l.campaigns, {}, {}).campaign, source: 'table', reason: l.campaigns.length < 2 ? 'single' : 'no_hint' }
+  if (l.source === 'fallback') return fallbackPick(hint, l.reason)
   try {
     const keys = l.campaigns.map((c) => c.settingsKey)
     const { data, error } = await db.from('org_settings').select('setting_key, setting_value').eq('org_id', orgId).in('setting_key', keys)
-    if (error) return { campaign: DEFAULT_CAMPAIGN, source: 'fallback', reason: 'settings_read_error' }
+    if (error) return fallbackPick(hint, 'settings_read_error')
     const byKey: Record<string, unknown> = {}
     for (const r of (data ?? []) as { setting_key: string; setting_value: unknown }[]) byKey[r.setting_key] = r.setting_value
-    const p = pickCampaign(l.campaigns, byKey, hint)
-    return { campaign: p.campaign, source: 'table', reason: p.reason }
+    return { ...pickCampaign(l.campaigns, byKey, hint), source: 'table' }
   } catch {
-    return { campaign: DEFAULT_CAMPAIGN, source: 'fallback', reason: 'settings_read_error' }
+    return fallbackPick(hint, 'settings_read_error')
   }
 }
 
@@ -182,15 +213,21 @@ export function currentCampaign(list: readonly Campaign[], now: Date): Campaign 
   return defaultOf(list)
 }
 
-/** Pure: the dropdown order: active first (nearest event first), then planned, then completed, newest first. */
-export function dropdownOrder(list: readonly Campaign[], now: Date): Campaign[] {
-  const rank = { active: 0, planned: 1, completed: 2 } as const
+/** The dropdown's "All campaigns" value. */
+export const ALL_CAMPAIGNS = 'all'
+
+/** Pure: the dropdown order: newest event first. */
+export function dropdownOrder(list: readonly Campaign[]): Campaign[] {
   const t = (c: Campaign) => (Number.isFinite(at(c)) ? at(c) : 0)
-  return [...list].sort((a, b) => {
-    if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status]
-    if (a.status === 'completed') return t(b) - t(a)
-    return Math.abs(t(a) - now.getTime()) - Math.abs(t(b) - now.getTime()) || a.key.localeCompare(b.key)
-  })
+  return [...list].sort((a, b) => t(b) - t(a) || a.key.localeCompare(b.key))
+}
+
+/** Pure: what a dashboard shows: the named campaign, "all", or (nothing named) "all" when more than one is active. */
+export function chooseView(list: readonly Campaign[], asked: string | null | undefined, now: Date): string {
+  const k = lower(asked)
+  if (list.length > 1 && k === ALL_CAMPAIGNS) return ALL_CAMPAIGNS
+  if (k && list.some((c) => c.key === k)) return k
+  return list.filter((c) => c.status === 'active').length > 1 ? ALL_CAMPAIGNS : currentCampaign(list, now).key
 }
 
 /** Pure: the campaign a ?campaign= value names; an unknown or missing value is the current campaign. */
@@ -217,3 +254,5 @@ export function spendWindow(c: Campaign, eventDate: string): { from: string | nu
 }
 
 export const CAMPAIGN_KEY = /^[a-z0-9][a-z0-9_]{1,62}$/
+/** Keys a campaign may not take. */
+export const RESERVED_KEYS: readonly string[] = [UNASSIGNED_KEY, ALL_CAMPAIGNS]

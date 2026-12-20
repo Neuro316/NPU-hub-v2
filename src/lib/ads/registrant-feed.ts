@@ -62,7 +62,7 @@ const empty = (source: FeedSource, problem: string | null = null): FeedCounts =>
 
 /** A Klaviyo CSV export of list Ry8nWX. Consent text columns written by the browser are dropped first (page versions only). */
 export async function klaviyoFeed(db: SupabaseClient, orgId: string, csv: string, o: FeedOptions, now = new Date()): Promise<FeedCounts> {
-  const plan: ImportPlan = await planImport(db, orgId, csvWithoutBrowserText(csv), now)
+  const plan: ImportPlan = await planImport(db, orgId, csvWithoutBrowserText(csv), now, { ownRowsOnly: true })
   if (plan.problem) return empty('klaviyo', plan.problem)
   const rowOf = new Map(plan.read.rows.map((r) => [r.line, r.row]))
   const staff = (line: number) => { const r = rowOf.get(line); return !!r && isStaffTest(r.email, { testEmails: o.testEmails, utmSource: r.cyy_utm_source }) }

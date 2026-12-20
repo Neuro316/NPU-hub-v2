@@ -236,7 +236,7 @@ export function registrationTouches(contacts: readonly RegistrantContact[], attr
     const m = meta(r)
     const same = !!a && a.source === r.source
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : null)
-    const zoom = r.source === 'zoom_direct' ? String(r.external_id ?? '').replace(/^zoom:/, '') || null : null
+    const zoom = r.source === 'zoom_direct' ? String(r.external_id ?? '').replace(/^zoom:(?:[a-z0-9_]+:)?/, '') || null : null
     out.push({
       contact_id: contactId, source: r.source, first_touch_at: r.at,
       ad_name: str(m.ad_name) ?? (same ? a!.ad_name ?? null : null),
@@ -244,7 +244,8 @@ export function registrationTouches(contacts: readonly RegistrantContact[], attr
       utm_content: str(m.utm_content) ?? (same ? a!.utm_content ?? null : null),
       created_at: a?.created_at ?? r.created_at ?? null,
       zoom_registrant_id: a?.zoom_registrant_id ?? zoom,
-      q2: a?.q2 ?? null,
+      // another campaign's record carries its own answer (inbox 018 d); Dec 15's records have none, so first touch
+      q2: str(m.q2) ?? a?.q2 ?? null,
     })
   })
   return out

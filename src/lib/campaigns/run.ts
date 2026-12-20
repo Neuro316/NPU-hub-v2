@@ -35,10 +35,10 @@ export async function eachPullCampaign<T>(db: SupabaseClient, orgId: string, fn:
 
 /**
  * For the staff intake tools (CSV import, Zoom, backfill, Meta pull, calls): run inside the campaign named by the
- * request's `campaign` (JSON body field or query parameter, a campaign key). Absent or unknown: Dec 15, as before.
- * The body is read from a clone, so the handler still reads it itself.
+ * request's `campaign` (JSON body field or query parameter, a campaign key). Absent: Dec 15, as before. A key that is
+ * no campaign's is refused: a staff write never lands on a guess. The body is read from a clone.
  */
-export async function withRequestCampaign<T>(db: SupabaseClient, req: Request, fn: () => Promise<T>): Promise<T> {
+export async function withRequestCampaign(db: SupabaseClient, req: Request, fn: () => Promise<Response>): Promise<Response> {
   let key: string | null = null
   try {
     const body = await req.clone().json().catch(() => null)
@@ -46,6 +46,7 @@ export async function withRequestCampaign<T>(db: SupabaseClient, req: Request, f
   } catch { key = null }
   if (!key) return fn()
   const org = await bookingOrg(db).catch(() => ({ orgId: null as string | null }))
-  if (!org.orgId) return fn()
-  return inCampaign(db, org.orgId, { campaignKey: key }, '[staff-intake]', fn)
+  const c = org.orgId ? (await loadCampaigns(db, org.orgId)).campaigns.find((x) => x.key === key) : null
+  if (!c) return Response.json({ error: `No campaign called ${key}. Nothing was written.` }, { status: 400 })
+  return runInCampaign(c, fn)
 }

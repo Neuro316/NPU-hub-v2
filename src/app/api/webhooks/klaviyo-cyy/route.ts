@@ -65,7 +65,7 @@ export async function POST(req: NextRequest) {
     }
     // the campaign of this sign-up: its campaign_key, Klaviyo list or utm_campaign; none is Dec 15 (hub_271)
     const hint = webhookCampaignHint(body), orgId = org.orgId
-    return await inCampaign(db, orgId, hint, TAG, async () => {
+    return await inCampaign(db, orgId, hint, TAG, async (resolved) => {
       const cyy = await loadCyySettings(db, orgId)
       if (webhookStaffSkip(mapped, readTestEmails((cyy as { test_emails?: unknown } | null)?.test_emails))) {
         console.info(`${TAG} skipped reason=staff_test`)
@@ -85,6 +85,8 @@ export async function POST(req: NextRequest) {
         console.warn(`${TAG} held routes=${plan.blockedBy.length}`)
         return NextResponse.json({ error: 'held', routes: plan.blockedBy }, { status: 409 })
       }
+      // a sign-up nobody can place keeps why, for the dashboard's Unassigned row
+      if (resolved.why) for (const x of plan.plans) if (x.leadEvent) x.leadEvent.metadata = { ...(x.leadEvent.metadata as Record<string, unknown>), unassigned_reason: resolved.why }
       const r = await writeImport(db, orgId, plan, null)
       const outcome = r.contactsCreated ? 'created' : r.leadEvents ? 'registered' : r.rowsUnchanged ? 'duplicate' : 'updated'
       console.info(`${TAG} outcome=${outcome} enrolled=${r.smsEnrolled} created=${r.contactsCreated} attribution=${r.attributionRows} lead=${r.leadEvents} tags=${r.tagsAdded} consent=${r.consentGrants} card=${r.cardsPlaced} errors=${r.errors.map((e) => `${e.step}:${e.code}`).join(',') || 'none'}`)
