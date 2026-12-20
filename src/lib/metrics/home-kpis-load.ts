@@ -13,8 +13,9 @@ import { nyDay, addDays } from './dates'
 import { buildCards, rangeOf, type KpiRange, type KpiCard, type CtrIn, type Counts2, type WebinarIn } from './home-kpis'
 import type { Target } from './targets'
 import { NP_ORG } from '@/lib/ads/spend'
-import { parseHubAds, spendTables, WEBINARS, type SpendLike } from '@/lib/ads/roi'
-import { webinarEntry } from '@/lib/ads/webinar-entry'
+import { parseHubAds, spendTables, type SpendLike } from '@/lib/ads/roi'
+import { loadCampaigns, chooseCampaign, chooseView, dropdownOrder, ALL_CAMPAIGNS, type Campaign } from '@/lib/campaigns/campaigns'
+import { campaignEntry } from '@/lib/campaigns/entry'
 
 const PAGE = 1000
 const MAX_ROWS = 50_000
@@ -54,24 +55,38 @@ async function adCtr(db: SupabaseClient, from: string, to: string, ads: ReturnTy
   return { meta: meta.length ? m : null, google_np: sum(np), google_wnw: sum(wnw) }
 }
 
-async function webinarShow(db: SupabaseClient, ads: ReturnType<typeof parseHubAds>): Promise<WebinarIn | null> {
-  const w = WEBINARS[WEBINARS.length - 1]
-  if (!w) return null
-  const e = await webinarEntry(db, w, ads)
-  if (e.state === 'unavailable') return { label: w.label, value: null, note: e.reason }
-  if (e.state !== 'ready') return { label: w.label, value: null, note: 'fills in after the attendance import' }
+async function webinarShow(db: SupabaseClient, ads: ReturnType<typeof parseHubAds>, c: Campaign): Promise<WebinarIn | null> {
+  const e = await campaignEntry(db, c, ads)
+  const label = e.frozen_at ? `${c.label} (frozen)` : c.label
+  if (e.state === 'unavailable') return { label, value: null, note: e.reason }
+  if (e.state !== 'ready') return { label, value: null, note: 'fills in after the attendance import' }
   const r = e.row.show_rate
-  return { label: w.label, value: r == null ? null : Math.round(r * 1000) / 10 }
+  return { label, value: r == null ? null : Math.round(r * 1000) / 10 }
 }
 
-export async function loadHomeKpis(db: SupabaseClient, range: KpiRange, now = new Date()): Promise<{ range: KpiRange; from: string; to: string; cards: KpiCard[] }> {
+/** All campaigns: no single show rate, so each campaign's own, against its own target, in the note. */
+async function webinarShowAll(db: SupabaseClient, ads: ReturnType<typeof parseHubAds>, list: Campaign[]): Promise<WebinarIn> {
+  const each = await Promise.all(list.map(async (c) => ({ c, w: await webinarShow(db, ads, c).catch(() => null) })))
+  return { label: 'All campaigns', value: null, note: each.map(({ c, w }) => `${w?.label ?? c.label} ${w?.value == null ? 'no show rate yet' : `${w.value}%`} (target ${Math.round(c.showRateTarget * 100)}%)`).join('; ') }
+}
+
+export interface HomeCampaigns { campaign: string; campaigns: { key: string; label: string; status: string }[] }
+
+/** campaignKey is ?campaign= (unknown or empty: the current campaign). The campaign list never fails the cards. */
+export async function loadHomeKpis(db: SupabaseClient, range: KpiRange, now = new Date(), campaignKey: string | null = null): Promise<{ range: KpiRange; from: string; to: string; cards: KpiCard[] } & HomeCampaigns> {
   const today = nyDay(now)
   const { from, to } = rangeOf(range, today, addDays)
   const ads = await hubAds(db).catch(() => null)
+  const camps = await loadCampaigns(db, NP_ORG)
+  const view = chooseView(camps.campaigns, campaignKey, now)
+  const chosen = chooseCampaign(camps.campaigns, view, now)
   const [sum, ctr, web] = await Promise.all([
     summarize(db, from, to, today).catch(() => null),
     ads ? adCtr(db, from, to, ads).catch(() => null) : Promise.resolve(null),
-    ads ? webinarShow(db, ads).catch(() => null) : Promise.resolve(null),
+    ads ? (view === ALL_CAMPAIGNS ? webinarShowAll(db, ads, dropdownOrder(camps.campaigns)) : webinarShow(db, ads, chosen)).catch(() => null) : Promise.resolve(null),
   ])
-  return { range, from, to, cards: buildCards(sum?.metrics ?? null, (sum?.targets ?? []) as Target[], to, ctr, web) }
+  return {
+    range, from, to, cards: buildCards(sum?.metrics ?? null, (sum?.targets ?? []) as Target[], to, ctr, web),
+    campaign: view, campaigns: dropdownOrder(camps.campaigns).map((c) => ({ key: c.key, label: c.label, status: c.status })),
+  }
 }

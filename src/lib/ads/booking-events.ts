@@ -17,6 +17,8 @@
 // the route key); /ads/calls lists those. The ad_events row and the tag are always written.
 //
 // Logs carry the kind, the external_id and the outcome: never the body, an email or a phone.
+import { activeSettingsKey, activeCampaignKey, activeCampaignTag, FIRST_CAMPAIGN_KEY, UNASSIGNED_KEY } from '@/lib/campaigns/active'
+import { campaignOfRecord, registrationsByContact, ownerAt } from '@/lib/campaigns/attribute'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { isUsableEmail } from '@/lib/contacts/match'
@@ -174,7 +176,8 @@ export interface BookingPlan {
 /** Pure: everything one University event writes, given what is already there. `nowIso` is the time the Hub received it. */
 export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: BookingFacts, nowIso: string): BookingPlan {
   const hook = hookFromUtm(ev.utm_content, f.extraHookCodes ?? [])
-  const want = Array.from(new Set([TAGS.campaign, ...(f.attribution ? [] : hookTags(hook)), ...(ev.kind === 'no_show' ? [TAGS.noShow] : [])]))
+  const tag = activeCampaignTag()
+  const want = Array.from(new Set([...(tag ? [tag] : []), ...(f.attribution ? [] : hookTags(hook)), ...(ev.kind === 'no_show' ? [TAGS.noShow] : [])]))
   const have = f.contact?.tags ?? []
   const tagsToAdd = f.contact ? want.filter((t) => !have.includes(t)) : []
   const utm = Object.fromEntries(UTM_KEYS.map((k) => [k, ev[k] ?? null]))
@@ -237,7 +240,8 @@ export function planBookingEvent(ev: UniversityBookingEvent, orgId: string, f: B
 
   // the card: forward only (a Not Now card reopens for these three), and never while a route listens on the target
   const target = BOOKING_KIND_STAGE[ev.kind]
-  const { move, moveSkipped } = target ? cardMove(f.card, target, f.routeKeys, f.stageIds) : { move: null, moveSkipped: null }
+  // an unplaced booking moves no campaign's card
+  const { move, moveSkipped } = target && activeCampaignKey() !== UNASSIGNED_KEY ? cardMove(f.card, target, f.routeKeys, f.stageIds) : { move: null, moveSkipped: null }
   if (moveSkipped) {
     const own = inserts.find((r) => r.event === BOOKING_KIND_STAGE_EVENT[ev.kind])
     if (own) own.metadata = { ...(own.metadata as Record<string, unknown>), stage_move_skipped: moveSkipped }
@@ -366,7 +370,7 @@ export async function handleBookingEvent(db: SupabaseClient, ev: UniversityBooki
   if (rErr) throw fail('campaign_routes', rErr)
   // the same hook codes as the Klaviyo import (one function, hookFromUtm); an invalid extra code is left out here, so an
   // event is never refused for it
-  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (sErr) throw fail('org_settings', sErr)
   const extraHookCodes = hookCodes((setRow as any)?.setting_value?.extra_hook_codes)
 
@@ -720,7 +724,7 @@ const inChunks = async <T,>(ids: string[], q: (ch: string[]) => PromiseLike<{ da
 /** Reads everything and plans every booking and purchase. Writes nothing. */
 export async function planDerivation(db: SupabaseClient, orgId: string, now = new Date()): Promise<Derivation> {
   const summary = emptySummary()
-  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', SETTINGS_KEY).maybeSingle()
+  const { data: setRow, error: sErr } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
   if (sErr) throw fail('org_settings', sErr)
   const st = deriveSettings(((setRow as any)?.setting_value ?? null) as Partial<HubCyySettings> | null, now)
   const empty = (problem: Derivation['problem']): Derivation => ({ problem, summary, plans: [], hash: '', settings: st })
@@ -732,9 +736,14 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
   // not a Choose Your Year first touch; membership is a registration record.
   const attr = await pagedRead<{ contact_id: string; first_touch_at: string }>((a, b) =>
     db.from('contact_attribution').select('contact_id, first_touch_at').eq('org_id', orgId).neq('source', BOOKING_ATTRIBUTION_SOURCE).order('contact_id').range(a, b), 'contact_attribution')
-  const regs = await pagedRead<DeriveRegistration>((a, b) => db.from('ad_events').select('contact_id, at, source, event').eq('org_id', orgId)
+  const regs = await pagedRead<DeriveRegistration>((a, b) => db.from('ad_events').select('contact_id, at, source, event, metadata').eq('org_id', orgId)
     .eq('event', REGISTRATION_EVENT).in('source', [...REGISTRATION_SOURCES]).order('id').range(a, b), 'ad_events')
-  const ft = registrantFirstTouches(attr, regs)
+  // this campaign's registrants only; a later campaign counts from its own sign-up, not the person's first touch
+  const key = activeCampaignKey() ?? FIRST_CAMPAIGN_KEY
+  const ft = registrantFirstTouches(key === FIRST_CAMPAIGN_KEY ? attr : [], regs.filter((r) => campaignOfRecord((r as { metadata?: unknown }).metadata) === key))
+  // a booking or purchase belongs to the campaign of the person's latest sign-up before it
+  const allRegs = registrationsByContact(regs)
+  const elsewhere = (id: string, at: string | null | undefined) => { const o = ownerAt(allRegs.get(id), at); return o !== null && o !== key }
   const cs = await inChunks<any>(Array.from(ft.keys()), (ch) => db.from('contacts').select('id, email, phone, custom_fields, tags, mastermind_user_id, created_at, merged_into_id').in('id', ch), 'contacts')
   const pos = await inChunks<any>(cs.map((c) => c.id), (ch) => db.from('contact_pipeline_positions').select('contact_id, stage_id').eq('pipeline_id', cyy.pipeline.id).in('contact_id', ch), 'positions')
   const card = new Map(pos.map((r) => [r.contact_id, cyy.pipeline.stages.find((s) => s.id === r.stage_id)?.name ?? '?']))
@@ -783,6 +792,7 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
     const bc = bookContacts.get(String(r.contact_id))
     const person = familyOf(ix, { id: r.contact_id, merged_into_id: bc?.merged_into_id, email: bc?.email, phone: bc?.phone, custom_fields: bc?.custom_fields, user_id: bc?.mastermind_user_id })
     if (!person) { summary.unmatched++; continue }
+    if (elsewhere(person.id, b.made_at)) { summary.unmatched++; continue }
     summary.matched++
     want.add(person.id)
     matchedBook.push({ b, cls, person })
@@ -795,7 +805,7 @@ export async function planDerivation(db: SupabaseClient, orgId: string, now = ne
     summary.phase1Paid++
     const prof = p.participant_id ? profs.get(p.participant_id) : null
     const person = familyOf(ix, { user_id: p.participant_id, email: prof?.email ?? null })
-    if (!person) continue
+    if (!person || elsewhere(person.id, p.paid_at ?? p.created_at)) continue
     summary.purchasesMatched++
     want.add(person.id)
     purchases.push({ p, person })

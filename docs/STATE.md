@@ -1,8 +1,23 @@
 # Hub session state
 
 One Code session per repo, across machines. Update this file whenever any line below changes.
-Last updated: 2026-11-19, by the Code session on Shane's Mac. Applied times are as reported by the Hub chat
+Last updated: 2026-12-20 (top block), 2026-11-19 (the rest), by the Code sessions. Applied times are as reported by the Hub chat
 (CST).
+
+## Update 2026-12-20 (hub-analytics Code session, Cameron's account)
+
+This file was last rewritten in full on Nov 19; the sections below are older than this block. Current for the campaign
+job (hub-analytics inbox 016 to 020):
+
+- **Live branch:** `feat/campaign-records`, PR 160.
+- **Migration:** `hub_271_campaign_records` APPLIED Dec 19 by the Hub chat (nonprod ledger 20261219161800, production
+  20261219161825). Production has one row, `cyy_dec15`.
+- **Deadline:** merged and `cyy_dec30` set up before the first Dec 30 sign-up, Sat Dec 26.
+- **Kill switch:** org_settings `hub_campaigns` `{"enabled": false}`. Even then a sign-up naming another workshop is
+  Unassigned, not Dec 15.
+- **After merge, by the Hub chat:** the Dec 30 pipeline (Dec 15's eight stage names), then `cyy_dec30` through
+  /analytics/ads/campaigns. Harness: `scripts/ads/campaign-records-tamper.cjs`.
+- **Not done by the code, on purpose:** marking Dec 15 completed (after its follow-up window).
 
 ## Session
 

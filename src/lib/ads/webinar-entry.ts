@@ -13,6 +13,7 @@ import {
   type HubAds, type Webinar, type Scorecard, type ScoreState, type WebinarSpend, type DatedSpend,
   type ScoreContact, type ScoreAttribution, type ScoreEvent, type CallRow, type Speed,
 } from '@/lib/ads/roi'
+import { eventsForCampaign } from '@/lib/campaigns/attribute'
 
 const PAGE = 1000
 const MAX_ROWS = 50_000
@@ -53,7 +54,7 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
     const raw = (cfg as any)?.setting_value?.start_at
     if (typeof raw !== 'string' || !Number.isFinite(Date.parse(raw))) throw new Unavailable(`${w.settingsKey} or its start_at is missing.`)
     startAt = raw
-    const lastDate = nyParts(new Date(raw)).date
+    const lastDate = w.adEnd ?? nyParts(new Date(raw)).date
 
     const pipe = await step('pipeline', db.from('pipelines').select('id').eq('org_id', NP_ORG).eq('legacy_key', w.pipelineKey).is('archived_at', null).maybeSingle())
     const pipelineId = (pipe as any)?.id as string | undefined
@@ -62,10 +63,16 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
     const read = async <T,>(what: string, page: (a: number, b: number) => PromiseLike<{ data: T[] | null; error: any }>) => {
       try { return (await readAll<T>(page)).rows } catch { throw new Unavailable(`The ${what} could not be read.`) }
     }
-    const spendRows = await read<DatedSpend>('spend', (a, b) => db.from('ad_spend_daily')
-      .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
-      .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate).order('id').range(a, b))
-    const spend = webinarSpend(spendRows, ads, lastDate)
+    const spendRows = await read<DatedSpend>('spend', (a, b) => {
+      let q = db.from('ad_spend_daily')
+        .select('date, campaign_name, adset_name, ad_name, spend, impressions, link_clicks, leads_reported')
+        .eq('org_id', NP_ORG).eq('platform', 'meta').lte('date', lastDate)
+      if (w.adStart) q = q.gte('date', w.adStart)
+      return q.order('id').range(a, b)
+    })
+    // a campaign that names its Meta campaign counts only that spend (two workshops can run in the same days)
+    const only = String((cfg as any)?.setting_value?.meta_campaign_match ?? '').trim().toLowerCase()
+    const spend = webinarSpend(only ? spendRows.filter((r) => String(r.campaign_name ?? '').toLowerCase().includes(only)) : spendRows, ads, lastDate, w.adStart ?? null)
 
     const cards = await read<{ contact_id: string }>('pipeline cards', (a, b) => db.from('contact_pipeline_positions')
       .select('contact_id').eq('org_id', NP_ORG).eq('pipeline_id', pipelineId).order('contact_id').range(a, b))
@@ -84,11 +91,12 @@ export async function webinarEntry(db: SupabaseClient, w: Webinar, ads: HubAds):
       contacts.push(...c); attribution.push(...a); events.push(...e); calls.push(...k)
     }
     // registrants are contacts with a registration record, credited to the source of the earliest one
-    const touches = registrationTouches(contacts, attribution, events as (ScoreEvent & { source: string })[],
+    const mine = eventsForCampaign(events as (ScoreEvent & { source: string })[], w.key, w.otherMeetings ?? [])
+    const touches = registrationTouches(contacts, attribution, mine,
       { testEmails: readTestEmails((cfg as any)?.setting_value?.test_emails) })
-    const card = scorecard(contacts, touches, events, ads.attribution_window_days, spend, ads)
+    const card = scorecard(contacts, touches, mine, ads.attribution_window_days, spend, ads)
     const now = new Date()
-    const speed = speedToFirstCall(contacts, touches, events, calls, now)
+    const speed = speedToFirstCall(contacts, touches, mine, calls, now)
     const state = scoreState(card.row.registrants, card.row.attendees, startAt, now)
     return { ...head, start_at: startAt, state, webinar_spend: spend, speed, ...card }
   } catch (e) {

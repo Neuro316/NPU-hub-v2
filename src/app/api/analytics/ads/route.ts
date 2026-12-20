@@ -32,7 +32,11 @@ import { importSpend, addDays, NP_ORG, JOB, BACKFILL_DAYS } from '@/lib/ads/spen
 import { sendConversions, CAPI_JOB } from '@/lib/ads/capi'
 import { importGoogleSpend, GOOGLE_JOB } from '@/lib/ads/google-spend'
 import { WORKBOOK_SOURCE_ID } from '@/lib/ads/contract'
-import { webinarEntry } from '@/lib/ads/webinar-entry'
+import { loadCampaigns, chooseCampaign, chooseCompare, chooseView, dropdownOrder, ALL_CAMPAIGNS } from '@/lib/campaigns/campaigns'
+import { unassignedSignups } from '@/lib/campaigns/assign'
+import { campaignEntry } from '@/lib/campaigns/entry'
+import { campaignOfRecord } from '@/lib/campaigns/attribute'
+import { FIRST_CAMPAIGN_KEY } from '@/lib/campaigns/active'
 import { signupHooksOf, readTestEmails, REGISTRATION_EVENT, type RegistrationRow } from '@/lib/ads/registrations'
 import { TIMELINE_EVENT as WORKBOOK_TIMELINE_EVENT } from '@/lib/marketing/lead-capture'
 import {
@@ -43,7 +47,7 @@ import {
   broadcastRows, hookFor, BROADCAST_LIMIT, BROADCAST_WINDOW_DAYS, BOOKING_PREFIX, type BBroadcast, type BMessage, type BSend, type BRevoke, type BBooking, type BroadcastRow,
 } from '@/lib/ads/broadcasts'
 import {
-  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert, WEBINARS,
+  parseHubAds, spendTables, adTable, campaignState, leftOut, noLeadFlags, workbookDownloads, ratio, complaintAlert,
   type SpendLike, type HubAds, type DatedSpend,
   type ScoreAttribution, type ScoreEvent, type WorkbookDownloads, type WorkbookContact,
 } from '@/lib/ads/roi'
@@ -174,7 +178,8 @@ async function loadBroadcasts(db: SupabaseClient, ads: HubAds, signupsWaiting: P
       for (const ch of chunked(Array.from(new Set(r.map((x) => x.contact_id))))) {
         who.push(...must<{ id: string; email: string | null }[]>('sign-ups', await db.from('contacts').select('id, email').in('id', ch)))
       }
-      signupHooks.push(...signupHooksOf(r, who))
+      // the hook tests are Dec 15's broadcasts: another workshop's sign-ups are not theirs
+      signupHooks.push(...signupHooksOf(r.filter((x) => campaignOfRecord(x.metadata) === FIRST_CAMPAIGN_KEY), who))
     }
     const rows = broadcastRows(list, sends, revokes, bookings, { fallbackRate: ads.complaint_alert_rate, signupsWaiting: await signupsWaiting, signupHooks })
     return { state: 'ready', rows, campaign_ids: campaignIds }
@@ -305,11 +310,19 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     if (sErr) throw new Error('settings')
     const settings = parseHubAds((s as any)?.setting_value)
     // the whole webinar, independent of range; runs beside the reads below and never fails the response
-    const scorecardP = Promise.all(WEBINARS.map((w) => webinarEntry(db, w, settings)))
+    // the view: ?campaign=<key> or all; with nothing named, all when more than one campaign is active, else the current
+    // one (active with the nearest event, else the latest completed); ?compare=a,b,c puts those campaigns' rows side by side. Completed campaigns show their frozen snapshot.
+    const camps = await loadCampaigns(db, NP_ORG)
+    const sp = req.nextUrl.searchParams
+    const compare = chooseCompare(camps.campaigns, sp.get('compare'))
+    const view = chooseView(camps.campaigns, sp.get('campaign'), new Date())
+    const chosen = compare.length ? compare : view === ALL_CAMPAIGNS ? dropdownOrder(camps.campaigns) : [chooseCampaign(camps.campaigns, view, new Date())]
+    const waitingP = unassignedSignups(db, NP_ORG)
+    const scorecardP = Promise.all(chosen.map((c) => campaignEntry(db, c, settings)))
     // every broadcast, independent of range; sign-ups wait while the Dec 15 scorecard waits on import
     // workbook downloads in the range, beside spend by hook; never in the scorecard or the lead counts
     const workbookP = loadWorkbook(db, since)
-    const broadcastsP = loadBroadcasts(db, settings, scorecardP.then((ws) => ws[0]?.state === 'waiting'))
+    const broadcastsP = loadBroadcasts(db, settings, scorecardP.then((ws) => (ws.find((w) => w.key === FIRST_CAMPAIGN_KEY) ?? ws[0])?.state === 'waiting'))
 
     const spend = await readAll<SpendLike & { date: string; ad_id: string }>((a, b) => db.from('ad_spend_daily')
       .select('date, ad_id, campaign_name, adset_name, ad_name, spend, impressions, clicks, link_clicks, leads_reported, reach, video_3s_plays')
@@ -346,9 +359,14 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
     const broadcasts = await broadcastsP
     const email = await emailHealth(db, since, settings.complaint_alert_rate, new Set(broadcasts.campaign_ids))
     const webinars = await scorecardP
+    const waiting = await waitingP
+    const reasons: Record<string, number> = {}
+    for (const r of waiting.rows) reasons[r.reason] = (reasons[r.reason] ?? 0) + 1
 
     return NextResponse.json({
       orgId: NP_ORG, range, since, until: today, settings, scorecard: webinars,
+      campaign: compare.length ? chosen[0].key : view, unassigned: { count: waiting.rows.length, reasons, failed: waiting.failed }, compare: compare.map((c) => c.key), campaigns_source: camps.source,
+      hub_campaigns: dropdownOrder(camps.campaigns).map((c) => ({ key: c.key, label: c.label, status: c.status, event_at: c.eventAt, frozen_at: c.frozenAt })),
       broadcasts: { ...broadcasts, campaign_ids: undefined, window_days: BROADCAST_WINDOW_DAYS }, email_in_broadcasts: email.inBroadcasts,
       hooks: tables.hooks, totals: tables.totals, baseline: tables.baseline, baselineTotal: tables.baselineTotal,
       ads, campaigns, left_out: excluded, no_leads: noLeads, workbook: await workbookP, outcomes: await outcomesP,

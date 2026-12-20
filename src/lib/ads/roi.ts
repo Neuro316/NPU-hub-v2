@@ -485,6 +485,12 @@ export interface Webinar {
   /** org_settings key holding start_at */
   settingsKey: string
   showRateTarget: number
+  /** first day of the spend window (hub_campaigns.ad_start); absent or null: no start boundary, today's rule */
+  adStart?: string | null
+  /** last day of the spend window (hub_campaigns.ad_end); absent or null: the New York date of start_at */
+  adEnd?: string | null
+  /** the Zoom meeting ids of the other campaigns: their attendance never counts here */
+  otherMeetings?: string[]
 }
 export const WEBINARS: readonly Webinar[] = [
   { key: 'cyy_dec15', label: 'Choose Your Year, Dec 15', pipelineKey: 'pipeline-cyy-dec15', settingsKey: 'hub_cyy', showRateTarget: 0.4 },
@@ -594,14 +600,16 @@ export interface WebinarSpend { total: number; byHook: Record<HookRow, number> }
 
 /**
  * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H7 or W1, dated on or before lastDate (the
- * New York date of the webinar's start_at). Baseline-named rows are never in it. Independent of the page's range.
+ * New York date of the webinar's start_at, or hub_campaigns.ad_end) and, when the campaign has an ad start, on or after
+ * firstDate (hub_271), so a later webinar does not count an earlier one's spend. No firstDate: no start boundary, which
+ * is Dec 15's rule. Baseline-named rows are never in it. Independent of the page's range.
  */
-export function webinarSpend(rows: readonly DatedSpend[], lists: CampaignLists, lastDate: string): WebinarSpend {
+export function webinarSpend(rows: readonly DatedSpend[], lists: CampaignLists, lastDate: string, firstDate: string | null = null): WebinarSpend {
   const byHook = Object.fromEntries(HOOK_ROWS.map((h) => [h, 0])) as Record<HookRow, number>
   let total = 0
   for (const r of rows) {
     const row = rowOf(r.ad_name, r.adset_name, 'spend')
-    if (!(r.date <= lastDate && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue
+    if (!(r.date <= lastDate && (firstDate == null || r.date >= firstDate) && countsCampaign(r.campaign_name, lists) && row !== 'baseline' && row !== 'organic')) continue
     total += n0(r.spend)
     if (row in byHook) byHook[row as HookRow] += n0(r.spend)
   }

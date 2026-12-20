@@ -12,11 +12,14 @@
 //
 // A failure is logged (codes only) and never thrown: an enroll problem never fails the webhook or the import that called.
 // Nothing is sent here; the campaign engine sends C2 on its next run (every 5 minutes) through the gate.
+import { activeSettingsKey, activeCampaignKey, FIRST_CAMPAIGN_KEY, UNASSIGNED_KEY } from '@/lib/campaigns/active'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { isStaffTest, readTestEmails } from '@/lib/ads/registrations'
 
 /** The source key G8 uses; the event id is the contact id, so each person is enrolled once. */
 export const CYY_SMS_SOURCE_KEY = 'manual:cyy_sms_2026_12'
+/** Each later campaign has its own source key, so a Dec 15 enrolment never counts as this one's duplicate. */
+export const smsSourceKey = () => { const k = activeCampaignKey(); return !k || k === FIRST_CAMPAIGN_KEY ? CYY_SMS_SOURCE_KEY : `manual:cyy_sms_${k}` }
 /** The org_settings key and the key inside it that names the campaign. */
 export const CYY_SETTINGS_KEY = 'hub_cyy'
 export const CYY_SMS_CAMPAIGN_FIELD = 'sms_campaign_id'
@@ -48,7 +51,9 @@ type Ready = { campaignId: string; testEmails: string[] } | { skip: EnrollOutcom
 export function cyySmsEnroller(db: SupabaseClient, orgId: string) {
   let ready: Promise<Ready> | null = null
   const load = async (): Promise<Ready> => {
-    const { data: row, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', CYY_SETTINGS_KEY).maybeSingle()
+    // a sign-up nobody can place is enrolled in nothing (its settings read is Dec 15's)
+    if (activeCampaignKey() === UNASSIGNED_KEY) return { skip: 'no_setting' }
+    const { data: row, error } = await db.from('org_settings').select('setting_value').eq('org_id', orgId).eq('setting_key', activeSettingsKey()).maybeSingle()
     if (error) throw new Error(`org_settings ${error.code ?? 'unknown'}`)
     const hub = ((row as any)?.setting_value ?? null) as Record<string, unknown> | null
     const id = readSmsCampaignId(hub)
@@ -69,7 +74,7 @@ export function cyySmsEnroller(db: SupabaseClient, orgId: string) {
       if (!c) return 'not_enrolled'
       if (isStaffTest((c as any).email, { testEmails: r.testEmails, utmSource: signup.utmSource ?? null })) return 'staff_test'
       if (Array.isArray((c as any).tags) && (c as any).tags.includes(QUARANTINE_TAG)) return 'quarantined'
-      const { data, error } = await db.rpc('enroll', { p_contact: contactId, p_campaign: r.campaignId, p_source_key: CYY_SMS_SOURCE_KEY, p_event_id: contactId })
+      const { data, error } = await db.rpc('enroll', { p_contact: contactId, p_campaign: r.campaignId, p_source_key: smsSourceKey(), p_event_id: contactId })
       if (error) throw new Error(`enroll ${error.code ?? 'unknown'}`)
       const res = (data ?? {}) as { enrolled?: boolean; reason?: string }
       const outcome: EnrollOutcome = res.enrolled ? 'enrolled' : res.reason === 'duplicate_event' || res.reason === 'duplicate_event_race' ? 'duplicate' : 'not_enrolled'

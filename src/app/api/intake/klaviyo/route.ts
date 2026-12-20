@@ -15,7 +15,8 @@
 // Never sends; enrolls only through an SMS marketing grant (cyy-sms-enroll.ts, inbox 023). Logs carry counts and codes only.
 import { NextRequest, NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
-import { withStaff, requireOrg, bad } from '@/lib/api-guard'
+import { withStaff, type StaffContext, requireOrg, bad } from '@/lib/api-guard'
+import { withRequestCampaign } from '@/lib/campaigns/run'
 import { planImport, writeImport, writesNothing, serverProject, type ImportPlan } from '@/lib/ads/klaviyo-import'
 import { writeGate, gateText } from '@/lib/ads/contract'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
@@ -62,7 +63,7 @@ function view(plan: ImportPlan, hash: string) {
   }
 }
 
-export const POST = withStaff(async (req: NextRequest, ctx) => {
+async function handlePost(req: NextRequest, ctx: StaffContext): Promise<Response> {
   const body = await req.json().catch(() => null)
   const orgId = requireOrg(ctx, body?.org_id)
   if (typeof orgId !== 'string') return orgId
@@ -74,7 +75,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
 
   let plan: ImportPlan
   try {
-    plan = await planImport(ctx.db, orgId, csv)
+    plan = await planImport(ctx.db, orgId, csv, new Date(), { ownRowsOnly: true })
   } catch (e) {
     console.error(`[klaviyo-import] plan org=${orgId} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'The file could not be checked against the contacts. Try again.' }, { status: 500 })
@@ -111,4 +112,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     console.error(`[klaviyo-import] write org=${orgId} failed: ${(e as Error).message}`)
     return NextResponse.json({ error: 'The import stopped part way. Run the same file again: rows already written are skipped.' }, { status: 500 })
   }
-})
+}
+
+// a request may name its campaign (`campaign`, a key); none is Dec 15, as before (hub_271)
+export const POST = withStaff(async (req: NextRequest, ctx) => withRequestCampaign(ctx.db, req, () => handlePost(req, ctx)))

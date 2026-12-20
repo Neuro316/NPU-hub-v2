@@ -22,7 +22,7 @@ export interface Speed {
   persons: number; left_out: { total: number; do_not_call: number; existing_client: number; no_phone: number }
   from_signup: Clock; from_arrival: Clock
 }
-export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null } & (
+export type ScorecardEntry = { key: string; label: string; show_rate_target: number; start_at: string | null; frozen_at?: string | null; not_frozen?: boolean } & (
   | { state: 'unavailable'; reason: string }
   | {
       state: State; webinar_spend: Spend; speed: Speed; row: Cols; hooks: (Cols & { hook: string })[]
@@ -107,14 +107,15 @@ function Kept({ w }: { w: ScorecardEntry }) {
 
 export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEntry[]; windowDays: number }) {
   const [open, setOpen] = useState<Record<string, boolean>>({})
-  const target = entries[0]?.show_rate_target ?? 0.4
+  const targets = Array.from(new Set(entries.map((e) => e.show_rate_target)))
+  const target = targets[0] ?? 0.4
   return (
     <div className="bg-white border border-gray-100 rounded-xl p-4 space-y-2">
       <div>
         <p className="text-sm font-bold text-np-dark">Webinar scorecard</p>
         <p className="text-[11px] text-gray-500">These numbers cover the whole webinar and do not follow the range switch.</p>
         {entries.map((w) => w.state === 'unavailable' ? null : (
-          <p key={w.key} className="text-[11px] text-gray-500">{entries.length > 1 ? `${w.label}: ` : ''}Events as of {asOf(w.events_as_of)}. State: {STATE_LABEL[w.state]}.</p>
+          <p key={w.key} className="text-[11px] text-gray-500">{entries.length > 1 ? `${w.label}: ` : ''}Events as of {asOf(w.events_as_of)}. State: {STATE_LABEL[w.state]}.{w.frozen_at ? ` Frozen ${asOf(w.frozen_at)}: later data changes do not move these numbers.` : ''}{w.not_frozen ? ' Completed but not frozen: shown live.' : ''}</p>
         ))}
       </div>
       <div className="overflow-x-auto">
@@ -124,7 +125,7 @@ export function WebinarScorecard({ entries, windowDays }: { entries: ScorecardEn
               <th className={`${TH} text-left`}>Webinar</th>
               <th className={TH}>Registrants</th>
               <th className={TH}>Live attendees</th>
-              <th className={TH}>Show rate<span className="block normal-case tracking-normal text-gray-400">target {Math.round(target * 100)}% or more</span></th>
+              <th className={TH}>Show rate<span className="block normal-case tracking-normal text-gray-400">{targets.length > 1 ? targets.map((t) => `${Math.round(t * 100)}%`).join(' or ') + ' by campaign' : `target ${Math.round(target * 100)}% or more`}</span></th>
               <th className={TH}>Qualified leads (proposed)</th>
               <th className={TH}>Calls booked</th>
               <th className={TH}>Close rate</th>

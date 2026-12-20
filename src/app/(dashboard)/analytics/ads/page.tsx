@@ -8,9 +8,11 @@ import Link from 'next/link'
 import { Megaphone, Loader2, RefreshCw, AlertTriangle, Download } from 'lucide-react'
 import { SettingsPanel, type CampaignSpend } from './settings-panel'
 import { WebinarScorecard, type ScorecardEntry, type Speed } from './scorecard'
+import { CampaignCompare, type Unassigned } from './compare'
 import { EARLY_READ_IMPRESSIONS, DECISION_LEADS, DECISION_SPEND, FATIGUE_FREQUENCY, STALE_IMPORT_HOURS, NOLEAD_VIEWS, NOLEAD_DAYS, NOLEAD_RECENT_DAYS, HOOK_ROWS, type HubAds, type AdLine, type NoLeadFlag, type WorkbookDownloads } from '@/lib/ads/roi'
 import { byHookCsv, byAdCsv, byBroadcastCsv, download } from './export'
 import { BroadcastsSection, type BroadcastsBlock } from './broadcasts'
+import { CampaignSelect, useUrlParam } from '@/components/campaigns/campaign-select'
 import { SPEND_NOT_IMPORTED, WAITING_ON_IMPORT, type OutcomeCells, type GoogleCells } from '@/lib/ads/outcomes'
 import type { OutcomesBlock } from './export'
 
@@ -23,6 +25,8 @@ interface Send {
 interface Run { started_at: string; finished_at: string | null; ok: boolean | null; rows_touched: number | null; error: string | null; detail: any }
 interface Data {
   orgId: string; range: number; since: string; until: string; settings: HubAds; scorecard: ScorecardEntry[]
+  /** the campaign in view, the campaigns compared (empty: one campaign), and every campaign for the dropdown (hub_271) */
+  campaign: string; unassigned?: Unassigned; compare: string[]; hub_campaigns: { key: string; label: string; status: string; event_at: string | null; frozen_at: string | null }[]
   hooks: (Line & { row: string })[]; totals: Line; baseline: (Line & { campaign_name: string })[]; baselineTotal: Line
   ads: AdLine[]; campaigns: CampaignSpend[]; left_out: { amount: number; campaigns: number }; no_leads: NoLeadFlag[]
   workbook?: ({ state: 'ready' } & WorkbookDownloads) | { state: 'unavailable'; reason: string }
@@ -222,6 +226,8 @@ export default function AdsDashboardPage() {
   const [allowed, setAllowed] = useState<boolean | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
+  const [campaign, setCampaign] = useUrlParam('campaign')
+  const [compare, setCompare] = useUrlParam('compare')
   const [importDays, setImportDays] = useState<'7' | '30' | '90' | 'plan'>('7')
   const [running, setRunning] = useState(false)
   const [runMsg, setRunMsg] = useState<string | null>(null)
@@ -236,7 +242,7 @@ export default function AdsDashboardPage() {
   useEffect(() => {
     let live = true
     setErr(null)
-    fetch(`/api/analytics/ads?range=${range}`, { cache: 'no-store' }).then(async (r) => {
+    fetch(`/api/analytics/ads?range=${range}${campaign ? `&campaign=${encodeURIComponent(campaign)}` : ''}${compare ? `&compare=${encodeURIComponent(compare)}` : ''}`, { cache: 'no-store' }).then(async (r) => {
       if (!live) return
       if (r.status === 403) { setAllowed(false); return }
       const d = await r.json().catch(() => ({}))
@@ -244,7 +250,7 @@ export default function AdsDashboardPage() {
       if (r.ok) setData(d); else setErr(d.error || 'The Ads dashboard could not be loaded.')
     }).catch(() => live && setErr('The Ads dashboard could not be loaded.'))
     return () => { live = false }
-  }, [range, reload])
+  }, [range, reload, campaign, compare])
 
   const runImport = useCallback(async () => {
     setRunning(true); setRunMsg(null)
@@ -296,6 +302,7 @@ export default function AdsDashboardPage() {
           {data && <StatusLine d={data} />}
         </div>
         <div className="flex items-center gap-1.5 flex-wrap">
+          <Link href="/analytics/ads/campaigns" className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50">Campaigns</Link>
           <Link href="/analytics" className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50">Growth Dashboard</Link>
           {([7, 30, 90] as const).map((r) => (
             <button key={r} onClick={() => setRange(r)} className={`px-2.5 py-1 text-[11px] rounded-lg border ${range === r ? 'bg-np-blue text-white border-np-blue' : 'border-gray-200 text-gray-600 hover:bg-gray-50'}`}>{r} days</button>
@@ -330,6 +337,28 @@ export default function AdsDashboardPage() {
 
       {data && (
         <>
+          {(data.hub_campaigns?.length ?? 0) > 1 && (
+            <div className="flex flex-wrap items-center gap-4">
+              <CampaignSelect campaigns={data.hub_campaigns} value={data.campaign} onChange={(k) => { setCompare(null); setCampaign(k) }} />
+              <fieldset className="flex flex-wrap items-center gap-3 text-xs text-gray-600">
+                <legend className="sr-only">Compare campaigns</legend>
+                <span>Compare:</span>
+                {data.hub_campaigns.map((c) => {
+                  const picked = (data.compare ?? []).includes(c.key)
+                  return (
+                    <label key={c.key} className="inline-flex items-center gap-1">
+                      <input type="checkbox" checked={picked} onChange={() => {
+                        const next = picked ? data.compare.filter((k) => k !== c.key) : [...data.compare, c.key]
+                        setCompare(next.length ? next.join(',') : null)
+                      }} />
+                      {c.label}
+                    </label>
+                  )
+                })}
+              </fieldset>
+            </div>
+          )}
+          <CampaignCompare entries={data.scorecard ?? []} unassigned={data.unassigned} />
           <WebinarScorecard entries={data.scorecard ?? []} windowDays={data.settings.attribution_window_days} />
 
           <BroadcastsSection block={data.broadcasts} onExport={() => exportCsv('broadcasts')} lastFile={lastFile} />

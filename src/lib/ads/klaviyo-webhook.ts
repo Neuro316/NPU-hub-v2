@@ -12,7 +12,7 @@
 // cyy_registered_at or the cyy_consent_version the page set.
 //
 // PURE. No database, no network, no logging.
-import { HEADER_ALIASES, parseCsv, normHeader, type Field } from '@/lib/ads/klaviyo-import'
+import { HEADER_ALIASES, parseCsv, normHeader, isPrepHeader, type Field } from '@/lib/ads/klaviyo-import'
 import { isStaffTest } from '@/lib/ads/registrations'
 
 /** Fields of the body that are never read: consent text posted by the browser, and the subscription state. */
@@ -56,7 +56,9 @@ export function webhookCsv(body: unknown): { ok: true; csv: string; email: strin
   const lookup = new Map<string, Field>()
   ;(Object.keys(HEADER_ALIASES) as Field[]).forEach((f) => HEADER_ALIASES[f].forEach((a) => lookup.set(norm(a), f)))
   const got = new Map<Field, string>()
+  const prep = new Map<string, string>()
   for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
+    if (isPrepHeader(k)) { prep.set(k.trim(), asText(v)); continue }
     const f = lookup.get(norm(k))
     if (!f || WEBHOOK_DROPPED_FIELDS.includes(f) || got.has(f)) continue
     if (f === 'profile_id' && notAProfileId(asText(v))) continue
@@ -65,8 +67,30 @@ export function webhookCsv(body: unknown): { ok: true; csv: string; email: strin
   const email = String(got.get('email') ?? '').trim()
   if (!email) return { ok: false, reason: 'no_email' }
   const fields = Array.from(got.keys())
-  return { ok: true, csv: `${fields.join(',')}\n${fields.map((f) => csvCell(got.get(f)!)).join(',')}\n`,
+  const head = [...fields, ...Array.from(prep.keys()).map(csvCell)]
+  const cells = [...fields.map((f) => csvCell(got.get(f)!)), ...Array.from(prep.values()).map(csvCell)]
+  return { ok: true, csv: `${head.join(',')}\n${cells.join(',')}\n`,
     email, utmSource: String(got.get('cyy_utm_source') ?? '').trim() }
+}
+
+/**
+ * Pure: what the webhook body says about its campaign (hub_271), read beside the profile fields and never imported:
+ * campaign_key, cyy_workshop (the workshop date), list_id and the sign-up's utm_campaign (cyy_utm_campaign). All
+ * optional; what happens to a body that names none is campaigns.ts pickCampaign's rule. Keys are matched like the CSV headers (case, spaces and
+ * underscores ignored).
+ */
+export function webhookCampaignHint(body: unknown): { campaignKey: string; workshop: string; listId: string; utmCampaign: string } {
+  const out = { campaignKey: '', workshop: '', listId: '', utmCampaign: '' }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return out
+  const norm = (h: string) => String(h ?? '').toLowerCase().replace(/[\s_]+/g, '')
+  for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
+    const n = norm(k), t = asText(v).trim()
+    if (n === 'campaignkey' && !out.campaignKey) out.campaignKey = t
+    else if (n === 'listid' && !out.listId) out.listId = t
+    else if ((n === 'cyyworkshop' || n === 'workshop') && !out.workshop) out.workshop = t
+    else if ((n === 'cyyutmcampaign' || n === 'utmcampaign') && !out.utmCampaign) out.utmCampaign = t
+  }
+  return out
 }
 
 /**

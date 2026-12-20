@@ -22,7 +22,8 @@
 // Logs carry counts and codes only.
 import { NextRequest, NextResponse } from 'next/server'
 import { randomBytes } from 'node:crypto'
-import { withStaff, requireOrg, bad } from '@/lib/api-guard'
+import { withStaff, type StaffContext, requireOrg, bad } from '@/lib/api-guard'
+import { withRequestCampaign } from '@/lib/campaigns/run'
 import { writeGate, gateText } from '@/lib/ads/contract'
 import { serverProject } from '@/lib/ads/klaviyo-import'
 import { loadCyySettings } from '@/lib/ads/zoom-import'
@@ -40,7 +41,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/
 const DEFAULT_SINCE = '2026-12-04'
 const MAX_CSV_CHARS = 5_000_000
 
-export const POST = withStaff(async (req: NextRequest, ctx) => {
+async function handlePost(req: NextRequest, ctx: StaffContext): Promise<Response> {
   const body = await req.json().catch(() => null)
   const orgId = requireOrg(ctx, body?.org_id)
   if (typeof orgId !== 'string') return orgId
@@ -92,4 +93,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     console.info(`[backfill] ${action} org=${orgId} run=${runId ?? 'dry'} source=${r.source} read=${r.read} staff=${r.staffTests} new=${r.newContacts} matched=${r.matched} registrations=${r.registrations} repeat=${r.alreadyRecorded} blocked=${r.blockedBy.length} problem=${r.problem ?? 'none'} wrote=${r.wrote ? r.wrote.registrations : 'none'} errors=${r.wrote?.errors ?? 0}`)
   }
   return NextResponse.json({ ok: true, environment, action, run_id: runId, results })
-})
+}
+
+// a request may name its campaign (`campaign`, a key); none is Dec 15, as before (hub_271)
+export const POST = withStaff(async (req: NextRequest, ctx) => withRequestCampaign(ctx.db, req, () => handlePost(req, ctx)))
