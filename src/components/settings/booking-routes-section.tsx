@@ -6,7 +6,7 @@
 // "booking link to Hub pipeline" config; the server checks every value.
 import { useCallback, useEffect, useState } from 'react'
 import { CalendarCheck, CheckCircle2, AlertTriangle, Save, Trash2 } from 'lucide-react'
-
+import { firstDefaultName } from '@/lib/pipelines/positions'
 interface ApptType { id: string; name: string; retired: boolean }
 interface Pipeline { id: string; name: string; stages: string[] }
 interface Route {
@@ -134,7 +134,7 @@ export function BookingRoutesSection({ orgId }: { orgId: string | undefined }) {
                   <select value={d.pipeline_id} disabled={busy === t.id}
                     onChange={e => {
                       const p = pipelines.find(x => x.id === e.target.value)
-                      edit(t.id, { pipeline_id: e.target.value, stage_name: p?.stages[0] ?? '' })
+                      edit(t.id, { pipeline_id: e.target.value, stage_name: firstDefaultName(p?.stages) })
                     }}
                     className="px-2 py-1.5 text-[11px] border border-gray-100 rounded-lg bg-white max-w-[220px]">
                     <option value="">No pipeline</option>

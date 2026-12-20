@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerSupabase, createAdminSupabase } from '@/lib/supabase';
 import { getOrgTwilioConfig, sendOrgSms, findOrgNumber, CLIENT_STAGES } from '@/lib/twilio-org';
-import { loadPositions } from '@/lib/pipelines/positions';
+import { isLapsedStage, loadPositions } from '@/lib/pipelines/positions';
 import { toE164 } from '@/lib/phone';
 import { replyToTheirText, textSent } from '@/lib/touchpoints/text-state';
 import {
@@ -70,7 +70,7 @@ export async function POST(request: NextRequest) {
     let routeStage: string | null = null;
     try {
       const stages = (await loadPositions(admin, contact.org_id, { contactIds: [contact.id] })).map(p => p.stage_name);
-      routeStage = stages.find(s => CLIENT_STAGES.includes(s)) ?? stages[0] ?? null;
+      routeStage = stages.find(s => CLIENT_STAGES.includes(s)) ?? stages.find(s => !isLapsedStage(s)) ?? stages[0] ?? null;
     } catch (e: any) { console.warn(`[sms/send] positions read skipped: ${e.message}`); }
 
     let twilioMsg;

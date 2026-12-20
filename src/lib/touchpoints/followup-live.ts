@@ -16,7 +16,7 @@ import { replySubject } from '@/lib/drafts/rules'
 import { accessTokenFor, refreshTokenFor } from '@/lib/mail/google'
 import { getMessageForTriage } from '@/lib/mail/gmail'
 import { getOrgTwilioConfig, sendOrgSms, CLIENT_STAGES } from '@/lib/twilio-org'
-import { loadPositions } from '@/lib/pipelines/positions'
+import { isLapsedStage, loadPositions } from '@/lib/pipelines/positions'
 import { getOrCreateConversation, logActivity, updateLastContacted } from '@/lib/crm-server'
 import type { SendDeps } from './followup-send'
 import { draftFollowups, learnSentTexts, type DraftCtx, type FollowupRunOut } from './followup'
@@ -37,7 +37,7 @@ export function liveSmsSender(db: SupabaseClient): SendDeps['sendSms'] {
     let routeStage: string | null = null
     try {
       const stages = (await loadPositions(db, orgId, { contactIds: [contactId] })).map((p) => p.stage_name)
-      routeStage = stages.find((s) => CLIENT_STAGES.includes(s)) ?? stages[0] ?? null
+      routeStage = stages.find((s) => CLIENT_STAGES.includes(s)) ?? stages.find((s) => !isLapsedStage(s)) ?? stages[0] ?? null
     } catch { /* the general line */ }
     let sid: string, from: string | null
     try {
