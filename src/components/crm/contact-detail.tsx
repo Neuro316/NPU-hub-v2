@@ -25,6 +25,7 @@ import { CrmTaskCard, CrmTaskDetail } from '@/components/crm/crm-task-card'
 import { ContactEquipmentTab } from '@/components/crm/contact-equipment-tab'
 import { ContactMarketingTab } from '@/components/marketing/contact-marketing-tab'
 import EmailComposer from '@/components/crm/email-composer'
+import { SentEmailsPanel } from '@/components/crm/sent-emails'
 import { createClient } from '@/lib/supabase-browser'
 import { helpId } from '@/lib/agent/help/help-id'
 import { LeadValueEditor } from '@/components/crm/lead-value'
@@ -532,6 +533,7 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
   const [showTaskCreate, setShowTaskCreate] = useState(false)
   const [selectedTask, setSelectedTask] = useState<CrmTask | null>(null)
   const [showEmailComposer, setShowEmailComposer] = useState(false)
+  const [sentTick, setSentTick] = useState(0) // bumps after a Compose Email is sent, so the card shows it
   const [emailInitialSubject, setEmailInitialSubject] = useState('')
   const [emailInitialBody, setEmailInitialBody] = useState('')
   const [relationships, setRelationships] = useState<ContactRelationship[]>([])
@@ -2147,6 +2149,7 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
               {tab === 'timeline' && (
                 <div className="space-y-0">
                   {/* Timeline tab content - keeping original implementation */}
+                  <SentEmailsPanel contactId={contact.id} reloadKey={sentTick} />
                   {timeline.length === 0 ? (
                     <p className="text-center text-[10px] text-gray-400 py-8">No activity yet</p>
                   ) : timeline.map((ev, i) => {
@@ -2274,7 +2277,7 @@ export default function ContactDetail({ contactId, onClose, onUpdate, cardConfig
         <EmailComposer
           contact={contact}
           onClose={() => { setShowEmailComposer(false); setEmailResourceAttach(null); setEmailInitialSubject(''); setEmailInitialBody('') }}
-          onSent={() => { load(); onUpdate?.() }}
+          onSent={() => { load(); onUpdate?.(); setSentTick(n => n + 1) }}
           attachResource={emailResourceAttach}
           initialSubject={emailInitialSubject}
           initialBody={emailInitialBody}

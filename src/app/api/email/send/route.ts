@@ -8,6 +8,7 @@ import { mergeStageFor } from '@/lib/pipelines/positions';
 import { getOrgSender, sendViaStageScript } from '@/lib/email-sender';
 import { composeEmailDecision } from '@/lib/email-consent';
 import { claimComposeSend, finishComposeSend } from '@/lib/email-send-log';
+import { recordSentBody, senderName } from '@/lib/mail/sent-record';
 
 // POST /api/email/send: a staff member sends one email to one contact from the Hub (Compose Email).
 // Sent through the org's Gmail Apps Script (src/lib/email-sender.ts), from the sender saved in CRM Settings > Email.
@@ -59,6 +60,11 @@ export const POST = withStaff(async (request: NextRequest, ctx) => {
   });
 
   const sendId = await finishComposeSend(admin, claimedId, info, result);
+  // inbox 033: the full body as sent (signature included), the from address and who pressed Send, kept on the send record so the
+  // Hub can show it. Only a successful send stores a body.
+  await recordSentBody(admin, sendId, {
+    from_email: sender.sending_email, body_html: resolvedBody, sent_by: ctx.userId, sent_by_name: await senderName(admin, org_id, ctx.userId),
+  }, result.success);
 
   if (result.success) {
     // Timeline: conversation + contact activity.
