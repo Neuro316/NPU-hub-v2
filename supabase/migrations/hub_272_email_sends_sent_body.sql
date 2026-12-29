@@ -1,7 +1,9 @@
 -- hub_272_email_sends_sent_body.sql
 --
--- STATUS: PROPOSED (hub-campaigns inbox 033). NOT APPLIED anywhere. Runs only on a go from Shane or Cameron, applied by the Hub
--- chat: nonprod (cpasntagxhxitavivwlb) first, then production (htfrfaxlcuyawtlztxxm), each followed by NOTIFY pgrst and the read-back.
+-- STATUS: APPLIED by the Hub chat on Shane's go ("go hub 272", Dec 29 2026, 11:20 AM ET). Nonprod (cpasntagxhxitavivwlb) ledger
+-- version 20261229162055, production (htfrfaxlcuyawtlztxxm) ledger version 20261229162107. NOTIFY pgrst sent. Read-back: the four
+-- nullable columns exist and email_sends still has only the email_sends_via_campaign policy. Shipped with PR 161 (main 6d53bd1).
+-- (hub-campaigns inbox 033.)
 -- Hub band: hub_271 is the highest on main when this was written. Check for a newer number before applying.
 --
 -- WHY: Compose Email keeps only subject and recipient. Shane (Dec 23) wants what was sent visible in the Hub. The existing
