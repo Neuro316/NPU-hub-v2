@@ -67,3 +67,49 @@ export function emailBodies(note: string, linked: { name: string; url?: string }
   }</ul>`
   return { text, html }
 }
+
+// ── Links and saved emails (inbox 019) ──────────────────────────────────────────────────────────────────────────
+
+/** The contact's first name for {first_name}: "there" when blank. */
+export const firstNameOf = (first: unknown) => (typeof first === 'string' && first.trim() ? first.trim() : 'there')
+export const fillFirstName = (text: string, first: unknown) => text.split('{first_name}').join(firstNameOf(first))
+
+export interface TrackedLink { id: string; name: string; url?: string }
+
+/**
+ * The whole email: the note (with {first_name} filled and {link} replaced by the primary tracked link), the other
+ * ticked links as a short list, the large-file download links, then the signature. `url` is absent in the preview
+ * (nothing is minted) and present in the real send. With no tracked links and no signature this is exactly
+ * emailBodies(note, linkedFiles, expiresAt).
+ */
+export function composeEmail(o: {
+  note: string; firstName: unknown; tracked: TrackedLink[]; primaryId: string | null
+  linkedFiles: { name: string; url?: string }[]; expiresAt: Date; signature: string
+}): { text: string; html: string } {
+  const body = fillFirstName(o.note, o.firstName).trim()
+  const usesToken = body.includes('{link}')
+  const primary = usesToken ? o.tracked.find(t => t.id === o.primaryId) ?? (o.tracked.length === 1 ? o.tracked[0] : null) : null
+  const rest = o.tracked.filter(t => t !== primary)
+  const urlText = (t: TrackedLink) => t.url ?? '[tracked link]'
+  const pieces = body.split('{link}')
+  const bodyText = usesToken && primary ? pieces.join(urlText(primary)) : body
+  const bodyHtml = usesToken && primary
+    ? pieces.map(esc).join(primary.url ? `<a href="${esc(primary.url)}">${esc(primary.name)}</a>` : `${esc(primary.name)} [tracked link]`)
+    : esc(body)
+
+  let text = bodyText + '\n'
+  let html = `<div style="white-space:pre-wrap">${bodyHtml}</div>`
+  if (rest.length) {
+    text += `\n${rest.map(t => `- ${t.name}: ${urlText(t)}`).join('\n')}\n`
+    html += `<ul>${rest.map(t => `<li>${t.url ? `<a href="${esc(t.url)}">${esc(t.name)}</a>` : `${esc(t.name)} [tracked link]`}</li>`).join('')}</ul>`
+  }
+  if (o.linkedFiles.length) {
+    // the large-file block of emailBodies, without its (empty) note
+    const tail = emailBodies('x', o.linkedFiles, o.expiresAt)
+    text += tail.text.slice('x\n'.length)
+    html += tail.html.slice(`<div style="white-space:pre-wrap">x</div>`.length)
+  }
+  const sig = o.signature.trim()
+  if (sig) { text += `\n${sig}\n`; html += `<div style="white-space:pre-wrap;margin-top:12px">${esc(sig)}</div>` }
+  return { text, html }
+}
