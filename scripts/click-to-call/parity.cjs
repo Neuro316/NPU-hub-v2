@@ -227,14 +227,24 @@ const work = (f) => norm(fs.readFileSync(path.join(ROOT, f), 'utf8'))
 const stripMarked = (s) => {
   const out = []; let inside = false; let blocks = 0
   for (const line of s.split('\n')) {
-    if (line.includes('CLICK-TO-CALL-BEGIN')) { inside = true; blocks++; continue }
-    if (line.includes('CLICK-TO-CALL-END')) { inside = false; continue }
+    // SENT-EMAILS (Shane, Dec 29): Hub-sent emails shown in the Conversations thread, the second marked block in the page
+    if (line.includes('CLICK-TO-CALL-BEGIN') || line.includes('SENT-EMAILS-BEGIN')) { inside = true; blocks++; continue }
+    if (line.includes('CLICK-TO-CALL-END') || line.includes('SENT-EMAILS-END')) { inside = false; continue }
     if (!inside) out.push(line)
   }
   return { text: out.join('\n'), blocks, unclosed: inside }
 }
 const swap = (s, from, to) => { if (!s.includes(from)) { console.error(`dead anchor: ${from}`); process.exit(2) } return s.replace(from, to) }
 
+const sentLine = (lines, i) => {
+  let inside = false
+  for (let j = 0; j <= i; j++) {
+    if (lines[j].includes('SENT-EMAILS-BEGIN')) inside = true
+    if (j === i) return inside
+    if (lines[j].includes('SENT-EMAILS-END')) inside = false
+  }
+  return false
+}
 const rows = []
 for (const [k, f] of Object.entries(UNTOUCHED)) {
   let now = work(f)
@@ -253,6 +263,8 @@ for (const [k, f] of Object.entries(MARKED)) {
 for (const [k, f] of Object.entries(SINCE_C2C)) {
   let now = work(f)
   if (active.includes('webhook') && k === 'bridge') now = swap(now, "searchParams.get('step')", "searchParams.get('stepx')")
+  // the Conversations page carries the SENT-EMAILS blocks (Shane, Dec 29); only those lines are removed before the byte comparison
+  if (k === 'conversations') now = now.split('\n').filter((l, i, a) => !sentLine(a, i)).join('\n')
   const same = now === base(f, C2C_BASE)
   rows.push({ id: `C_${k}`, ok: same, got: same ? `identical to ${C2C_BASE}` : `differs from ${C2C_BASE}` })
 }

@@ -2,7 +2,8 @@
 
 // The Compose Emails sent to a contact, newest first, each open to the full message as sent (hub-campaigns inbox 033).
 // Read through GET /api/email/sent: the body is not browser-readable, and the server rebuilds it through the email sanitizer.
-// Kept out of comms-timeline.tsx and the conversations page on purpose: click-to-call/parity.cjs pins both to a commit.
+// Shown on the contact card (contact-detail.tsx) and in the Conversations thread (inside a SENT-EMAILS marked block that
+// click-to-call/parity.cjs strips before it compares the page). comms-timeline.tsx is not touched.
 import { useEffect, useState } from 'react'
 import { Mail } from 'lucide-react'
 import { fmtClock, fmtFull } from '@/lib/date-format'
