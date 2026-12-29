@@ -79,8 +79,6 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
   const [note, setNote] = useState(panel.defaults.note)
   const [savedId, setSavedId] = useState('')
   const [primaryLinkId, setPrimaryLinkId] = useState<string | null>(null)
-  const [signature, setSignature] = useState('')
-  const [sigState, setSigState] = useState<'loading' | 'ok' | 'none'>('loading')
   const [preview, setPreview] = useState<Preview | null>(null)
   const [busy, setBusy] = useState<'preview' | 'send' | null>(null)
   const [error, setError] = useState('')
@@ -90,19 +88,7 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
   const edited = useRef({ files: false, note: false, previewed: false })
 
   // any edit invalidates the preview, so Send always follows a preview of what will go
-  useEffect(() => { setPreview(null) }, [checked, subject, note, mailboxId, signature])
-
-  // the sending mailbox's Gmail signature, read through the mailbox; refreshed whenever "Send from" changes
-  useEffect(() => {
-    if (!mailboxId) { setSignature(''); setSigState('none'); return }
-    let live = true
-    setSigState('loading')
-    fetch(`/api/resources/signature?mailbox_id=${encodeURIComponent(mailboxId)}`, { cache: 'no-store' })
-      .then(r => (r.ok ? r.json() : null))
-      .then((d: { signature: string | null } | null) => { if (live) { setSignature(d?.signature ?? ''); setSigState(d?.signature ? 'ok' : 'none') } })
-      .catch(() => { if (live) { setSignature(''); setSigState('none') } })
-    return () => { live = false }
-  }, [mailboxId])
+  useEffect(() => { setPreview(null) }, [checked, subject, note, mailboxId])
 
   const chooseSaved = (id: string) => {
     setSavedId(id)
@@ -148,7 +134,7 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
     try {
       const res = await fetch('/api/resources/send', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contact_id: contactId, mailbox_id: mailboxId || null, resource_ids: ordered, subject, note, signature, primary_link_id: primaryLinkId, send }),
+        body: JSON.stringify({ contact_id: contactId, mailbox_id: mailboxId || null, resource_ids: ordered, subject, note, primary_link_id: primaryLinkId, send }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) { setError(data.error || 'That did not work.'); return }
@@ -238,14 +224,6 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
           )}
         </div>
       )}
-
-      <div className="space-y-0.5">
-        <p className={`${small} text-gray-400`}>
-          Signature {sigState === 'loading' ? '(reading from Gmail...)' : sigState === 'none' ? '(none found for this mailbox; you can type one)' : '(from this mailbox in Gmail; editable)'}
-        </p>
-        <textarea value={signature} onChange={e => setSignature(e.target.value)} maxLength={5000} rows={roomy ? 4 : 3} data-testid="signature"
-          className={`w-full px-2 py-1.5 ${text} border border-gray-100 rounded-lg`} />
-      </div>
 
       {preview && (
         <div className={`p-2 rounded-lg bg-gray-50 space-y-1 ${small} text-gray-600`}>

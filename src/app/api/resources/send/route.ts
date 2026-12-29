@@ -1,7 +1,7 @@
 // GET  /api/resources/send?contact_id=   the Send resources panel (contact card and in-call):
 //                                        active resources, the mailboxes the caller may send
 //                                        from with the default one, and earlier sends
-// POST /api/resources/send {contact_id, mailbox_id, resource_ids, subject, note, signature?, primary_link_id?, send}
+// POST /api/resources/send {contact_id, mailbox_id, resource_ids, subject, note, primary_link_id?, send}
 //                                        send=false: the preview (no links minted, nothing
 //                                        stored); send=true: sends one email from that
 //                                        mailbox and records it. resource_ids may hold link resources
@@ -123,8 +123,6 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (!subject || subject.length > 250) return bad('The subject must be 1 to 250 characters.')
   const note = typeof body.note === 'string' ? body.note.trim() : ''
   if (!note || note.length > 5000) return bad('The note must be 1 to 5,000 characters.')
-  const signature = typeof body.signature === 'string' ? body.signature.trim() : ''
-  if (signature.length > 5000) return bad('The signature must be at most 5,000 characters.')
   const to = contact.email && isUsableEmail(contact.email) ? contact.email.trim() : null
   if (!to) return bad('This contact has no usable email address.')
 
@@ -148,7 +146,7 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (note.includes('{link}') && !primaryId && linkRows.length !== 1) return bad('The note has {link}. Tick the link it stands for, or take {link} out.')
   const compose = (urls: Map<string, string> | null, signed: { name: string; url?: string }[]) => composeEmail({
     note, firstName: contact.first_name, tracked: linkRows.map(l => ({ id: l.id, name: l.name, url: urls?.get(l.id) })),
-    primaryId, linkedFiles: signed, expiresAt, signature,
+    primaryId, linkedFiles: signed, expiresAt,
   })
 
   const mailbox = await chosenMailbox(ctx, body.mailbox_id)

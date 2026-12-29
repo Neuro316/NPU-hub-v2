@@ -9,9 +9,17 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { withStaff, requireOrg, forbidden, bad, type StaffContext } from '@/lib/api-guard'
 import { ONLY_SUPERADMIN, isUuid } from '@/lib/resources/common'
-import { cleanSavedEmail, readSavedEmails, writeSavedEmails, MAX_SAVED, type SavedEmail } from '@/lib/resources/saved-emails'
+import { cleanSavedEmail, readSavedEmails, MAX_SAVED, SAVED_EMAILS_KEY, type SavedEmail } from '@/lib/resources/saved-emails'
+import type { SupabaseClient } from '@supabase/supabase-js'
 
 export const dynamic = 'force-dynamic'
+
+async function writeSavedEmails(db: SupabaseClient, orgId: string, items: SavedEmail[]): Promise<boolean> {
+  const { error } = await db.from('org_settings').upsert(
+    { org_id: orgId, setting_key: SAVED_EMAILS_KEY, setting_value: { items } }, { onConflict: 'org_id,setting_key' })
+  if (error) console.error(`[saved-emails] write failed: ${error.code ?? 'unknown'}`)
+  return !error
+}
 
 async function gate(ctx: StaffContext, orgId: unknown): Promise<string | Response> {
   if (!ctx.isSuperadmin) return forbidden(ONLY_SUPERADMIN)

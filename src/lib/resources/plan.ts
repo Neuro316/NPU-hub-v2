@@ -78,13 +78,13 @@ export interface TrackedLink { id: string; name: string; url?: string }
 
 /**
  * The whole email: the note (with {first_name} filled and {link} replaced by the primary tracked link), the other
- * ticked links as a short list, the large-file download links, then the signature. `url` is absent in the preview
- * (nothing is minted) and present in the real send. With no tracked links and no signature this is exactly
+ * ticked links as a short list, the large-file download links. (The Gmail signature is added after PR 161 lands, with its readSignature.) `url` is absent in the preview
+ * (nothing is minted) and present in the real send. With no tracked links this is exactly
  * emailBodies(note, linkedFiles, expiresAt).
  */
 export function composeEmail(o: {
   note: string; firstName: unknown; tracked: TrackedLink[]; primaryId: string | null
-  linkedFiles: { name: string; url?: string }[]; expiresAt: Date; signature: string
+  linkedFiles: { name: string; url?: string }[]; expiresAt: Date
 }): { text: string; html: string } {
   const body = fillFirstName(o.note, o.firstName).trim()
   const usesToken = body.includes('{link}')
@@ -109,7 +109,5 @@ export function composeEmail(o: {
     text += tail.text.slice('x\n'.length)
     html += tail.html.slice(`<div style="white-space:pre-wrap">x</div>`.length)
   }
-  const sig = o.signature.trim()
-  if (sig) { text += `\n${sig}\n`; html += `<div style="white-space:pre-wrap;margin-top:12px">${esc(sig)}</div>` }
   return { text, html }
 }

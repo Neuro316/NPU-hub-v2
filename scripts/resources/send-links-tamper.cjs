@@ -115,7 +115,7 @@ const load = H.install(out, {
 const req = (body) => ({ json: async () => body, nextUrl: { origin: 'https://hub.test', searchParams: new URLSearchParams() } })
 const rows = []
 const check = (id, ok, got) => rows.push({ id, ok: !!ok, got })
-const base = { mailbox_id: MB, subject: 'Hello', signature: '' }
+const base = { mailbox_id: MB, subject: 'Hello' }
 const reset = () => { db = memDb(); sent = []; failSend = false }
 
 ;(async () => {

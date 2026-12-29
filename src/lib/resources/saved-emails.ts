@@ -2,7 +2,8 @@
 // Saved emails for Send resources (inbox 019, Running List q61): a named subject and body, the link resource that
 // {link} stands for, and any other resources to tick. Stored in org_settings key hub_saved_emails (no migration):
 // { items: SavedEmail[] }. Superadmins add, edit and retire them on the Resources page; retiring keeps the row.
-// Server only for the database calls; cleanSavedEmail and activeOnly are pure.
+// Server only for the read; cleanSavedEmail and activeOnly are pure. The write is in the route (scripts/settings/
+// browser-writes-tamper.cjs: org_settings is written only under src/app/api).
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { isUuid } from '@/lib/resources/common'
 
@@ -55,11 +56,4 @@ export async function readSavedEmails(db: SupabaseClient, orgId: string): Promis
       resource_ids: Array.isArray(s.resource_ids) ? s.resource_ids.filter(isUuid) : [],
       archived_at: typeof s.archived_at === 'string' ? s.archived_at : null,
     }))
-}
-
-export async function writeSavedEmails(db: SupabaseClient, orgId: string, items: SavedEmail[]): Promise<boolean> {
-  const { error } = await db.from('org_settings').upsert(
-    { org_id: orgId, setting_key: SAVED_EMAILS_KEY, setting_value: { items } }, { onConflict: 'org_id,setting_key' })
-  if (error) console.error(`[saved-emails] write failed: ${error.code ?? 'unknown'}`)
-  return !error
 }
