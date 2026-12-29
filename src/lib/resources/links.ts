@@ -29,7 +29,9 @@ export function newCode(): string {
 
 export const linkUrl = (origin: string, code: string) => `${origin.replace(/\/+$/, '')}/r/${code}`
 
-export interface ShareInput { orgId: string; contactId: string; resourceId: string; userId: string; origin: string; now: Date; code?: string }
+export interface ShareInput { orgId: string; contactId: string; resourceId: string; userId: string; origin: string; now: Date; code?: string
+  /** The timeline text. Default: a link copied to share by hand. Send resources says it went into an email. */
+  description?: string }
 export type ShareResult = { ok: true; id: string; code: string; url: string } | { ok: false; status: number; error: string }
 
 /**
@@ -52,7 +54,7 @@ export async function createShareLink(db: SupabaseClient, i: ShareInput): Promis
   const linkId = (link as any).id as string
   const { error: tlErr } = await db.from('contact_timeline').insert({
     org_id: i.orgId, contact_id: i.contactId, event_type: 'resource_link_shared',
-    title: `Resource link made: ${(res as any).name}`.slice(0, 300), description: 'A tracked link was copied to share. The Hub sent nothing.',
+    title: `Resource link made: ${(res as any).name}`.slice(0, 300), description: i.description ?? 'A tracked link was copied to share. The Hub sent nothing.',
     metadata: { link_id: linkId, resource_id: i.resourceId }, source_table: 'hub_resource_links', source_id: linkId,
     actor_type: 'user', actor_id: i.userId, occurred_at: at,
   })

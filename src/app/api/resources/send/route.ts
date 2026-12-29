@@ -1,10 +1,13 @@
 // GET  /api/resources/send?contact_id=   the Send resources panel (contact card and in-call):
 //                                        active resources, the mailboxes the caller may send
 //                                        from with the default one, and earlier sends
-// POST /api/resources/send {contact_id, mailbox_id, resource_ids, subject, note, send}
+// POST /api/resources/send {contact_id, mailbox_id, resource_ids, subject, note, signature_html?, primary_link_id?, send}
 //                                        send=false: the preview (no links minted, nothing
 //                                        stored); send=true: sends one email from that
-//                                        mailbox and records it
+//                                        mailbox and records it. resource_ids may hold link resources
+//                                        too (inbox 019): each becomes a tracked /r/<code> link for this
+//                                        contact, made only on send, and {link} / {first_name} in the note
+//                                        are filled (src/lib/resources/plan.ts composeEmail)
 //
 // Build 2 (docs/plans/hub-resource-library-rulings.md). Platform superadmin and a member
 // of the CONTACT's org (the org comes from the contact row). Sending also needs the mailbox
@@ -19,7 +22,11 @@ import { withStaff, requireOrg, forbidden, bad, type StaffContext } from '@/lib/
 import { listVisible, loadVisible, accessTokenFor, refreshTokenFor, safeMessage, type MailConnectionRow } from '@/lib/mail/google'
 import { isUsableEmail } from '@/lib/contacts/match'
 import { RESOURCE_BUCKET, ONLY_SUPERADMIN, isUuid } from '@/lib/resources/common'
-import { splitFiles, emailBodies, linkExpiry, defaultFrom, LINK_DAYS, DEFAULT_SUBJECT, DEFAULT_NOTE } from '@/lib/resources/plan'
+import { splitFiles, composeEmail, linkExpiry, defaultFrom, LINK_DAYS, DEFAULT_SUBJECT, DEFAULT_NOTE } from '@/lib/resources/plan'
+import { createShareLink } from '@/lib/resources/links'
+import { withSignature } from '@/lib/mail/signature-html'
+import { cleanSignatureHtml, signatureText } from '@/lib/resources/signature-send'
+import { readSavedEmails, activeOnly } from '@/lib/resources/saved-emails'
 import { buildMime, gmailSendRaw } from '@/lib/resources/send'
 import { thumbUrls } from '@/lib/resources/thumb-store'
 
@@ -27,6 +34,8 @@ export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
 interface ResourceRow { id: string; name: string; file_name: string; mime_type: string; size_bytes: number; storage_path: string; is_default_followup: boolean }
+/** A link resource (hub_240): an https address, no file. Ticked in Send resources it goes out as a tracked /r/<code> link. */
+interface LinkRow { id: string; name: string }
 
 async function loadContact(ctx: StaffContext, contactId: unknown) {
   if (!isUuid(contactId)) return null
@@ -69,15 +78,18 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
   if (!contact) return NextResponse.json({ error: 'Not found.' }, { status: 404 })
   const orgId = requireOrg(ctx, contact.org_id)
   if (orgId instanceof Response) return orgId
-  const [resources, sends, mailboxes] = await Promise.all([
+  const [resources, sends, mailboxes, linkRes, savedAll] = await Promise.all([
     // files only: a link resource (hub_240) has no file to attach; it is shared from Share a resource
     ctx.db.from('hub_resources').select('id, name, description, file_name, mime_type, size_bytes, is_default_followup, storage_path')
       .eq('org_id', orgId).is('archived_at', null).not('storage_path', 'is', null).order('sort_order').order('created_at'),
     ctx.db.from('hub_resource_sends').select('id, sent_by, from_address, to_address, subject, attached, linked, sent_at')
       .eq('contact_id', contact.id).order('sent_at', { ascending: false }).limit(10),
     fromOptions(ctx),
+    // link resources: ticked next to the files; each becomes a tracked link for this contact when sent
+    ctx.db.from('hub_resources').select('id, name, kind').eq('org_id', orgId).is('archived_at', null).not('url', 'is', null).order('sort_order').order('created_at'),
+    readSavedEmails(ctx.db, orgId).catch(() => null),
   ])
-  if (resources.error || sends.error) return NextResponse.json({ error: 'Resources could not be loaded.' }, { status: 500 })
+  if (resources.error || sends.error || linkRes.error || !savedAll) return NextResponse.json({ error: 'Resources could not be loaded.' }, { status: 500 })
   const senderIds = Array.from(new Set((sends.data ?? []).map(s => s.sent_by)))
   const { data: senders } = senderIds.length
     ? await ctx.db.from('profiles').select('id, full_name, email').in('id', senderIds)
@@ -87,6 +99,9 @@ export const GET = withStaff(async (req: NextRequest, ctx) => {
   return NextResponse.json({
     resources: (resources.data ?? []).map(({ storage_path: _path, ...r }) => ({ ...r, thumb_url: thumbs.get(r.id) ?? null })),
     to: contact.email && isUsableEmail(contact.email) ? contact.email.trim() : null,
+    first_name: contact.first_name ?? null,
+    links: (linkRes.data ?? []).map(l => ({ id: l.id, name: l.name, kind: l.kind })),
+    saved_emails: activeOnly(savedAll),
     mailboxes,
     default_mailbox_id: defaultFrom(mailboxes)?.id ?? null,
     reason: mailboxes.some(m => m.usable) ? null : NO_MAILBOX,
@@ -112,25 +127,41 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (!note || note.length > 5000) return bad('The note must be 1 to 5,000 characters.')
   const to = contact.email && isUsableEmail(contact.email) ? contact.email.trim() : null
   if (!to) return bad('This contact has no usable email address.')
+  // the sending mailbox's Gmail signature as the person left it in the editor; placed below the note like Compose does
+  const sigHtml = cleanSignatureHtml(body.signature_html)
 
+  // Active resources of the org only: a retired one is refused. A row with a file is attached (or sent as a signed
+  // link when too large); a row with an address is a link resource, sent as a tracked link for this contact.
   const { data: rows, error } = await ctx.db.from('hub_resources')
-    .select('id, name, file_name, mime_type, size_bytes, storage_path, is_default_followup')
-    .eq('org_id', orgId).is('archived_at', null).not('storage_path', 'is', null).in('id', ids as string[])
+    .select('id, name, file_name, mime_type, size_bytes, storage_path, is_default_followup, url')
+    .eq('org_id', orgId).is('archived_at', null).in('id', ids as string[])
   if (error) return NextResponse.json({ error: 'Resources could not be loaded.' }, { status: 500 })
-  const byId = new Map((rows ?? []).map(r => [r.id, r as ResourceRow]))
-  if (byId.size !== ids.length) return bad('One of the checked resources is no longer in the library. Reload and try again.')
-  const files = (ids as string[]).map(id => byId.get(id)!)
+  const byId = new Map((rows ?? []).map(r => [r.id, r]))
+  if (byId.size !== new Set(ids as string[]).size) return bad('One of the checked resources is no longer in the library. Reload and try again.')
+  const picked = Array.from(new Set(ids as string[])).map(id => byId.get(id)!)
+  const files = picked.filter(r => r.storage_path) as unknown as ResourceRow[]
+  const linkRows = picked.filter(r => !r.storage_path && r.url) as unknown as LinkRow[]
   const { attached, linked } = splitFiles(files)
   const expiresAt = linkExpiry(new Date())
   const summary = (f: ResourceRow) => ({ id: f.id, name: f.name, size_bytes: f.size_bytes })
 
+  const addSignature = (b: { text: string; html: string }) => (sigHtml
+    ? { text: `${b.text}\n${signatureText(sigHtml)}\n`, html: withSignature(b.html, sigHtml) } : b)
+  // {link} stands for one ticked link: the one the saved email named, else the only ticked link
+  const primaryId = typeof body.primary_link_id === 'string' && linkRows.some(l => l.id === body.primary_link_id) ? body.primary_link_id : null
+  if (note.includes('{link}') && !primaryId && linkRows.length !== 1) return bad('The note has {link}. Tick the link it stands for, or take {link} out.')
+  const compose = (urls: Map<string, string> | null, signed: { name: string; url?: string }[]) => addSignature(composeEmail({
+    note, firstName: contact.first_name, tracked: linkRows.map(l => ({ id: l.id, name: l.name, url: urls?.get(l.id) })),
+    primaryId, linkedFiles: signed, expiresAt,
+  }))
+
   const mailbox = await chosenMailbox(ctx, body.mailbox_id)
   const from = mailbox.row?.email_address ?? null
   if (body.send !== true) {
-    const preview = emailBodies(note, linked.map(f => ({ name: f.name })), expiresAt)
+    const preview = compose(null, linked.map(f => ({ name: f.name })))
     return NextResponse.json({
       from, to, subject,
-      attached: attached.map(summary), linked: linked.map(summary),
+      attached: attached.map(summary), linked: linked.map(summary), tracked: linkRows.map(l => ({ id: l.id, name: l.name })),
       links_expire_at: linked.length ? expiresAt.toISOString() : null,
       text: preview.text, can_send: !mailbox.reason, reason: mailbox.reason,
     })
@@ -150,7 +181,24 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     if (e || !data) return NextResponse.json({ error: 'A file could not be read from the library. Nothing was sent.' }, { status: 500 })
     attachments.push({ file_name: f.file_name, mime_type: f.mime_type, data: Buffer.from(await data.arrayBuffer()) })
   }
-  const bodies = emailBodies(note, links, expiresAt)
+
+  // One tracked link per ticked link resource, for THIS contact, made the way Share a resource makes one. They are
+  // made only now (a preview mints nothing) and revoked again if the email does not go.
+  const minted: { resource: LinkRow; id: string; url: string }[] = []
+  const origin = req.nextUrl.origin
+  const revokeMinted = async () => {
+    if (!minted.length) return
+    await ctx.db.from('hub_resource_links').update({ revoked_at: new Date().toISOString() }).in('id', minted.map(m => m.id))
+  }
+  for (const l of linkRows) {
+    const r = await createShareLink(ctx.db, {
+      orgId, contactId: contact.id, resourceId: l.id, userId: ctx.userId, origin, now: new Date(),
+      description: 'A tracked link was made for an email from Send resources.',
+    })
+    if (!r.ok) { await revokeMinted(); return NextResponse.json({ error: `${r.error} Nothing was sent.` }, { status: r.status }) }
+    minted.push({ resource: l, id: r.id, url: r.url })
+  }
+  const bodies = compose(new Map(minted.map(m => [m.resource.id, m.url])), links)
   const raw = buildMime({ from: mailbox.row.email_address, to, subject, text: bodies.text, html: bodies.html, attachments })
 
   let gmailId: string
@@ -158,11 +206,16 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
     const token = await accessTokenFor(await refreshTokenFor(ctx.db, mailbox.row.id))
     gmailId = await gmailSendRaw(token, raw)
   } catch (e) {
+    await revokeMinted()
     return NextResponse.json({ error: safeMessage(e) }, { status: 502 })
   }
 
   const sentAt = new Date().toISOString()
-  const linkedRecord = linked.map(f => ({ ...summary(f), expires_at: expiresAt.toISOString() }))
+  // the send row records the signed download links and, with them, the tracked links (tracked: true, link_id)
+  const linkedRecord = [
+    ...linked.map(f => ({ ...summary(f), expires_at: expiresAt.toISOString() })),
+    ...minted.map(m => ({ id: m.resource.id, name: m.resource.name, tracked: true, link_id: m.id })),
+  ]
   const { data: send, error: insErr } = await ctx.db.from('hub_resource_sends').insert({
     org_id: orgId, contact_id: contact.id, sent_by: ctx.userId, mailbox_id: mailbox.row.id,
     from_address: mailbox.row.email_address, to_address: to, subject,
@@ -170,16 +223,16 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   }).select('id').single()
   if (insErr) console.error(`[resources-send] record failed: ${insErr.code ?? 'unknown'}`)
 
-  const names = files.map(f => f.name)
+  const names = [...files.map(f => f.name), ...minted.map(m => m.resource.name)]
   const { error: tlErr } = await ctx.db.from('contact_timeline').insert({
     org_id: orgId, contact_id: contact.id, event_type: 'resources_sent',
-    title: `Resources sent: ${names.length} file${names.length === 1 ? '' : 's'}`,
+    title: minted.length ? `Resources sent: ${names.length} item${names.length === 1 ? '' : 's'}` : `Resources sent: ${names.length} file${names.length === 1 ? '' : 's'}`,
     description: names.join(', ').slice(0, 1000),
-    metadata: { send_id: send?.id ?? null, attached: attached.map(f => f.name), linked: linked.map(f => f.name), from: mailbox.row.email_address },
+    metadata: { send_id: send?.id ?? null, attached: attached.map(f => f.name), linked: linked.map(f => f.name), tracked: minted.map(m => m.resource.name), from: mailbox.row.email_address },
     source_table: 'hub_resource_sends', source_id: send?.id ?? null,
     actor_type: 'user', actor_id: ctx.userId, occurred_at: sentAt,
   })
   if (tlErr) console.error(`[resources-send] timeline failed: ${tlErr.code ?? 'unknown'}`)
 
-  return NextResponse.json({ ok: true, from: mailbox.row.email_address, sent_at: sentAt, attached: attached.length, linked: linked.length })
+  return NextResponse.json({ ok: true, from: mailbox.row.email_address, sent_at: sentAt, attached: attached.length, linked: linked.length, tracked: minted.length })
 })

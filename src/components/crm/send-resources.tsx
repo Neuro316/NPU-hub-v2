@@ -26,11 +26,16 @@ import { Send, Eye, Loader2, CheckCircle2, AlertTriangle, Paperclip, Link2, Fold
 import { ResourceThumb } from '@/components/crm/resource-thumb'
 
 interface Resource { id: string; name: string; description: string | null; file_name: string; mime_type: string; size_bytes: number; is_default_followup: boolean; thumb_url: string | null }
-interface Summary { id: string; name: string; size_bytes: number }
+interface Summary { id: string; name: string; size_bytes?: number }
+interface LinkResource { id: string; name: string; kind: string }
+interface SavedEmail { id: string; name: string; subject: string; body: string; link_resource_id: string | null; resource_ids: string[] }
 interface SendRow { id: string; sent_by_name: string; from_address: string; to_address: string; subject: string; attached: Summary[]; linked: Summary[]; sent_at: string }
 interface Mailbox { id: string; email_address: string; visibility: 'private' | 'shared'; usable: boolean; reason: string | null }
 interface Panel {
   resources: Resource[]
+  links: LinkResource[]
+  saved_emails: SavedEmail[]
+  first_name: string | null
   to: string | null
   mailboxes: Mailbox[]
   default_mailbox_id: string | null
@@ -39,9 +44,11 @@ interface Panel {
   sends: SendRow[]
 }
 interface Suggestion { resource_ids: string[]; note: string | null; call_at: string }
-interface Preview { from: string | null; to: string; subject: string; attached: Summary[]; linked: Summary[]; links_expire_at: string | null; text: string; can_send: boolean; reason: string | null }
+interface Preview { from: string | null; to: string; subject: string; attached: Summary[]; linked: Summary[]; tracked: Summary[]; links_expire_at: string | null; text: string; can_send: boolean; reason: string | null }
 
-const fmtSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
+const fmtSize = (n: number | undefined) => (n === undefined ? '' : n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
+const KIND_NAME: Record<string, string> = { booking_link: 'Booking link', checkout_link: 'Checkout link', quiz: 'Quiz', program_page: 'Program page', video: 'Video', artifact: 'Artifact', other: 'Link' }
+const fillFirst = (t: string, first: string | null) => t.split('{first_name}').join(first && first.trim() ? first.trim() : 'there')
 const fmtWhen = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
 /** The panel data for one contact; null while loading or when the caller may not use it. */
@@ -70,6 +77,11 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
   const [mailboxId, setMailboxId] = useState<string>(panel.default_mailbox_id ?? '')
   const [subject, setSubject] = useState(panel.defaults.subject)
   const [note, setNote] = useState(panel.defaults.note)
+  const [savedId, setSavedId] = useState('')
+  // the sending mailbox's Gmail signature (HTML), editable in place; what is sent is what is shown
+  const sigRef = useRef<HTMLDivElement>(null)
+  const [sigNote, setSigNote] = useState('Reading the signature from Gmail...')
+  const [primaryLinkId, setPrimaryLinkId] = useState<string | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [busy, setBusy] = useState<'preview' | 'send' | null>(null)
   const [error, setError] = useState('')
@@ -80,6 +92,36 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
 
   // any edit invalidates the preview, so Send always follows a preview of what will go
   useEffect(() => { setPreview(null) }, [checked, subject, note, mailboxId])
+
+  // Prefill the signature under the note, and again whenever "Send from" changes (as Compose does for its sender).
+  useEffect(() => {
+    if (!mailboxId) { if (sigRef.current) sigRef.current.innerHTML = ''; setSigNote('Choose a mailbox to read its signature.'); return }
+    let live = true
+    setSigNote('Reading the signature from Gmail...')
+    fetch(`/api/resources/signature?mailbox_id=${encodeURIComponent(mailboxId)}`, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then((d: { html?: string | null; reason?: string } | null) => {
+        if (!live || !sigRef.current) return
+        sigRef.current.innerHTML = d?.html ?? ''
+        setPreview(null)
+        setSigNote(d?.html ? '' : d?.reason === 'empty' ? 'No signature is set for this mailbox in Gmail, so this email will go without one.' : 'The signature could not be read, so this email will go without one.')
+      })
+      .catch(() => { if (live) setSigNote('The signature could not be read, so this email will go without one.') })
+    return () => { live = false }
+  }, [mailboxId])
+
+  const chooseSaved = (id: string) => {
+    setSavedId(id)
+    const se = panel.saved_emails.find(x => x.id === id)
+    if (!se) return
+    // the person can still edit everything; {link} stays in the note and is filled when it is sent
+    edited.current.files = true; edited.current.note = true
+    setSubject(se.subject)
+    setNote(fillFirst(se.body, panel.first_name))
+    setChecked(Array.from(new Set([...(se.link_resource_id ? [se.link_resource_id] : []), ...se.resource_ids]))
+      .filter(rid => panel.resources.some(r => r.id === rid) || panel.links.some(l => l.id === rid)))
+    setPrimaryLinkId(se.link_resource_id)
+  }
 
   useEffect(() => {
     if (!panel.resources.length) return
@@ -102,7 +144,7 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
     return () => { clearTimeout(timer); ctrl.abort() }
   }, [contactId, panel]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const ordered = useMemo(() => panel.resources.filter(r => checked.includes(r.id)).map(r => r.id), [panel, checked])
+  const ordered = useMemo(() => [...panel.resources, ...panel.links].filter(r => checked.includes(r.id)).map(r => r.id), [panel, checked])
   const mailbox = panel.mailboxes.find(m => m.id === mailboxId) ?? null
   const text = roomy ? 'text-sm' : 'text-[11px]'
   const small = roomy ? 'text-xs' : 'text-[10px]'
@@ -112,12 +154,12 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
     try {
       const res = await fetch('/api/resources/send', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contact_id: contactId, mailbox_id: mailboxId || null, resource_ids: ordered, subject, note, send }),
+        body: JSON.stringify({ contact_id: contactId, mailbox_id: mailboxId || null, resource_ids: ordered, subject, note, signature_html: sigRef.current?.innerHTML ?? '', primary_link_id: primaryLinkId, send }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) { setError(data.error || 'That did not work.'); return }
       if (!send) { edited.current.previewed = true; setPreview(data); return }
-      onSent(`Sent to ${panel.to} from ${data.from}: ${data.attached} attached${data.linked ? `, ${data.linked} as links` : ''}.`)
+      onSent(`Sent to ${panel.to} from ${data.from}: ${data.attached} attached${data.linked ? `, ${data.linked} as download links` : ''}${data.tracked ? `, ${data.tracked} tracked link${data.tracked === 1 ? '' : 's'}` : ''}.`)
     } finally { setBusy(null) }
   }
 
@@ -126,6 +168,17 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
       {!panel.to && <p className={`${small} text-red-500`}>This contact has no usable email address.</p>}
       {panel.reason && <p className={`${small} text-amber-600`}>{panel.reason}</p>}
       {error && <p className={`flex items-center gap-1 ${small} text-red-600`}><AlertTriangle size={11} /> {error}</p>}
+
+      {panel.saved_emails.length > 0 && (
+        <label className={`flex items-center gap-2 ${small} text-gray-500`}>
+          <span className="flex-shrink-0">Saved email</span>
+          <select value={savedId} onChange={e => chooseSaved(e.target.value)} data-testid="saved-email"
+            className={`flex-1 min-w-0 px-2 py-1.5 ${text} text-np-dark border border-gray-100 rounded-lg bg-white`}>
+            <option value="">None</option>
+            {panel.saved_emails.map(se => <option key={se.id} value={se.id}>{se.name}</option>)}
+          </select>
+        </label>
+      )}
 
       {panel.mailboxes.length > 0 && (
         <label className={`flex items-center gap-2 ${small} text-gray-500`}>
@@ -143,7 +196,7 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
       )}
       {mailbox?.reason && <p className={`${small} text-amber-600`}>{mailbox.reason}</p>}
 
-      {panel.resources.length === 0 ? (
+      {panel.resources.length === 0 && panel.links.length === 0 ? (
         <p className={`${text} text-gray-400`}>The library is empty. Add files on the Resources page.</p>
       ) : (
         <div className="space-y-1">
@@ -160,6 +213,19 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
               </span>
             </label>
           ))}
+          {panel.links.length > 0 && (
+            <>
+              <p className={`${small} font-bold text-gray-400 uppercase tracking-wider pt-1`}>Links (each goes out as a tracked link for this contact)</p>
+              {panel.links.map(l => (
+                <label key={l.id} className={`flex items-center gap-2 ${text} text-np-dark cursor-pointer`}>
+                  <input type="checkbox" checked={checked.includes(l.id)} className="rounded border-gray-300"
+                    onChange={e => { edited.current.files = true; setChecked(prev => (e.target.checked ? [...prev, l.id] : prev.filter(x => x !== l.id))) }} />
+                  <Link2 size={12} className="text-gray-400 flex-shrink-0" />
+                  <span className="flex-1 min-w-0">{l.name} <span className="text-gray-400">· {KIND_NAME[l.kind] ?? 'Link'}</span></span>
+                </label>
+              ))}
+            </>
+          )}
         </div>
       )}
       <input value={subject} onChange={e => setSubject(e.target.value)} maxLength={250} placeholder="Subject"
@@ -179,12 +245,22 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
         </div>
       )}
 
+      <div className="space-y-0.5">
+        <p className={`${small} text-gray-400`}>Signature (from this mailbox in Gmail, editable)</p>
+        <div ref={sigRef} contentEditable suppressContentEditableWarning data-testid="signature" onInput={() => setPreview(null)}
+          className={`w-full min-h-[2.5rem] px-2 py-1.5 ${text} border border-gray-100 rounded-lg`} />
+        {sigNote && <p className={`${small} text-amber-600`}>{sigNote}</p>}
+      </div>
+
       {preview && (
         <div className={`p-2 rounded-lg bg-gray-50 space-y-1 ${small} text-gray-600`}>
           <p><span className="text-gray-400">From</span> {preview.from ?? 'no mailbox'} <span className="text-gray-400">to</span> {preview.to}</p>
           <p><span className="text-gray-400">Subject</span> {preview.subject}</p>
           {preview.attached.length > 0 && (
             <p className="flex items-start gap-1"><Paperclip size={10} className="mt-0.5" /> Attached: {preview.attached.map(a => `${a.name} (${fmtSize(a.size_bytes)})`).join(', ')}</p>
+          )}
+          {preview.tracked?.length > 0 && (
+            <p className="flex items-start gap-1"><Link2 size={10} className="mt-0.5" /> Tracked links made when you send: {preview.tracked.map(a => a.name).join(', ')}</p>
           )}
           {preview.linked.length > 0 && preview.links_expire_at && (
             <p className="flex items-start gap-1 text-amber-700"><Link2 size={10} className="mt-0.5" />

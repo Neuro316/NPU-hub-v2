@@ -22,6 +22,7 @@ import { createClient } from '@/lib/supabase-browser'
 import { ResourceThumb } from '@/components/crm/resource-thumb'
 import { thumbKind } from '@/lib/resources/thumbs'
 import { RESOURCE_KINDS, KIND_LABEL, type ResourceKind } from '@/lib/resources/common'
+import { SavedEmails } from '@/components/resources/saved-emails'
 import { LinkResources, OwnerSelect, StepsUsing, type LinkResource, type StaffOption } from '@/components/resources/link-resources'
 
 interface Resource {
@@ -319,6 +320,8 @@ export default function ResourcesPage() {
 
       <h2 className="text-xs font-bold text-np-dark pt-1">Links</h2>
       {allowed === true && <LinkResources items={activeLinks} staff={staff} busy={busy} call={call} reload={load} />}
+
+      {allowed === true && orgId && <SavedEmails orgId={orgId} />}
 
       <div>
         <button onClick={() => setShowArchived(v => !v)} className="text-[11px] text-gray-400 hover:text-np-dark">
