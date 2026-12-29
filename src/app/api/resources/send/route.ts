@@ -1,7 +1,7 @@
 // GET  /api/resources/send?contact_id=   the Send resources panel (contact card and in-call):
 //                                        active resources, the mailboxes the caller may send
 //                                        from with the default one, and earlier sends
-// POST /api/resources/send {contact_id, mailbox_id, resource_ids, subject, note, primary_link_id?, send}
+// POST /api/resources/send {contact_id, mailbox_id, resource_ids, subject, note, signature_html?, primary_link_id?, send}
 //                                        send=false: the preview (no links minted, nothing
 //                                        stored); send=true: sends one email from that
 //                                        mailbox and records it. resource_ids may hold link resources
@@ -24,6 +24,8 @@ import { isUsableEmail } from '@/lib/contacts/match'
 import { RESOURCE_BUCKET, ONLY_SUPERADMIN, isUuid } from '@/lib/resources/common'
 import { splitFiles, composeEmail, linkExpiry, defaultFrom, LINK_DAYS, DEFAULT_SUBJECT, DEFAULT_NOTE } from '@/lib/resources/plan'
 import { createShareLink } from '@/lib/resources/links'
+import { withSignature } from '@/lib/mail/signature-html'
+import { cleanSignatureHtml, signatureText } from '@/lib/resources/signature-send'
 import { readSavedEmails, activeOnly } from '@/lib/resources/saved-emails'
 import { buildMime, gmailSendRaw } from '@/lib/resources/send'
 import { thumbUrls } from '@/lib/resources/thumb-store'
@@ -125,6 +127,8 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   if (!note || note.length > 5000) return bad('The note must be 1 to 5,000 characters.')
   const to = contact.email && isUsableEmail(contact.email) ? contact.email.trim() : null
   if (!to) return bad('This contact has no usable email address.')
+  // the sending mailbox's Gmail signature as the person left it in the editor; placed below the note like Compose does
+  const sigHtml = cleanSignatureHtml(body.signature_html)
 
   // Active resources of the org only: a retired one is refused. A row with a file is attached (or sent as a signed
   // link when too large); a row with an address is a link resource, sent as a tracked link for this contact.
@@ -141,13 +145,15 @@ export const POST = withStaff(async (req: NextRequest, ctx) => {
   const expiresAt = linkExpiry(new Date())
   const summary = (f: ResourceRow) => ({ id: f.id, name: f.name, size_bytes: f.size_bytes })
 
+  const addSignature = (b: { text: string; html: string }) => (sigHtml
+    ? { text: `${b.text}\n${signatureText(sigHtml)}\n`, html: withSignature(b.html, sigHtml) } : b)
   // {link} stands for one ticked link: the one the saved email named, else the only ticked link
   const primaryId = typeof body.primary_link_id === 'string' && linkRows.some(l => l.id === body.primary_link_id) ? body.primary_link_id : null
   if (note.includes('{link}') && !primaryId && linkRows.length !== 1) return bad('The note has {link}. Tick the link it stands for, or take {link} out.')
-  const compose = (urls: Map<string, string> | null, signed: { name: string; url?: string }[]) => composeEmail({
+  const compose = (urls: Map<string, string> | null, signed: { name: string; url?: string }[]) => addSignature(composeEmail({
     note, firstName: contact.first_name, tracked: linkRows.map(l => ({ id: l.id, name: l.name, url: urls?.get(l.id) })),
     primaryId, linkedFiles: signed, expiresAt,
-  })
+  }))
 
   const mailbox = await chosenMailbox(ctx, body.mailbox_id)
   const from = mailbox.row?.email_address ?? null

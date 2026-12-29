@@ -12,6 +12,7 @@
 //   L_FILES    a send with files only still works as today: same text and html as emailBodies, nothing minted
 //   L_PREVIEW  send=false mints nothing and sends nothing
 //   L_FAIL     when the email does not go, the links made for it are revoked
+//   L_SIG      the signature the person left in the editor goes in below the note (html and text), with no script in it
 //   L_SEED     the seed file adds the three saved emails with {link}, the exact checkout URLs and no promo code
 //
 //   othercontact the link is made for another contact                   {L_ONE}
@@ -20,8 +21,9 @@
 //   previewmint  the preview mints and sends                            {L_PREVIEW}
 //   keeplinks    a failed send leaves its links live                    {L_FAIL}
 //   filesbreak   a files-only email's text changes                      {L_FILES}
+//   nosig        the signature is dropped from the email               {L_SIG}
 //   promo        the seed puts a promo code in an email                 {L_SEED}
-// TAMPER=1 reddens the sum (7).
+// TAMPER=1 reddens the sum (8).
 const fs = require('fs'), path = require('path')
 const H = require('../agent/lib/harness.cjs')
 
@@ -36,9 +38,10 @@ const TAMPERS = {
   previewmint: [[ROUTE, 'if (body.send !== true) {', 'if (false) {']],
   keeplinks: [[ROUTE, '    await revokeMinted()\n    return NextResponse.json({ error: safeMessage(e) }', '    return NextResponse.json({ error: safeMessage(e) }']],
   filesbreak: [[PLAN, "  let text = bodyText + '\\n'\n", "  let text = bodyText + '\\n\\n'\n"]],
+  nosig: [[ROUTE, 'const sigHtml = cleanSignatureHtml(body.signature_html)', "const sigHtml = ''"]],
   promo: [],
 }
-const RED_OF = { othercontact: ['L_ONE'], nofirst: ['L_FILL'], retiredok: ['L_RETIRED'], previewmint: ['L_PREVIEW'], keeplinks: ['L_FAIL'], filesbreak: ['L_FILES'], promo: ['L_SEED'] }
+const RED_OF = { othercontact: ['L_ONE'], nofirst: ['L_FILL'], retiredok: ['L_RETIRED'], previewmint: ['L_PREVIEW'], keeplinks: ['L_FAIL'], filesbreak: ['L_FILES'], nosig: ['L_SIG'], promo: ['L_SEED'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-sendlinks', [ROUTE])
 
@@ -166,6 +169,13 @@ const reset = () => { db = memDb(); sent = []; failSend = false }
   r = await POST(req({ ...base, contact_id: C, resource_ids: [L1], note: 'Here: {link}', send: true }))
   const ls = db.data.hub_resource_links
   check('L_FAIL', r.status === 502 && ls.length === 1 && !!ls[0].revoked_at && db.data.hub_resource_sends.length === 0, { status: r.status, ls })
+
+  // L_SIG
+  reset()
+  r = await POST(req({ ...base, contact_id: C, resource_ids: [L1], note: 'Here: {link}', signature_html: '<div>Cameron Allen<br>Neuro Progeny</div><script>alert(1)</script>', send: true }))
+  m = sent[0] || {}
+  check('L_SIG', r.status === 200 && (m.html || '').includes('data-hub-signature') && (m.html || '').includes('Neuro Progeny') && !/<script/i.test(m.html || '')
+    && (m.text || '').includes('Cameron Allen\nNeuro Progeny') && (m.html || '').indexOf('Here:') < (m.html || '').indexOf('Cameron Allen'), { status: r.status, html: m.html, text: m.text })
 
   // L_SEED
   let sql = fs.readFileSync(path.join(H.ROOT, 'supabase/data/2026-12-28_seed_send_resources_links_and_saved_emails.sql'), 'utf8').replace(/\r\n/g, '\n')

@@ -78,6 +78,9 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
   const [subject, setSubject] = useState(panel.defaults.subject)
   const [note, setNote] = useState(panel.defaults.note)
   const [savedId, setSavedId] = useState('')
+  // the sending mailbox's Gmail signature (HTML), editable in place; what is sent is what is shown
+  const sigRef = useRef<HTMLDivElement>(null)
+  const [sigNote, setSigNote] = useState('Reading the signature from Gmail...')
   const [primaryLinkId, setPrimaryLinkId] = useState<string | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [busy, setBusy] = useState<'preview' | 'send' | null>(null)
@@ -89,6 +92,23 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
 
   // any edit invalidates the preview, so Send always follows a preview of what will go
   useEffect(() => { setPreview(null) }, [checked, subject, note, mailboxId])
+
+  // Prefill the signature under the note, and again whenever "Send from" changes (as Compose does for its sender).
+  useEffect(() => {
+    if (!mailboxId) { if (sigRef.current) sigRef.current.innerHTML = ''; setSigNote('Choose a mailbox to read its signature.'); return }
+    let live = true
+    setSigNote('Reading the signature from Gmail...')
+    fetch(`/api/resources/signature?mailbox_id=${encodeURIComponent(mailboxId)}`, { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then((d: { html?: string | null; reason?: string } | null) => {
+        if (!live || !sigRef.current) return
+        sigRef.current.innerHTML = d?.html ?? ''
+        setPreview(null)
+        setSigNote(d?.html ? '' : d?.reason === 'empty' ? 'No signature is set for this mailbox in Gmail, so this email will go without one.' : 'The signature could not be read, so this email will go without one.')
+      })
+      .catch(() => { if (live) setSigNote('The signature could not be read, so this email will go without one.') })
+    return () => { live = false }
+  }, [mailboxId])
 
   const chooseSaved = (id: string) => {
     setSavedId(id)
@@ -134,7 +154,7 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
     try {
       const res = await fetch('/api/resources/send', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contact_id: contactId, mailbox_id: mailboxId || null, resource_ids: ordered, subject, note, primary_link_id: primaryLinkId, send }),
+        body: JSON.stringify({ contact_id: contactId, mailbox_id: mailboxId || null, resource_ids: ordered, subject, note, signature_html: sigRef.current?.innerHTML ?? '', primary_link_id: primaryLinkId, send }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) { setError(data.error || 'That did not work.'); return }
@@ -224,6 +244,13 @@ function SendForm({ contactId, panel, onCancel, onSent, roomy = false }: {
           )}
         </div>
       )}
+
+      <div className="space-y-0.5">
+        <p className={`${small} text-gray-400`}>Signature (from this mailbox in Gmail, editable)</p>
+        <div ref={sigRef} contentEditable suppressContentEditableWarning data-testid="signature" onInput={() => setPreview(null)}
+          className={`w-full min-h-[2.5rem] px-2 py-1.5 ${text} border border-gray-100 rounded-lg`} />
+        {sigNote && <p className={`${small} text-amber-600`}>{sigNote}</p>}
+      </div>
 
       {preview && (
         <div className={`p-2 rounded-lg bg-gray-50 space-y-1 ${small} text-gray-600`}>
