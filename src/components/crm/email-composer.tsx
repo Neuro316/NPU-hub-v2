@@ -10,6 +10,7 @@ import { useWorkspace } from '@/lib/workspace-context'
 import type { CrmContact } from '@/types/crm'
 import { fetchContactPositions } from '@/lib/pipelines/client'
 import { readOrgSettingValue } from '@/lib/org-settings-client'
+import { withSignature } from '@/lib/mail/signature-html'
 
 interface PipelineResource {
   id: string
@@ -54,6 +55,9 @@ export default function EmailComposer({
   // The contact's stage in each pipeline they are in (contact_pipeline_positions).
   // contacts.pipeline_stage is legacy and not read.
   const [stageNames, setStageNames] = useState<string[]>([])
+  // The sender's Gmail signature (inbox 033), placed below the message like Gmail does. null: none was read, and the composer says so.
+  const signatureRef = useRef<string | null>(null)
+  const [sigNote, setSigNote] = useState('')
 
   useEffect(() => {
     if (!currentOrg) return
@@ -96,6 +100,28 @@ export default function EmailComposer({
       editorRef.current.innerHTML = initialBody
     }
   }, [initialBody])
+
+  // Prefill the sender's Gmail signature below the message. It is part of the editor, so the person sees it, can edit it,
+  // and what is sent is what is shown. If it cannot be read the email goes without one and the composer says so.
+  useEffect(() => {
+    if (!currentOrg) return
+    let cancelled = false
+    fetch(`/api/email/signature?org_id=${encodeURIComponent(currentOrg.id)}`)
+      .then(r => r.json())
+      .then((d: { html?: string | null; reason?: string }) => {
+        if (cancelled) return
+        if (d?.html && editorRef.current && !editorRef.current.querySelector('[data-hub-signature]')) {
+          signatureRef.current = d.html
+          editorRef.current.innerHTML = withSignature(editorRef.current.innerHTML, d.html)
+        } else if (!d?.html && d?.reason !== 'empty') {
+          setSigNote('The signature could not be read, so this email will go without one.')
+        } else if (!d?.html) {
+          setSigNote('No signature is set for this sender in Gmail, so this email will go without one.')
+        }
+      })
+      .catch(() => { if (!cancelled) setSigNote('The signature could not be read, so this email will go without one.') })
+    return () => { cancelled = true }
+  }, [currentOrg?.id])
 
   const MERGE_TAGS = [
     { tag: '{{first_name}}', label: 'First Name', preview: contact.first_name },
@@ -154,7 +180,7 @@ export default function EmailComposer({
 
       if (data.subject && !subject) setSubject(data.subject)
       if (data.body_html && editorRef.current) {
-        editorRef.current.innerHTML = data.body_html
+        editorRef.current.innerHTML = withSignature(data.body_html, signatureRef.current)
       }
       setShowAiPanel(false)
     } catch {
@@ -390,6 +416,8 @@ export default function EmailComposer({
             onFocus={() => { setShowMergeTags(false); setShowResources(false) }}
           />
         </div>
+
+        {sigNote && <p className="px-4 pb-1 text-[9px] text-amber-600">{sigNote}</p>}
 
         {/* Attached Resources */}
         {attachedResources.length > 0 && (
