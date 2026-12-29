@@ -64,7 +64,7 @@ export function readTestEmails(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && !!x.trim()).map(norm) : []
 }
 
-/** The hook as stored in metadata.hook: H0 to H7, W1, a hook code, or 'organic'. A tag (hook:H3) is read too. */
+/** The hook as stored in metadata.hook: H0 to H9, W1, a hook code, or 'organic'. A tag (hook:H3) is read too. */
 export function hookValue(hookOrTag: string | null | undefined): string {
   const s = String(hookOrTag ?? '').trim().replace(/^hook:/i, '')
   return s || 'organic'

@@ -3,7 +3,7 @@
 //
 // Ads dashboard v1 (src/lib/ads/roi.ts) and the Meta spend import (src/lib/ads/spend.ts). Checks:
 //   A_HOOK       the hook row is the first H0 to H7 token of the ad name, without regard to case; a bare H0 is H0;
-//                H8, H10 and W12 are not hooks (H7 became a hook Dec 5 2026)
+//                H10 and W12 are not hooks (H7 became a hook Dec 5 2026; H8 and H9 on Dec 28, inbox 021)
 //   A_W1         W1 wins over an H# token, from the ad name or from a W1 token in the ad set name; a bare W1 is W1
 //   A_BASELINE   a spend name with no hook ("OCT 10/20 webinar 1 - Copy") is baseline; a contact with no ad is organic
 //   A_INCLUDE    an empty include list keeps every campaign (a null name too); an entry keeps names containing it,
@@ -221,7 +221,7 @@ const H = require('../agent/lib/harness.cjs')
 
 const OUT = 'lib/ads/outcomes.ts', REG = 'lib/ads/registrations.ts', GSP = 'lib/ads/google-spend.ts', ROI = 'lib/ads/roi.ts', SP = 'lib/ads/spend.ts', CAPI = 'lib/ads/capi.ts', CONTRACT = 'lib/ads/contract.ts', BC = 'lib/ads/broadcasts.ts'
 const TAMPERS = {
-  rowparse: [[ROI, 'const H_TOKEN = /^H[0-7]$/', 'const H_TOKEN = /^h[0-7]$/']],
+  rowparse: [[ROI, 'const H_TOKEN = /^H[0-9]$/', 'const H_TOKEN = /^h[0-9]$/']],
   // its own H pattern, so the defect shows even when rowparse has broken H_TOKEN (TAMPER=1)
   w1first: [[ROI, "includes('W1')) return 'W1'\n", "includes('W1')) return (own.find((t) => /^H[0-7]$/.test(t)) ?? 'W1') as AdsRow\n"]],
   baseline: [[ROI, "  return kind === 'spend' ? 'baseline' : 'organic'\n", "  return 'organic'\n"]],
@@ -280,7 +280,7 @@ const TAMPERS = {
     [ROI, '    if (!(views >= NOLEAD_VIEWS && leads === 0)) return\n', '    if (!(views > NOLEAD_VIEWS && leads === 0)) return\n'],
   ],
   noleadwhere: [[ROI, 'banner: lastSpend >= recentFrom', 'banner: true']],
-  h7row: [[ROI, "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const", "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'W1'] as const"]],
+  h7row: [[ROI, "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8', 'H9', 'W1'] as const", "export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H8', 'H9', 'W1'] as const"]],
   workbook: [
     [ROI, '  for (const person of groupPeople(cards.slice())) {\n', '  for (const person of cards.map((c) => [c])) {\n'],
     [ROI, "    byHook[hook !== 'organic' ? hook : named ? 'other' : 'organic']++\n", "    byHook[hook !== 'organic' ? hook : 'organic']++\n"],
@@ -378,7 +378,8 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     ['bare H0 (Klaviyo form)', rowOf('H0', null, 'contact'), 'H0'],
     ['lower case', rowOf('np_live_h5_warm_static', null, 'spend'), 'H5'],
     ['H7 (Dec 5 ads)', rowOf('NP_Live_H7_Overstimulated_US-CA_woodsvideo', null, 'spend'), 'H7'],
-    ['H8 is not a hook', rowOf('NP_Live_H8_cold_video', null, 'contact'), 'organic'],
+    ['H10 is not a hook', rowOf('NP_Live_H10_cold_video', null, 'contact'), 'organic'],
+    ['H8 and H9 are hooks', [rowOf('NP_Live_H8_cold_video', null, 'contact'), rowOf('control_h9', null, 'spend')], ['H8', 'H9']],
     ['H10 is not a hook', rowOf('H10', null, 'contact'), 'organic'],
     ['W12 is not W1', rowOf('W12', null, 'contact'), 'organic'],
   ])
@@ -1128,7 +1129,7 @@ const LISTS = (include, exclude = []) => ({ campaign_name_include: include, camp
     const of = (row) => { const h = t.hooks.find((x) => x.row === row); return h ? h.spend : null }
     const h6 = of('H6')
     run('H_H7ROW', [
-      ['H7 sits between H6 and W1', HOOK_ROWS.slice(-3), ['H6', 'H7', 'W1']],
+      ['H7 to H9 sit between H6 and W1', HOOK_ROWS.slice(-5), ['H6', 'H7', 'H8', 'H9', 'W1']],
       ['Spend by hook: H7 holds its spend as H6 does', of('H7') === null ? null : of('H7') * 10, h6 * 7],
       ['never in baseline while H6 is not', t.baselineTotal.spend, h6 === 10 ? 0 : 17],
       ['webinar spend: H7 as H6', w.byHook.H7 === undefined ? null : w.byHook.H7 * 10, w.byHook.H6 * 7],
