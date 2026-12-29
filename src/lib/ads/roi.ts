@@ -3,7 +3,7 @@
 // (scripts/ads/analytics-tamper.cjs) tests them directly. Two imports, both pure: the same-person rule (groupPeople) and
 // the shared qualified-lead rule (isQualifiedLead, src/lib/ads/contract.ts).
 //
-// Rows: H0 to H7 and W1 are the hook rows (H7 replaced H4 in the ads published Dec 5 2026; H2, H3 and H4 stay for history). A spend row whose ad name has no hook is "baseline" (earlier and other
+// Rows: H0 to H9 and W1 are the hook rows (H7 replaced H4 in the ads published Dec 5 2026; H2, H3 and H4 stay for history). A spend row whose ad name has no hook is "baseline" (earlier and other
 // campaigns, shown by campaign_name, never added into the hook totals). A contact with no ad, or an ad name with no
 // hook, is "organic".
 //
@@ -13,16 +13,16 @@
 import { groupPeople } from '@/lib/contacts/same-person'
 import { isQualifiedLead } from '@/lib/ads/contract'
 
-export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'W1'] as const
+export const HOOK_ROWS = ['H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7', 'H8', 'H9', 'W1'] as const
 export type HookRow = (typeof HOOK_ROWS)[number]
 export type AdsRow = HookRow | 'organic' | 'baseline'
 
-const H_TOKEN = /^H[0-7]$/
+const H_TOKEN = /^H[0-9]$/
 const tokens = (s: string | null | undefined): string[] =>
   (s ?? '').split(/[^A-Za-z0-9]+/).filter(Boolean).map((t) => t.toUpperCase())
 
 /**
- * The row for an ad name (and its ad set name). W1 wins when either name has a W1 token; otherwise the first H0 to H7
+ * The row for an ad name (and its ad set name). W1 wins when either name has a W1 token; otherwise the first H0 to H9
  * token of the ad name; otherwise baseline for a spend row and organic for a contact. Tokens are split on anything
  * that is not a letter or a digit, without regard to case, so H7, H10 and W12 are not hooks. A bare "H0" or "W1"
  * (the Klaviyo cyy_utm_content form) parses the same way.
@@ -291,7 +291,7 @@ export interface SpendTables {
 }
 
 /**
- * Hook rows H0 to H7 then W1 (always all nine, zeros when there is no spend), the hook totals, and the baseline by
+ * Hook rows H0 to H9 then W1 (always all eleven, zeros when there is no spend), the hook totals, and the baseline by
  * campaign_name (sorted by spend), from spend rows that count (countsCampaign). Baseline is never in the hook totals.
  */
 export function spendTables(rows: readonly SpendLike[], lists: CampaignLists): SpendTables {
@@ -599,7 +599,7 @@ export function personHook(a: Pick<ScoreAttribution, 'ad_name' | 'adset_name' | 
 export interface WebinarSpend { total: number; byHook: Record<HookRow, number> }
 
 /**
- * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H7 or W1, dated on or before lastDate (the
+ * Webinar spend: rows that count (countsCampaign), whose rowOf is H0 to H9 or W1, dated on or before lastDate (the
  * New York date of the webinar's start_at, or hub_campaigns.ad_end) and, when the campaign has an ad start, on or after
  * firstDate (hub_271), so a later webinar does not count an earlier one's spend. No firstDate: no start boundary, which
  * is Dec 15's rule. Baseline-named rows are never in it. Independent of the page's range.
@@ -747,7 +747,7 @@ export interface Scorecard {
 }
 
 /**
- * The eight columns for one webinar, and the same per hook (H0 to H7, W1, organic; they add up to the row for every
+ * The eight columns for one webinar, and the same per hook (H0 to H9, W1, organic; they add up to the row for every
  * count). contacts are every contact with a card in the webinar's pipeline; attribution and events are theirs.
  * A person is in the row when one of their cards has an attribution row from ROW_SOURCES. One person counts once:
  * cards are grouped with the same-person rule (groupPeople, on these rows only). Their first touch is the earliest

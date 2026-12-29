@@ -371,8 +371,9 @@ export const alreadyGranted = (kind: 'marketing' | 'service', marketing: string 
  * suppressed or never subscribed records nothing. A revocation of either kind on the channel blocks the grant. An
  * unknown cyy_consent_version records nothing for the row. `versions` defaults to the built-in CYY_PAGE_VERSIONS.
  */
-export function decideConsent(row: KlaviyoProfileRow, f: ConsentFacts, versions: readonly PageVersion[] = CYY_PAGE_VERSIONS): { grants: ConsentGrant[]; skipped: string[] } {
+export function decideConsent(row: KlaviyoProfileRow, f: ConsentFacts, versions: readonly PageVersion[] = CYY_PAGE_VERSIONS): { grants: ConsentGrant[]; skipped: string[]; enrollExisting: boolean } {
   const grants: ConsentGrant[] = [], skipped: string[] = []
+  let enrollExisting = false
   const w = wordingOf(row, versions)
   const grant = (channel: 'email' | 'sms', kind: ConsentKind): ConsentGrant => ({
     channel, kind, text: w![channel].text, version: w!.version.effective_at, consent_version: w!.version.consent_version ?? null, by: w!.by,
@@ -395,10 +396,14 @@ export function decideConsent(row: KlaviyoProfileRow, f: ConsentFacts, versions:
     else if (f.doNotContact) skipped.push('sms:do_not_contact')
     else if (revoked(f.smsMarketing) || revoked(f.smsService)) skipped.push('sms:opted_out')
     else if (f.suppressedSms) skipped.push('sms:suppressed')
-    else if (alreadyGranted(w.version.sms_kind, f.smsMarketing, f.smsService)) skipped.push('sms:already_granted')
+    else if (alreadyGranted(w.version.sms_kind, f.smsMarketing, f.smsService)) {
+      // standing text consent (Dec 15) counts for this sign-up's texts (Cameron, Dec 26): no second grant, but it enrolls
+      skipped.push('sms:already_granted')
+      enrollExisting = w.version.sms_kind === 'marketing'
+    }
     else grants.push(grant('sms', w.version.sms_kind))
   }
-  return { grants, skipped }
+  return { grants, skipped, enrollExisting }
 }
 
 /**
@@ -453,6 +458,8 @@ export interface RowPlan {
   existingClient: boolean
   consent: ConsentGrant[]
   consentSkipped: string[]
+  /** the text box is ticked and the contact already holds SMS marketing consent that is in force: enroll without a new grant */
+  smsEnrollExisting: boolean
   leadEvent: Record<string, unknown> | null
   /** the record already there lacks a hook: the keys to add to it (registrations.ts planFill), or null */
   leadFill: LeadFill | null
@@ -528,7 +535,7 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
   return {
     line: p.line, match: f.contact ? 'matched' : 'new', contactId: f.contact?.id ?? null, hook,
     create, attribution, tagsToAdd, tagsWritten: f.contact ? tagsToAdd : want, existingClient: f.enrolled,
-    consent: c.grants, consentSkipped: c.skipped,
+    consent: c.grants, consentSkipped: c.skipped, smsEnrollExisting: c.enrollExisting,
     leadEvent: f.leadRecorded ? null : record,
     leadFill: f.leadRecorded ? planFill(f.leadExisting, record) : null,
     place: activeCampaignKey() !== UNASSIGNED_KEY && forwardMove(f.card, 'Registered') !== null,
@@ -536,7 +543,7 @@ export function planRow(p: ParsedRow, orgId: string, f: RowFacts, nowIso: string
 }
 
 /** Pure: true when the row writes nothing. */
-export const writesNothing = (p: RowPlan) => !p.create && !p.attribution && !p.tagsToAdd.length && !p.consent.length && !p.leadEvent && !p.leadFill && !p.place
+export const writesNothing = (p: RowPlan) => !p.create && !p.attribution && !p.tagsToAdd.length && !p.consent.length && !p.smsEnrollExisting && !p.leadEvent && !p.leadFill && !p.place
 
 /**
  * Pure: the active campaign routes that would turn what the import writes into an enrollment: a 'tag:<slug>' route
@@ -854,6 +861,8 @@ export async function writeImport(db: SupabaseClient, orgId: string, plan: Impor
       // the text box ticked: enrolled in the Choose Your Year text campaign at once (never throws, never fails the row)
       if (!error && isSmsMarketingGrant(g) && (await enrollAfterSmsGrant(contactId!, { utmSource: row.cyy_utm_source })) === 'enrolled') res.smsEnrolled++
     }
+    // a returning contact who ticked the box again: their standing consent enrolls them (the enroll is idempotent per contact)
+    if (p.smsEnrollExisting && (await enrollAfterSmsGrant(contactId!, { utmSource: row.cyy_utm_source })) === 'enrolled') res.smsEnrolled++
     if (p.leadEvent) {
       const lead = stampRun(p.leadEvent, run, { contact: !!p.create, attribution: wroteAttr, tags: tagsWrote, card: p.place, consent: consentWrote })
       const { error } = await db.from('ad_events').insert({ ...lead, contact_id: contactId })

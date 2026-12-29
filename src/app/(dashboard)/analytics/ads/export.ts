@@ -86,7 +86,7 @@ const spendCells = (l: SpendLine | null): Cell[] => (l
   : [null, null, null, null, null, null, null, null])
 
 /**
- * Export by hook: H0 to H7, W1, organic, other (workbook downloads only), Total (hook rows only), then the Google Ads
+ * Export by hook: H0 to H9, W1, organic, other (workbook downloads only), Total (hook rows only), then the Google Ads
  * keyword rows (source Google). The outcome columns close each line. The last four columns come from the scorecard (whole webinar) and
  * follow its state: empty while waiting on import; attend rate empty until the state is ready.
  */
