@@ -1,40 +1,34 @@
 #!/usr/bin/env node
 // scripts/mail/sent-both-tamper.cjs   (Hub-sent emails from BOTH tables: Compose and Send resources; Shane, Dec 29 2026)
 //
-// Runs the real src/lib/mail/sent-record.ts, comms/hub-sent.ts and comms/counts.ts against a fake database. Nothing is sent.
+// Runs the real src/lib/mail/sent-record.ts, comms/history.ts and comms/counts.ts against a fake database. Nothing is sent.
 // Checks, each written from what it is for BEFORE any run:
 //   B_RES        a Send resources email (hub_resource_sends) is listed with its subject, from, to, who sent it and what went with it
 //   B_ORDER      the list is in time order, oldest first, across both kinds
 //   B_CONTACT    the resources read is for this contact only
-//   B_N_RES      a Send resources email counts as one email in the card's Emails count
-//   B_N_COMPOSE  a sent Compose email counts as one email, whether or not a body was stored
-//   B_N_FAILED   a Compose send that did not succeed is not counted
-//   B_N_IDS      the count reads this contact and the contacts merged into it
+//   B_ONCE_RES  a Send resources email that also has its hub_mail_sent row (every Hub send does) counts as ONE email in the card's count
+//   B_ONCE_COMP a Compose email that also has its hub_mail_sent row counts as ONE email in the card's count
 // Tamper selectors (red set declared from the intent of each check; disjoint):
 //   dropres      a Send resources email is listed as a Compose email         {B_RES}
 //   nosort       the list is not put in time order                           {B_ORDER}
 //   anycontact   the resources read is not limited to the contact            {B_CONTACT}
-//   nocountres   Send resources emails are left out of the count             {B_N_RES}
-//   needbody     a Compose email counts only when its body was stored        {B_N_COMPOSE}
-//   countfailed  failed Compose sends count too                              {B_N_FAILED}
-//   firstid      the count reads only the first contact id                   {B_N_IDS}
+//   dupres       the Communications list adds a second email for each Send resources email   {B_ONCE_RES}
+//   dupcomp      the Communications list adds a second email for each Compose email           {B_ONCE_COMP}
 // TAMPER=1 turns red exactly the sum. The untampered run exits 0.
 const H = require('../agent/lib/harness.cjs')
-const SR = 'lib/mail/sent-record.ts', HS = 'lib/comms/hub-sent.ts', CT = 'lib/comms/counts.ts'
+const SR = 'lib/mail/sent-record.ts', HI = 'lib/comms/history.ts', CT = 'lib/comms/counts.ts'
 const TAMPERS = {
   dropres: [[SR, "kind: 'resources' as const,", "kind: 'compose' as const,"]],
   nosort: [[SR, "return [...compose, ...resources].sort((a, b) => (Date.parse(a.sent_at) || 0) - (Date.parse(b.sent_at) || 0))", "return [...compose, ...resources]"]],
   anycontact: [[SR, ".eq('contact_id', contactId).order('sent_at', { ascending: true }).limit(200)\n  if (rErr)", ".order('sent_at', { ascending: true }).limit(200)\n  if (rErr)"]],
-  nocountres: [[HS, "if (!r.error) for", "if (false) for"]],
-  needbody: [[HS, ".in('contact_id', s.ids).eq('send_kind', 'compose')\n", ".in('contact_id', s.ids).eq('send_kind', 'compose').not('body_html', 'is', null)\n"]],
-  countfailed: [[HS, "      .eq('status', 'sent')\n", "\n"]],
-  firstid: [[HS, "db.from('email_sends').select('id, from_email, sent_by_name, sent_at')\n      .in('contact_id', s.ids)", "db.from('email_sends').select('id, from_email, sent_by_name, sent_at')\n      .in('contact_id', s.ids.slice(0, 1))"]],
+  dupres: [[HI, "return sortTouches(parts.flat()", "return sortTouches([...parts.flat(), ...((await db.from('hub_resource_sends').select('id, sent_at').in('contact_id', s.ids)).data ?? []).map((x: any) => touch({ id: 'dup:r:' + x.id, type: 'email', direction: 'out', at: x.sent_at, who: null, summary: 'dup' }))]"]],
+  dupcomp: [[HI, "Promise<Touch[]> {\n  const parts = await Promise.all([", "Promise<Touch[]> {\n  const dupcomp = ((await db.from('email_sends').select('id, sent_at').in('contact_id', s.ids)).data ?? []).map((x: any) => touch({ id: 'dup:c:' + x.id, type: 'email', direction: 'out', at: x.sent_at, who: null, summary: 'dup' }))\n  const parts = await Promise.all(["], [HI, ".filter((t) => t.at)).slice(0, 500)", ".filter((t) => t.at)).concat(dupcomp).slice(0, 500)"]],
 }
-const RED_OF = { dropres: ['B_RES'], nosort: ['B_ORDER'], anycontact: ['B_CONTACT'], nocountres: ['B_N_RES'], needbody: ['B_N_COMPOSE'], countfailed: ['B_N_FAILED'], firstid: ['B_N_IDS'] }
+const RED_OF = { dropres: ['B_RES'], nosort: ['B_ORDER'], anycontact: ['B_CONTACT'], dupres: ['B_ONCE_RES'], dupcomp: ['B_ONCE_COMP'] }
 const active = H.selectors(TAMPERS)
 const out = H.compile(TAMPERS, active, 'hub-sent-both')
 const load = H.install(out, {})
-const rec = load(SR), hs = load(HS), counts = load(CT)
+const rec = load(SR), hist = load(HI), counts = load(CT)
 
 // A fake database that applies the contact filter, status filter and body filter the way the real one would.
 const COMPOSE = [
@@ -78,10 +72,23 @@ const makeDb = () => H.stubDb({}, {
   row('B_ORDER', list.length >= 1 && list.every((e, i) => i === 0 || Date.parse(list[i - 1].sent_at) <= Date.parse(e.sent_at)), list.map((e) => `${e.kind}:${e.id}`))
   row('B_CONTACT', list.length > 0 && !list.some((e) => e.id === 'r2'), list.map((e) => e.id))
 
-  const t = await hs.hubSentTouches(makeDb(), { ids: ['k1', 'k2'], orgId: 'o', emails: [], phones: [] })
-  row('B_N_RES', counts.countTouches(t.filter((x) => x.id === 'hubsent:resources:r1')).emails === 1, t.map((x) => x.id))
-  row('B_N_COMPOSE', counts.countTouches(t.filter((x) => x.id === 'hubsent:compose:c-nobody' || x.id === 'hubsent:compose:c-ok')).emails === 2, t.map((x) => x.id))
-  row('B_N_FAILED', !t.some((x) => x.id === 'hubsent:compose:c-failed'), t.map((x) => x.id))
-  row('B_N_IDS', t.some((x) => x.id === 'hubsent:compose:c-merged') && !t.some((x) => x.id === 'hubsent:resources:r2'), t.map((x) => x.id))
+  // the card's count: the Communications list for one contact with ONE Hub send and its hub_mail_sent row
+  const countFor = async (sendTable, sendRow) => {
+    const db = H.stubDb({}, {
+      table: (table, ops) => {
+        if (table === 'contacts') return { data: [{ id: 'k1', org_id: 'o', email: 'a@example.com', phone: null, custom_fields: {}, merged_into_id: null }], error: null }
+        if (table === 'hub_mail_connections') return { data: [{ id: 'box', org_id: 'o', owner_user_id: 'u1', email_address: 'cameron.allen@neuroprogeny.com', visibility: 'shared' }], error: null }
+        if (table === 'hub_mail_sent') return { data: [{ id: 'ms', connection_id: 'box', to_address: 'a@example.com', sent_at: '2026-12-29T15:00:00Z' }], error: null }
+        if (table === sendTable) return { data: [sendRow], error: null }
+        return undefined
+      },
+    })
+    const touches = await hist.loadCommunications(db, { userId: 'u1', isSuperadmin: true }, { ids: ['k1'], orgId: 'o', emails: ['a@example.com'], phones: [] })
+    return { emails: counts.countTouches(touches).emails, ids: touches.map((x) => x.id) }
+  }
+  let n = await countFor('hub_resource_sends', { ...RES[0], contact_id: 'k1' })
+  row('B_ONCE_RES', n.emails === 1, n)
+  n = await countFor('email_sends', { ...COMPOSE[0] })
+  row('B_ONCE_COMP', n.emails === 1, n)
   H.report(rows, active, RED_OF)
 })()
