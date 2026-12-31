@@ -1,6 +1,6 @@
 'use client'
 
-// The Compose Emails sent to a contact, newest first, each open to the full message as sent (hub-campaigns inbox 033).
+// The Hub-sent emails to a contact (Compose and Send resources), newest first, each open to the full message as sent (hub-campaigns inbox 033).
 // Read through GET /api/email/sent: the body is not browser-readable, and the server rebuilds it through the email sanitizer.
 // Shown on the contact card (contact-detail.tsx) and in the Conversations thread (inside a SENT-EMAILS marked block that
 // click-to-call/parity.cjs strips before it compares the page). comms-timeline.tsx is not touched.
@@ -9,7 +9,7 @@ import { Mail } from 'lucide-react'
 import { fmtClock, fmtFull } from '@/lib/date-format'
 import { EmailBody } from '@/components/mail/email-body'
 
-interface SentEmail { id: string; subject: string; to_email: string; from_email: string; sent_by_name: string | null; sent_at: string; html: string }
+interface SentEmail { id: string; subject: string; to_email: string; from_email: string; sent_by_name: string | null; sent_at: string; html: string; kind?: 'compose' | 'resources'; resources?: string[] }
 
 function Row({ e }: { e: SentEmail }) {
   const [open, setOpen] = useState(false)
@@ -25,7 +25,12 @@ function Row({ e }: { e: SentEmail }) {
           Sent{e.sent_by_name ? ` by ${e.sent_by_name}` : ''} from {e.from_email || 'the Hub sender'} to {e.to_email}{open ? '' : ' · click to read'}
         </p>
       </button>
-      {open && <EmailBody html={e.html} htmlFull={null} hasQuote={false} text="" />}
+      {open && e.kind === 'resources' && (
+        <p className="px-3 pb-2 text-[10px] text-gray-500">
+          Send resources email. The Hub keeps no copy of the message text{e.resources?.length ? `. Sent with: ${e.resources.join(', ')}` : ''}.
+        </p>
+      )}
+      {open && e.kind !== 'resources' && <EmailBody html={e.html} htmlFull={null} hasQuote={false} text="" />}
     </div>
   )
 }
