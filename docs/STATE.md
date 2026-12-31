@@ -12,6 +12,9 @@ job (hub-analytics inbox 016 to 020):
 - **Live branch:** `feat/campaign-records`, PR 160.
 - **Migration:** `hub_271_campaign_records` APPLIED Dec 19 by the Hub chat (nonprod ledger 20261219161800, production
   20261219161825). Production has one row, `cyy_dec15`.
+- **Migration:** `hub_272_email_sends_sent_body` APPLIED Dec 29 by the Hub chat on Shane's go ("go hub 272", 11:20 AM ET):
+  nonprod ledger 20261229162055, production 20261229162107. Adds four nullable columns to `email_sends`. PR 161 (Compose
+  signature and sent view) merged by Shane Dec 29, 11:15 AM ET, main 6d53bd1, deploy Ready.
 - **Deadline:** merged and `cyy_dec30` set up before the first Dec 30 sign-up, Sat Dec 26.
 - **Kill switch:** org_settings `hub_campaigns` `{"enabled": false}`. Even then a sign-up naming another workshop is
   Unassigned, not Dec 15.
