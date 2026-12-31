@@ -1,6 +1,10 @@
 -- 2026-12-28_seed_send_resources_links_and_saved_emails.sql  (data, inbox 019, Running List q61)
 --
--- STATUS: PROPOSED 2026-12-28. NOT RUN. Needs Cameron's go; the Hub chat applies it, nonprod then production.
+-- STATUS: APPLIED 2026-12-29 (nonprod, then production) by the Hub chat, on Shane's go: "go seed, drop Cameron because
+-- all of his signatures already have his name" (3:42 PM CT). One change from the proposal: the closing "Cameron" line
+-- was removed from all three saved email bodies; everything else is word for word. This file matches what was applied.
+-- Production read-back: 3 saved emails, each link resolving to a live checkout resource, {link} in every body, no NEWYOU;
+-- 2 new checkout_link resources owned by cameron@.
 -- No schema change and no migration: it adds rows to hub_resources and one org_settings value.
 -- Runs on nonprod or production: the owner is looked up by email, never by a hard-coded user id, and the org is
 -- Neuro Progeny (same id on both). It stops with an error, changing nothing, if Cameron's login or the Capacity
@@ -85,9 +89,7 @@ You can enroll here: {link}
 
 If you're interested in engaging in Phase 2 and 3 or individual coaching, you can select them at checkout.
 
-Reply here with any questions.
-
-Cameron$b$),
+Reply here with any questions.$b$),
     jsonb_build_object('name', 'WNW In-Office Neuro Program', 'link_resource_id', inoff,
       'subject', 'Getting started: the Waynesville Neuro Wellness In-Office Program',
       'body', $b$Hi {first_name},
@@ -96,9 +98,7 @@ Thank you for the conversation today. Here is the link to enroll in the Waynesvi
 
 You'll set up your account, read and sign the consent, and then complete checkout.
 
-Reply here with any questions.
-
-Cameron$b$),
+Reply here with any questions.$b$),
     jsonb_build_object('name', 'WNW Home Program', 'link_resource_id', home,
       'subject', 'Getting started: the Waynesville Neuro Wellness Home Program',
       'body', $b$Hi {first_name},
@@ -107,9 +107,7 @@ Thank you for the conversation today. Here is the link to enroll in the Waynesvi
 
 You'll set up your account, read and sign the consent, and then complete checkout, including the equipment deposit.
 
-Reply here with any questions.
-
-Cameron$b$)
+Reply here with any questions.$b$)
   );
 
   -- only the ones not stored yet, each with a new id, no other resources ticked, not retired
