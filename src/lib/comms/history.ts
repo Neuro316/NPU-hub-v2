@@ -12,7 +12,6 @@ import { actorLabel } from '@/lib/actor'
 import { EVENT_TITLE, type EventType } from '@/lib/lifecycle/rules'
 import { inboundEmail, outboundEmail, sortTouches, touch, MAILBOX_COLUMNS, type Mailbox, type Touch, type Viewer } from './privacy'
 import { withAlso } from '@/lib/mail/access'
-import { hubSentTouches } from './hub-sent'
 
 const LIMIT = 200
 const fail = (what: string, e: { code?: string } | null) => new Error(`${what} read: ${e?.code ?? 'unknown'}`)
@@ -216,6 +215,6 @@ async function lifecycle(db: SupabaseClient, viewer: Viewer, s: Subject): Promis
 }
 
 export async function loadCommunications(db: SupabaseClient, viewer: Viewer, s: Subject): Promise<Touch[]> {
-  const parts = await Promise.all([mail(db, viewer, s), texts(db, s), calls(db, s), meetings(db, s), campaigns(db, s), lifecycle(db, viewer, s), hubSentTouches(db, s)])
+  const parts = await Promise.all([mail(db, viewer, s), texts(db, s), calls(db, s), meetings(db, s), campaigns(db, s), lifecycle(db, viewer, s)])
   return sortTouches(parts.flat().filter((t) => t.at)).slice(0, 500)
 }
