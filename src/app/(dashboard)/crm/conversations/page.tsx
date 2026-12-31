@@ -24,6 +24,9 @@ import { fmtListStamp, fmtFull } from '@/lib/date-format'
 import type { CrmContact } from '@/types/crm'
 import { buildTimeline, TimelineStream, LineBadge, type TimelineEntry } from '@/components/crm/comms-timeline'
 import { VoipCall } from '@/components/crm/twilio-comms'
+// SENT-EMAILS-BEGIN
+import { SentEmailsPanel } from '@/components/crm/sent-emails'
+// SENT-EMAILS-END
 // CLICK-TO-CALL-BEGIN
 import { ClickToCallButton } from '@/components/crm/click-to-call-button'
 // CLICK-TO-CALL-END
@@ -588,6 +591,9 @@ function ConversationsPageInner() {
               {threadError && (
                 <p role="alert" className="text-[10px] text-red-600 text-center mb-2">{threadError}</p>
               )}
+              {/* SENT-EMAILS-BEGIN */}
+              {selectedThread && <SentEmailsPanel contactId={selectedThread.contact_id} />}
+              {/* SENT-EMAILS-END */}
               <TimelineStream
                 entries={timeline}
                 emptyLabel="No messages in this conversation yet"

@@ -94,6 +94,7 @@ const HARNESSES = [
   { file: 'scripts/marketing/compose-consent-tamper.cjs', selectors: ['revokedok', 'nodnc', 'notest', 'strict', 'failopen', 'wrongbasis', 'override', 'ignoreoptout', 'nokind', 'nosentat', 'noerror', 'nofallback', 'doublerow', '1'] },
   { file: 'scripts/marketing/country-consent-tamper.cjs', selectors: ['grantnonus', 'composeopen', 'stalegrant', 'usfirst', 'canarea', 'province', 'countrytext', 'phonecc', 'zipletters', 'tzblind', 'tld', 'nocalifornia', 'unknownopt', '1'] },
   { file: 'scripts/mail/sent-view-tamper.cjs', selectors: ['storealtered', 'storefailed', 'nowho', 'sigfirst', 'nosigempty', 'sigignored', 'sigaddr', 'sigscope', 'blanksig', 'viewraw', 'viewall', '1'] },
+  { file: 'scripts/mail/conversations-sent-tamper.cjs', selectors: ['wrongcontact', 'unmark', 'otherroute', '1'] },
 ]
 let fail = 0
 const report = (ok, label) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}`); if (!ok) fail++ }
